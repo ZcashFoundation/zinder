@@ -59,7 +59,7 @@ use zinder_store::{
 pub use zinder_store::{CanonicalStoreDamage, CanonicalStoreDamageSite};
 
 use crate::{
-    background_pass::{BackgroundSecondary, write_progress_record},
+    background_pass::{BackgroundSecondary, SecondaryOpening, write_progress_record},
     runtime_config::{HistoricalWorkGate, sleep_or_cancel, wait_for_work_or_cancelled},
 };
 
@@ -245,30 +245,32 @@ async fn run_tree_state_verification(
     // A store reported as damaged is checked again as soon as it is
     // published: its readers are refused until then.
     let rechecks_recorded_damage = context.store_damage.current().is_some();
-    let Some(verifier) = BackgroundSecondary {
+    let background = BackgroundSecondary {
         canonical_primary_path: &context.canonical_primary_path,
         secondary_path: &context.secondary_path,
         network_upgrade_activations: &context.network_upgrade_activations,
         raw_blob_retention: context.raw_blob_retention,
         reorg_policy: context.reorg_policy,
         resource_budget: context.resource_budget,
-    }
-    .open_when_published::<RocksDbTreeStateVerifier>(
-        || rechecks_recorded_damage || context.gate.record_open_metric(),
-        &cancel,
-        "tree_state_verification_secondary_unavailable",
-    )
-    .await
+    };
+    let opening = background.secondary_opening();
+    let Some(verifier) = background
+        .open_when_published::<RocksDbTreeStateVerifier>(
+            || rechecks_recorded_damage || context.gate.record_open_metric(),
+            &cancel,
+            "tree_state_verification_secondary_unavailable",
+        )
+        .await
     else {
         return;
     };
-    let watermark_file = WatermarkFile::new(
-        &context.canonical_primary_path,
-        verifier.ready_evidence().construction_manifest_sha256,
-    );
+    let expected_manifest = verifier.ready_evidence().construction_manifest_sha256;
+    let watermark_file = WatermarkFile::new(&context.canonical_primary_path, expected_manifest);
     let recorded = watermark_file.recorded();
     let store = RocksDbCheckpointStore {
-        verifier: Arc::new(Mutex::new(verifier)),
+        opening,
+        expected_manifest,
+        verifier: Arc::new(Mutex::new(Some(verifier))),
         watermark_file,
     };
     let settings = PassSettings {
@@ -453,6 +455,10 @@ trait CheckpointStore: Send + Sync + 'static {
         std::future::ready(Ok(()))
     }
 
+    /// Releases any idle secondary handle so quiet periods hold no `RocksDB`
+    /// table readers or replay memory.
+    fn release_idle_reader(&self) {}
+
     /// Verifies up to [`STEP_ROWS`] settled rows from `from`.
     fn verify_from(
         &self,
@@ -477,10 +483,38 @@ trait CheckpointStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-/// A `RocksDB` canonical secondary and the watermark file beside its primary.
+/// A `RocksDB` canonical secondary opened on demand and dropped while idle,
+/// paired with the watermark file beside its primary.
 struct RocksDbCheckpointStore {
-    verifier: Arc<Mutex<RocksDbTreeStateVerifier>>,
+    opening: SecondaryOpening,
+    expected_manifest: [u8; 32],
+    verifier: Arc<Mutex<Option<RocksDbTreeStateVerifier>>>,
     watermark_file: WatermarkFile,
+}
+
+impl RocksDbCheckpointStore {
+    fn open_if_needed<'guard>(
+        guard: &'guard mut Option<RocksDbTreeStateVerifier>,
+        opening: &SecondaryOpening,
+        expected_manifest: [u8; 32],
+    ) -> Result<&'guard mut RocksDbTreeStateVerifier, String> {
+        if guard.is_none() {
+            let opened = opening
+                .open_ready::<RocksDbTreeStateVerifier>()
+                .map_err(|error| error.to_string())?;
+            let actual_manifest = opened.ready_evidence().construction_manifest_sha256;
+            if actual_manifest != expected_manifest {
+                return Err(
+                    "canonical store construction manifest changed while tree-state verification was idle"
+                        .to_owned(),
+                );
+            }
+            *guard = Some(opened);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| "tree-state verifier handle missing after open".to_owned())
+    }
 }
 
 impl CheckpointStore for RocksDbCheckpointStore {
@@ -488,14 +522,26 @@ impl CheckpointStore for RocksDbCheckpointStore {
         self.watermark_file.path.display().to_string()
     }
 
+    fn release_idle_reader(&self) {
+        *self.verifier.lock() = None;
+    }
+
     async fn prepare_cycle(&self) -> Result<(), String> {
         let verifier = Arc::clone(&self.verifier);
+        let opening = self.opening.clone();
+        let expected_manifest = self.expected_manifest;
         tokio::task::spawn_blocking(move || {
-            let mut verifier = verifier.lock();
-            verifier
-                .try_catch_up()
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            let mut guard = verifier.lock();
+            let was_open = guard.is_some();
+            let outcome =
+                Self::open_if_needed(&mut guard, &opening, expected_manifest).and_then(|active| {
+                    if was_open {
+                        active.try_catch_up().map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+            drop(guard);
+            outcome
         })
         .await
         .map_err(|error| error.to_string())?
@@ -507,18 +553,20 @@ impl CheckpointStore for RocksDbCheckpointStore {
         activations: &Arc<NetworkUpgradeActivations>,
     ) -> Result<TreeStateCheckpointVerification, StepFailure> {
         let verifier = Arc::clone(&self.verifier);
+        let opening = self.opening.clone();
+        let expected_manifest = self.expected_manifest;
         let activations = Arc::clone(activations);
         tokio::task::spawn_blocking(move || {
-            let mut verifier = verifier.lock();
-            let mut checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            let mut guard = verifier.lock();
+            let active = Self::open_if_needed(&mut guard, &opening, expected_manifest)
+                .map_err(StepFailure::before_any_row)?;
+            let mut checked = active.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
             if matches!(&checked, Err(error) if error.verified_rows == 0) {
-                verifier
-                    .try_catch_up()
-                    .map_err(StepFailure::before_any_row)?;
-                checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+                active.try_catch_up().map_err(StepFailure::before_any_row)?;
+                checked = active.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
             }
-            verifier.record_resource_gauges();
-            drop(verifier);
+            active.record_resource_gauges();
+            drop(guard);
             checked.map_err(|error| StepFailure {
                 verified_rows: error.verified_rows,
                 next_from: Some(error.next_from),
@@ -535,17 +583,28 @@ impl CheckpointStore for RocksDbCheckpointStore {
         activations: &Arc<NetworkUpgradeActivations>,
     ) -> Result<TreeStateCheckpointRowVerification, String> {
         let verifier = Arc::clone(&self.verifier);
+        let opening = self.opening.clone();
+        let expected_manifest = self.expected_manifest;
         let activations = Arc::clone(activations);
         tokio::task::spawn_blocking(move || {
-            let mut verifier = verifier.lock();
-            verifier.try_catch_up()?;
-            let checked = verifier.verify_tree_state_checkpoint_at(height, &activations);
-            verifier.record_resource_gauges();
-            checked
+            let mut guard = verifier.lock();
+            let was_open = guard.is_some();
+            let outcome =
+                Self::open_if_needed(&mut guard, &opening, expected_manifest).and_then(|active| {
+                    if was_open {
+                        active.try_catch_up().map_err(|error| error.to_string())?;
+                    }
+                    let checked = active
+                        .verify_tree_state_checkpoint_at(height, &activations)
+                        .map_err(|error: CanonicalStoreError| error.to_string());
+                    active.record_resource_gauges();
+                    checked
+                });
+            drop(guard);
+            outcome
         })
         .await
-        .map_err(|error| error.to_string())
-        .and_then(|checked| checked.map_err(|error: CanonicalStoreError| error.to_string()))
+        .map_err(|error| error.to_string())?
     }
 
     async fn write_record(
@@ -772,22 +831,30 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
         );
         if let Some(damage) = self.recorded_damage {
             if !self.recheck_recorded_damage(damage, cancel).await {
+                self.store.release_idle_reader();
                 return;
             }
         } else if let Some(delay) = self.initial_cycle_delay.take()
             && !delay.is_zero()
-            && sleep_or_cancel(delay, cancel).await
         {
-            return;
+            self.store.release_idle_reader();
+            if sleep_or_cancel(delay, cancel).await {
+                return;
+            }
         }
         let mut prepare_cycle = true;
         loop {
+            if !self.settings.gate.is_open() {
+                self.store.release_idle_reader();
+            }
             if wait_for_work_or_cancelled(|| self.settings.gate.record_open_metric(), cancel).await
             {
+                self.store.release_idle_reader();
                 return;
             }
             if prepare_cycle {
                 if let Err(reason) = self.store.prepare_cycle().await {
+                    self.store.release_idle_reader();
                     log_retry(&reason);
                     if sleep_or_cancel(RETRY_INTERVAL, cancel).await {
                         return;
@@ -798,16 +865,22 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
             }
             let pause = match self.step(cancel).await {
                 StepOutcome::Progressed => continue,
-                StepOutcome::Cancelled => return,
+                StepOutcome::Cancelled => {
+                    self.store.release_idle_reader();
+                    return;
+                }
                 StepOutcome::CycleCompleted => {
+                    self.store.release_idle_reader();
                     prepare_cycle = true;
                     CYCLE_INTERVAL
                 }
                 StepOutcome::Damaged(mismatch) => {
+                    self.store.release_idle_reader();
                     self.record_damage(&mismatch, cancel).await;
                     return;
                 }
                 StepOutcome::Interrupted(reason) => {
+                    self.store.release_idle_reader();
                     log_retry(&reason);
                     RETRY_INTERVAL
                 }
@@ -861,6 +934,7 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
                     return true;
                 }
                 StepOutcome::Interrupted(reason) => {
+                    self.store.release_idle_reader();
                     log_retry(&reason);
                     if sleep_or_cancel(RETRY_INTERVAL, cancel).await {
                         return false;

@@ -637,6 +637,27 @@ The shipped default of `lightwalletd.max_concurrent_block_range_streams = 100` p
 
 [Tree-state densification](../architecture/chain-ingestion.md#tree-state-densification) applies to RocksDB. On PostgreSQL, leave the section unset or set `enabled = false`. The PostgreSQL `light-wallet` preset writes a checkpoint at every height during construction.
 
+### Canonical RocksDB live-follow defaults
+
+During fresh construction, the canonical writer uses construction defaults (`512 MiB` block cache, `256 MiB` WAL, `16 MiB` write buffer, and `256 MiB` memtable budget). Once a store is ready for steady-state live following (either reopened at startup or reopened after fresh construction completes while holding the build lock), `zinder-ingest` applies leaner live-follow defaults:
+
+| Field | Construction default | Live-follow default |
+| --- | --- | --- |
+| `storage.canonical.rocksdb.block_cache_bytes` | 536870912 (512 MiB) | 67108864 (64 MiB) |
+| `storage.canonical.rocksdb.max_wal_bytes` | 268435456 (256 MiB) | 67108864 (64 MiB) |
+| `storage.canonical.rocksdb.write_buffer_bytes` | 16777216 (16 MiB) | 8388608 (8 MiB) |
+| `storage.canonical.rocksdb.memtable_budget_bytes` | 268435456 (256 MiB) | 33554432 (32 MiB) |
+
+Any of these four fields set explicitly via TOML or environment variables takes precedence over the live-follow default and is kept unchanged. Unset fields are capped at `min(base, live_follow_default)`, so smaller budgets are never raised.
+
+### Disabling the standalone native query listener
+
+In `zinder serve` (and `zinder serve --readers-only`), setting `query.listen_addr = "none"` (case-insensitive) omits the standalone `zinder-query` role when clients only need the compatibility endpoint:
+
+- On RocksDB, the `wallet` preset omits `query` and still runs `lightwalletd` (and `ingest` and `projector` unless `--readers-only` is set). The `light-wallet` preset already omits `query`.
+- On PostgreSQL, the `light-wallet` and `wallet` presets in `serve` mode omit `query` and run `lightwalletd`.
+- In `serve` mode, the `explorer` preset refuses `query.listen_addr = "none"` because Explorer and Cipherscan require the native wallet query listener.
+
 ### PostgreSQL statement timeout
 
 `storage.postgres.statement_timeout_ms`
