@@ -25,9 +25,14 @@ use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
 use zinder_core::{
-    BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, TransactionId,
+    BlockHeight, BlockHeightRange, BlockId, Network, NetworkUpgradeActivations, TransactionId,
     TransparentLockHash, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
-    TransparentUnspentOutput, wire::encode_internal_transaction_id,
+    TransparentUnspentOutput, UnixTimestampMillis,
+    wire::{encode_internal_transaction_id, encode_post_quantum_lookup, encode_rpc_block_hash_hex},
+};
+use zinder_ingest::{
+    CanonicalConstructionConfig, CommitmentTreeSizes, RawBlobPolicy, load_fresh_canonical,
+    position_canonical_block, prepare_canonical_block,
 };
 use zinder_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_postgres::{
@@ -51,11 +56,14 @@ use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_source::{
     DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, NodeAuth, NodeTarget, ZebraJsonRpcSource,
 };
-use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
+use zinder_store::{
+    CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalReorgPolicy,
+    CanonicalStoreBuildPlan, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbResourceBudget,
+};
 use zinder_testkit::{
-    CanonicalBaseline, ChainFixture, FixtureBlock, FixtureTransactionRows,
-    WalletServingStoreFixture, canonical_live_blocks, postgres::drop_test_schema,
-    sample_regtest_upgrade_activations,
+    CanonicalBaseline, ChainFixture, FixtureBlock, FixtureTransactionRows, JsonRpcTestServer,
+    MockNodeSource, Nu8RegtestChain, RpcReply, WalletServingStoreFixture, canonical_live_blocks,
+    method, postgres::drop_test_schema, sample_regtest_upgrade_activations,
 };
 use zinder_wallet_projector::{
     postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
@@ -63,6 +71,8 @@ use zinder_wallet_projector::{
         PostgresWalletFollowOptions, PostgresWalletFollowSession, PostgresWalletFollowStep,
     },
 };
+
+use crate::common::lookup_vectors::assert_post_quantum_admission;
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const REORG_WINDOW: u32 = 2;
@@ -1212,6 +1222,290 @@ async fn postgres_indexed_utxo_rows_match_fixture() -> eyre::Result<()> {
     drop(client);
     let _ = shutdown_tx.send(());
     server_task.await??;
+    drop(opened.canonical_reader);
+    drop(opened.wallet_snapshot);
+    pg_harness.cleanup().await
+}
+
+async fn build_rocksdb_nu8_wallet_fixture(
+    chain: &Nu8RegtestChain,
+) -> eyre::Result<WalletServingStoreFixture> {
+    let temp_dir = TempDir::new()?;
+    let store_path = temp_dir.path().join("canonical");
+    let first = chain
+        .source_blocks()
+        .values()
+        .next()
+        .ok_or_else(|| eyre!("empty NU8 fixture chain"))?;
+    let tip = chain.tip()?;
+    let tip_id = BlockId::new(tip.height, tip.hash);
+    let builder = RocksDbCanonicalBuilder::create_fresh(
+        &store_path,
+        CanonicalStoreBuildPlan::complete(
+            chain.activations(),
+            first.block_time_seconds.saturating_sub(1),
+            tip_id,
+            RawBlobRetention::All,
+            CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        )?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let source = MockNodeSource::from_blocks(chain.source_blocks().values().cloned())
+        .with_checkpoints(chain.tree_state_checkpoints()?.into_values());
+    let construction = CanonicalConstructionConfig::for_local_tests(
+        Duration::from_secs(5),
+        Arc::new(chain.activations().clone()),
+    );
+    let built = load_fresh_canonical(builder, &source, &construction).await?;
+    let validated = built.builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        tip_id,
+        UnixTimestampMillis::new(1_783_933_200_000),
+    ))?;
+    let canonical_store = validated.publish_baseline(publication)?;
+    WalletServingStoreFixture::from_published_canonical(
+        temp_dir,
+        &store_path,
+        canonical_store,
+        chain.activations(),
+    )
+}
+
+async fn build_postgres_nu8_wallet_harness(
+    chain: &Nu8RegtestChain,
+) -> eyre::Result<PostgresWalletHarness> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("{DATABASE_URL_ENV} must point to a disposable PostgreSQL database"))?;
+    let seq = NEXT_SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let canonical_schema = format!("zpg_lwd_nu8_c_{pid}_{seq}");
+    let wallet_schema = format!("zpg_lwd_nu8_w_{pid}_{seq}");
+    drop_schemas(&database_url, &[&canonical_schema, &wallet_schema]).await?;
+
+    let segments = TempDir::new()?;
+    let blob_store: Arc<dyn SegmentBlobStore> =
+        Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let activations = chain.activations().clone();
+    let canonical_pool = pool_config(&database_url, &canonical_schema);
+    let wallet_pool = pool_config(&database_url, &wallet_schema);
+    upgrade_canonical_schema(&canonical_pool, activations.network()).await?;
+    upgrade_wallet_schema(&wallet_pool, &canonical_schema, activations.network()).await?;
+
+    let writer = seed_postgres_nu8_canonical(
+        canonical_pool.clone(),
+        Arc::clone(&blob_store),
+        chain,
+        &activations,
+    )
+    .await?;
+    let reader_cfg = PostgresReaderConfig::new(
+        canonical_pool,
+        Arc::clone(&blob_store),
+        activations.network(),
+    );
+    let build_opts = PostgresWalletBuildOptions::new(
+        reader_cfg,
+        wallet_pool,
+        "lwd-pg-nu8-wallet-builder",
+        REORG_WINDOW,
+    );
+    let _built = build_postgres_wallet_from_canonical(build_opts).await?;
+
+    Ok(PostgresWalletHarness {
+        database_url,
+        canonical_schema,
+        wallet_schema,
+        _segments: segments,
+        blob_store,
+        activations,
+        writer,
+    })
+}
+
+async fn seed_postgres_nu8_canonical(
+    pool: PostgresPoolConfig,
+    blob_store: Arc<dyn SegmentBlobStore>,
+    chain: &Nu8RegtestChain,
+    activations: &NetworkUpgradeActivations,
+) -> eyre::Result<PostgresCanonicalWriter> {
+    let first = chain
+        .source_blocks()
+        .values()
+        .next()
+        .ok_or_else(|| eyre!("empty NU8 fixture chain"))?;
+    let tip = chain.tip()?;
+    let tip_id = BlockId::new(tip.height, tip.hash);
+    let settled_height = BlockHeight::new(tip.height.value().saturating_sub(REORG_WINDOW));
+    let settled_src = chain
+        .source_blocks()
+        .get(&settled_height)
+        .ok_or_else(|| eyre!("missing NU8 settled block {settled_height:?}"))?;
+    let settled_id = BlockId::new(settled_src.height, settled_src.hash);
+
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        first.block_time_seconds.saturating_sub(1),
+        tip_id,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+    )?;
+    let writer_cfg = PostgresWriterConfig::new(pool, blob_store, "lwd-pg-nu8-canonical-writer");
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, [0x66; 32]).await?;
+    let mut checkpoints = chain.tree_state_checkpoints()?;
+    let mut sizes = CommitmentTreeSizes::default();
+    let mut build_blocks = Vec::with_capacity(usize::try_from(tip.height.value())?);
+    for height_num in 1..=tip.height.value() {
+        let height = BlockHeight::new(height_num);
+        let src_block = chain
+            .source_blocks()
+            .get(&height)
+            .ok_or_else(|| eyre!("missing NU8 fixture block {height_num}"))?;
+        let prepared = prepare_canonical_block(src_block, activations, RawBlobPolicy::All)?;
+        let positioned = position_canonical_block(prepared, &mut sizes)?;
+        build_blocks.push(CanonicalBuildBlock {
+            facts: positioned.facts,
+            replay_envelope: positioned.replay_envelope,
+            compact_block: positioned.compact_block,
+            tip_metadata: positioned.tip_metadata,
+            tree_state_checkpoint: checkpoints.remove(&height),
+            transaction_blobs: positioned.retained_raw_blobs.transaction_blobs,
+            block_blob: positioned.retained_raw_blobs.block_blob,
+            proof_input: None,
+        });
+    }
+    builder.bulk_load_blocks(build_blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            settled_id,
+            UnixTimestampMillis::new(1_783_933_200_000),
+            activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+async fn assert_rocksdb_nu8_pq_control(chain: &Nu8RegtestChain, lookup: &str) -> eyre::Result<()> {
+    let tip = chain.tip()?;
+    let mut rocks_fixture = build_rocksdb_nu8_wallet_fixture(chain).await?;
+    let (rocks_canonical, rocks_wallet) = rocks_fixture.take_readers()?;
+    let rocks_pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(rocks_canonical)?),
+        Arc::new(RocksDbWalletReader::new(rocks_wallet)),
+    )?);
+    assert_eq!(
+        rocks_pair
+            .canonical()
+            .history_bounds()
+            .first_available_height(),
+        BlockHeight::new(1)
+    );
+    let rocks_query =
+        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(rocks_pair));
+    let rocks_adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(rocks_query)?;
+    let rocks_lightd = rocks_adapter
+        .get_lightd_info(Request::new(Empty {}))
+        .await?
+        .into_inner();
+    ensure!(rocks_lightd.pq_compact_support);
+    assert_eq!(rocks_lightd.block_height, u64::from(tip.height.value()));
+    assert_post_quantum_admission(&rocks_adapter, lookup, true).await
+}
+
+fn start_nu8_verifiable_node(chain: &Nu8RegtestChain) -> eyre::Result<JsonRpcTestServer> {
+    let tip = chain.tip()?;
+    let tip_hash = tip.hash;
+    let blockchain_info = RpcReply::blockchain_info(serde_json::json!({}), chain.activations())?;
+    JsonRpcTestServer::start([
+        method("rpc.discover").reply_with(|_| {
+            RpcReply::result(serde_json::json!({
+                "openrpc": "1.3.2",
+                "methods": [
+                    {"name": "rpc.discover"},
+                    {"name": "sendrawtransaction"},
+                    {"name": "getstandardfee"},
+                ],
+            }))
+        }),
+        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+        method("getblockhash").reply_with(move |_| {
+            RpcReply::result(serde_json::json!(encode_rpc_block_hash_hex(tip_hash)))
+        }),
+        method("getaddressbalance")
+            .reply_with(|_| RpcReply::result(serde_json::json!({"balance": 0, "received": 0}))),
+        method("getaddressutxos").reply_with(|_| RpcReply::result(serde_json::json!([]))),
+        method("getaddresstxids").reply_with(|_| RpcReply::result(serde_json::json!([]))),
+    ])
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_wallet_pq_refuses_unserved_addresses() -> eyre::Result<()> {
+    let chain = Nu8RegtestChain::load()?;
+    let tip = chain.tip()?;
+    let lookup = chain
+        .post_quantum_lookup_strings()
+        .first()
+        .cloned()
+        .unwrap_or_else(|| encode_post_quantum_lookup(Network::ZcashRegtest, 1, &[0x5a; 32]));
+
+    // 1. Supported RocksDB control opened via from_admitted_compatibility_query.
+    assert_rocksdb_nu8_pq_control(&chain, &lookup).await?;
+
+    // 2. Real PostgreSQL wallet serving pair on the explicit NU8 schedule.
+    let pg_harness = build_postgres_nu8_wallet_harness(&chain).await?;
+    let readiness = WalletServingReadiness::for_postgres(Readiness::default());
+    let opened = open_postgres_wallet_serving_pair(
+        &pg_harness.reader_config(),
+        &pg_harness.wallet_pool(),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        default_follow_policy(),
+        &readiness,
+    )
+    .await?;
+    assert_eq!(
+        opened
+            .pair
+            .canonical()
+            .history_bounds()
+            .first_available_height(),
+        BlockHeight::new(1)
+    );
+
+    let node = start_nu8_verifiable_node(&chain)?;
+    let target = NodeTarget::new(
+        Network::ZcashRegtest,
+        node.url(),
+        NodeAuth::None,
+        Duration::from_secs(2),
+        DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
+    );
+    let broadcaster = OrderedBroadcaster::connect(&target, &[])?;
+    let pg_slot = WalletServingPairSlot::new(opened.pair);
+    broadcaster.verify(&pg_slot).await?;
+
+    let pg_query =
+        WalletServingQuery::from_serving_pair_slot(pg_slot).with_node_broadcast(Some(broadcaster));
+    let pg_adapter: NodeAdapter =
+        LightwalletdGrpcAdapter::from_admitted_compatibility_query(pg_query)?;
+    let pg_lightd = pg_adapter
+        .get_lightd_info(Request::new(Empty {}))
+        .await?
+        .into_inner();
+    ensure!(pg_lightd.pq_compact_support);
+    assert_eq!(pg_lightd.block_height, u64::from(tip.height.value()));
+    assert_post_quantum_admission(&pg_adapter, &lookup, false).await?;
+
+    // Indexed wallet path stays strictly local: zero forwarded user lookups.
+    for forwarded in ["getaddressbalance", "getaddressutxos", "getaddresstxids"] {
+        assert_eq!(
+            node.requests_for(forwarded)?.len(),
+            0,
+            "indexed PostgreSQL wallet path must never forward {forwarded}"
+        );
+    }
+
+    drop(pg_adapter);
     drop(opened.canonical_reader);
     drop(opened.wallet_snapshot);
     pg_harness.cleanup().await
