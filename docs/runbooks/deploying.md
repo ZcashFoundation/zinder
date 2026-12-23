@@ -29,12 +29,7 @@ Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deploym
 
 ## Choose a release
 
-Avoid starting a new server on v0.44.0:
-
-- You can't upgrade its index to 1.0. Moving later means building the index again.
-- Its personal Compose file starts Zebra 7.3.0, which can't follow Mainnet past block 3,676,768.
-
-If you already run a 0.x release, [plan the upgrade](upgrading-zinder.md) before you change versions.
+Use `v1.0.0-beta.1`. The 0.x releases were alpha builds, and their indexes can't be upgraded. If you still run one, [build a new index](initial-sync.md) with this release.
 
 ## Check your node
 

@@ -884,10 +884,10 @@ EOF
     exit 1
   fi
 
-  release_before_stable_promotion="$(sed '/^  promote-latest:/,$d' "$release_workflow")"
-  if grep -Fq ':latest' <<< "$release_before_stable_promotion"; then
+  release_before_promotion="$(sed '/^  promote-latest:/,$d' "$release_workflow")"
+  if grep -Fq ':latest' <<< "$release_before_promotion"; then
     cat >&2 <<'EOF'
-release admission rejected: latest may only move in the final stable promotion
+release admission rejected: latest may only move in the final promotion
 job after exact image manifests and the GitHub Release have succeeded.
 EOF
     exit 1
@@ -1003,7 +1003,7 @@ EOF
     || ! grep -Fq 'cargo +1.100.1 check' "$registry_verifier" \
     || [[ "$(grep -Fc 'CARGO_REGISTRY_TOKEN:' <<< "$crate_publication_job")" -ne 1 ]] \
     || grep -Eq 'secrets\.(CARGO_REGISTRY_TOKEN|CRATES_IO_TOKEN)' <<< "$crate_publication_job" \
-    || grep -Fq 'needs.validate.outputs.stable' <<< "$crate_publication_job" \
+    || grep -Fq 'needs.validate.outputs.recommended' <<< "$crate_publication_job" \
     || grep -Eq 'phase: (all|finalize)' <<< "$crate_publication_job" \
     || grep -Fq 'actions/download-artifact' <<< "$crate_publication_job"; then
     cat >&2 <<'EOF'
@@ -1094,12 +1094,12 @@ EOF
     fi
   done < <(release_job_ids)
 
-  stable_promotion_job="$(sed -n '/^  promote-latest:/,$p' "$release_workflow")"
-  if ! grep -Fq "if: needs.validate.outputs.stable == 'true'" \
-    <<< "$stable_promotion_job"; then
+  promotion_job="$(sed -n '/^  promote-latest:/,$p' "$release_workflow")"
+  if ! grep -Fq "if: needs.validate.outputs.recommended == 'true'" \
+    <<< "$promotion_job"; then
     cat >&2 <<'EOF'
 release admission rejected: latest promotion must be restricted to a validated
-stable SemVer tag.
+recommended release.
 EOF
     exit 1
   fi
@@ -1124,7 +1124,7 @@ EOF
     || ! grep -Fq 'image: ${{ fromJSON(needs.validate.outputs.release_images) }}' \
       "$release_workflow"; then
     cat >&2 <<'EOF'
-release admission rejected: digest builds, manifest publication, and stable
+release admission rejected: digest builds, manifest publication, and latest
 promotion must consume the validated deploy/release-images.json catalog output.
 EOF
     exit 1
@@ -1665,7 +1665,7 @@ BLOCK
     || ! grep -Fq '[[ "$latest_digest" == "$exact_digest" ]]' <<< "$promote_latest_job"; then
     cat >&2 <<'EOF'
 release admission rejected: immutable release verification and signed exact
-digest re-verification must complete before stable latest tags move.
+digest re-verification must complete before latest tags move.
 EOF
     exit 1
   fi

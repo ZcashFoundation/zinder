@@ -18,7 +18,7 @@ capabilities, error reasons, the CLI (except `zinder dev`), configuration,
 `zinder-proto`, and `zinder-client`. PostgreSQL supports the `light-wallet`
 preset at 1.0.
 
-Store upgradability is stable from `1.0.0-beta.0`. Physical layouts can
+Store upgradability is stable from `1.0.0-beta.1`. Physical layouts can
 change under the [forward upgrade policy](../adrs/0004-storage-and-deployment-topologies.md#decision).
 
 **Private** interfaces connect Zinder processes. These include

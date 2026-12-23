@@ -65,8 +65,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: zinder
-          # Replace v1.0.0-beta.0 with an immutable release tag or @sha256 digest.
-          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
+          # Replace v1.0.0-beta.1 with an immutable release tag or @sha256 digest.
+          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.1
           args:
             - serve
           envFrom:
