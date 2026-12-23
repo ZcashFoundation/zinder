@@ -152,6 +152,29 @@ impl RocksDbResourceBudget {
         }
     }
 
+    /// Canonical-store writer defaults sized for steady-state live following
+    /// after bulk construction finishes.
+    ///
+    /// `64 MiB` block cache, `64 MiB` WAL ceiling, `512` open file handles,
+    /// `8 MiB x 2` write buffers per column family, `2` background jobs, and
+    /// `32 MiB` total memtable budget. Settled shielded reads bypass `RocksDB`,
+    /// so downsizing the canonical writer after construction keeps idle memory
+    /// bounded without weakening durability or flush invariants.
+    #[must_use]
+    pub const fn canonical_live_follow_defaults() -> Self {
+        Self {
+            block_cache_bytes: 64 * MIB,
+            max_wal_bytes: 64 * MIB,
+            max_open_files: 512,
+            write_buffer_bytes: 8 * MIB,
+            max_write_buffer_count: 2,
+            max_background_jobs: 2,
+            memtable_budget_bytes: 32 * MIB,
+            statistics_level: RocksDbStatisticsLevel::Tickers,
+            preferred_io_mode: RocksDbIoMode::Direct,
+        }
+    }
+
     /// Materialized-view store writer defaults sized for sustained multi-CF replay.
     ///
     /// `256 MiB` block cache, `256 MiB` WAL ceiling, `512` open file handles,
@@ -431,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn canonical_live_follow_defaults_are_valid_and_leaner_than_construction() {
+        let construction = RocksDbResourceBudget::canonical_writer_defaults();
+        let live_follow = RocksDbResourceBudget::canonical_live_follow_defaults();
+        assert_eq!(live_follow.validate(), Ok(()));
+        assert_eq!(live_follow.block_cache_bytes, 64 * MIB);
+        assert_eq!(live_follow.max_wal_bytes, 64 * MIB);
+        assert_eq!(live_follow.max_open_files, construction.max_open_files);
+        assert_eq!(live_follow.write_buffer_bytes, 8 * MIB);
+        assert_eq!(live_follow.max_write_buffer_count, 2);
+        assert_eq!(live_follow.max_background_jobs, 2);
+        assert_eq!(live_follow.memtable_budget_bytes, 32 * MIB);
+        assert!(live_follow.block_cache_bytes < construction.block_cache_bytes);
+        assert!(live_follow.memtable_budget_bytes < construction.memtable_budget_bytes);
+    }
+
+    #[test]
     fn materialized_view_writer_defaults_reserve_multi_family_compaction_headroom() {
         let canonical = RocksDbResourceBudget::canonical_writer_defaults();
         let materialized_view = RocksDbResourceBudget::materialized_view_writer_defaults();
@@ -581,6 +620,7 @@ mod tests {
     fn every_default_budget_preserves_two_background_jobs() {
         for budget in [
             RocksDbResourceBudget::canonical_writer_defaults(),
+            RocksDbResourceBudget::canonical_live_follow_defaults(),
             RocksDbResourceBudget::materialized_view_writer_defaults(),
             RocksDbResourceBudget::wallet_projection_writer_defaults(),
             RocksDbResourceBudget::canonical_reader_defaults(),
@@ -606,6 +646,7 @@ mod tests {
     fn every_default_budget_starts_at_tickers() {
         for budget in [
             RocksDbResourceBudget::canonical_writer_defaults(),
+            RocksDbResourceBudget::canonical_live_follow_defaults(),
             RocksDbResourceBudget::materialized_view_writer_defaults(),
             RocksDbResourceBudget::wallet_projection_writer_defaults(),
             RocksDbResourceBudget::canonical_reader_defaults(),

@@ -46,9 +46,14 @@ use crate::{
     writer::control::CanonicalControlHandle,
 };
 
-/// How long the pass waits before looking for new blocks once every visible
-/// block is recorded, or after the writer refused a run.
-const CAUGHT_UP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the pass waits once every visible block is recorded.
+///
+/// Keeping this longer than a second cuts idle reopen and catch-up CPU while
+/// staying well below the 75-second block target.
+const CAUGHT_UP_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the pass waits before resolving again after the writer refused a
+/// run (for example, following a reorg).
+const REFUSED_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the pass waits before retrying after a store or writer error.
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -193,22 +198,28 @@ async fn run_spent_output_recording<Writer: SpentOutputRunWriter>(
     context: SpentOutputRecordingContext<Writer>,
     cancel: CancellationToken,
 ) {
-    let Some(runs) = BackgroundSecondary {
+    let background = BackgroundSecondary {
         canonical_primary_path: &context.canonical_primary_path,
         secondary_path: &context.secondary_path,
         network_upgrade_activations: &context.network_upgrade_activations,
         raw_blob_retention: context.raw_blob_retention,
         reorg_policy: context.reorg_policy,
         resource_budget: context.resource_budget,
-    }
-    .open_when_published::<SecondaryRuns>(
-        || context.gate.record_open_metric(),
-        &cancel,
-        "spent_output_recording_secondary_unavailable",
-    )
-    .await
+    };
+    let opening = background.secondary_opening();
+    let Some(initial) = background
+        .open_when_published::<RocksDbCanonicalSecondaryHandle>(
+            || context.gate.record_open_metric(),
+            &cancel,
+            "spent_output_recording_secondary_unavailable",
+        )
+        .await
     else {
         return;
+    };
+    let runs = SecondaryRuns {
+        opening,
+        secondary: Some(initial.0),
     };
     record_spent_outputs(
         runs,
@@ -238,7 +249,11 @@ async fn record_spent_outputs<Source: RunSource>(
         .with_stop_signal(Arc::clone(&stop));
     let mut pass = RecordingPass { source, resolver };
     loop {
+        if !gate.is_open() {
+            pass.source.release_idle_reader();
+        }
         if wait_until_historical_work_or_cancelled(gate, cancel).await {
+            pass.source.release_idle_reader();
             return;
         }
         let Some((next_pass, outcome)) = record_next_run(pass, writer, (cancel, &stop)).await
@@ -247,10 +262,17 @@ async fn record_spent_outputs<Source: RunSource>(
         };
         pass = next_pass;
         let pause = match outcome {
-            Ok(StepOutcome::Cancelled) => return,
+            Ok(StepOutcome::Cancelled) => {
+                pass.source.release_idle_reader();
+                return;
+            }
             Ok(StepOutcome::Recorded) => continue,
-            Ok(StepOutcome::CaughtUp) => CAUGHT_UP_POLL_INTERVAL,
+            Ok(StepOutcome::CaughtUp) => {
+                pass.source.release_idle_reader();
+                CAUGHT_UP_POLL_INTERVAL
+            }
             Err(SpentOutputRunWriteError::Refused { reason }) => {
+                pass.source.release_idle_reader();
                 metrics::counter!("zinder_ingest_spent_output_runs_refused_total").increment(1);
                 tracing::info!(
                     target: "zinder::ingest",
@@ -258,9 +280,10 @@ async fn record_spent_outputs<Source: RunSource>(
                     reason = %reason,
                     "the canonical writer refused a spent-output run, so the pass resolves it again"
                 );
-                CAUGHT_UP_POLL_INTERVAL
+                REFUSED_POLL_INTERVAL
             }
             Err(SpentOutputRunWriteError::Unavailable { reason }) => {
+                pass.source.release_idle_reader();
                 metrics::counter!("zinder_ingest_spent_output_recording_retries_total")
                     .increment(1);
                 tracing::warn!(
@@ -298,6 +321,9 @@ trait RunSource: Send + Sized + 'static {
         SpentOutputResolver::new(cache_max_outputs)
     }
 
+    /// Drops any idle secondary handle while caught up or waiting for work.
+    fn release_idle_reader(&mut self) {}
+
     /// Brings the view up to the store's visible chain and resolves the next
     /// run above the recorded heights, returning `None` when cancelled.
     fn resolve_next_run(
@@ -331,10 +357,11 @@ fn unavailable(error: impl ToString) -> SpentOutputRunWriteError {
     }
 }
 
-/// A `RocksDB` canonical secondary of the writer's primary.
-struct SecondaryRuns(RocksDbCanonicalSecondary);
+/// Wrapper that opens a `RocksDB` canonical secondary with the
+/// spent-output-recording resource profile.
+struct RocksDbCanonicalSecondaryHandle(RocksDbCanonicalSecondary);
 
-impl BackgroundSecondaryHandle for SecondaryRuns {
+impl BackgroundSecondaryHandle for RocksDbCanonicalSecondaryHandle {
     fn open_ready(opening: &SecondaryOpening) -> Result<Self, CanonicalStoreError> {
         opening
             .open_canonical_secondary(RocksDbOpenResources::for_spent_output_recording)
@@ -342,10 +369,20 @@ impl BackgroundSecondaryHandle for SecondaryRuns {
     }
 }
 
+/// An on-demand `RocksDB` canonical secondary of the writer's primary.
+struct SecondaryRuns {
+    opening: SecondaryOpening,
+    secondary: Option<RocksDbCanonicalSecondary>,
+}
+
 impl RunSource for SecondaryRuns {
     #[cfg(target_os = "linux")]
     fn resolver(&self, cache_max_outputs: usize) -> SpentOutputResolver {
         SpentOutputResolver::new(cache_max_outputs).with_background_pacing()
+    }
+
+    fn release_idle_reader(&mut self) {
+        self.secondary = None;
     }
 
     async fn resolve_next_run(
@@ -391,18 +428,34 @@ impl SecondaryRuns {
         &mut self,
         resolver: &mut SpentOutputResolver,
     ) -> Result<NextRun, SpentOutputRunWriteError> {
-        let secondary = &mut self.0;
         // A stop during the initial pacing sleep must not reopen or validate
         // the store through catch-up.
         if resolver.stop_requested() {
-            return Ok(NextRun {
-                recorded_through: secondary
+            let recorded_through = match self.secondary.as_ref() {
+                Some(secondary) => secondary
                     .spent_outputs_recorded_through()
                     .map_err(unavailable)?,
+                None => None,
+            };
+            return Ok(NextRun {
+                recorded_through,
                 run: None,
             });
         }
-        secondary.try_catch_up_following().map_err(unavailable)?;
+        let was_open = self.secondary.is_some();
+        if !was_open {
+            let opened = self
+                .opening
+                .open_ready::<RocksDbCanonicalSecondaryHandle>()
+                .map_err(unavailable)?;
+            self.secondary = Some(opened.0);
+        }
+        let secondary = self.secondary.as_mut().ok_or_else(|| {
+            unavailable("spent-output secondary handle missing after on-demand open")
+        })?;
+        if was_open {
+            secondary.try_catch_up_following().map_err(unavailable)?;
+        }
         let recorded_through = secondary
             .spent_outputs_recorded_through()
             .map_err(unavailable)?;

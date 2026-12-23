@@ -58,7 +58,8 @@ impl BackgroundSecondaryHandle for RocksDbTreeStateVerifier {
 }
 
 /// What one open of a background secondary needs, owned so it can move to a
-/// blocking thread.
+/// blocking thread and reopen on demand after idle releases.
+#[derive(Clone)]
 pub(crate) struct SecondaryOpening {
     primary_path: PathBuf,
     secondary_path: PathBuf,
@@ -69,6 +70,12 @@ pub(crate) struct SecondaryOpening {
 }
 
 impl SecondaryOpening {
+    pub(crate) fn open_ready<Handle: BackgroundSecondaryHandle>(
+        &self,
+    ) -> Result<Handle, CanonicalStoreError> {
+        Handle::open_ready(self)
+    }
+
     pub(crate) fn open_canonical_secondary(
         &self,
         resources: fn(RocksDbResourceBudget) -> RocksDbOpenResources,
@@ -85,6 +92,17 @@ impl SecondaryOpening {
 }
 
 impl BackgroundSecondary<'_> {
+    pub(crate) fn secondary_opening(&self) -> SecondaryOpening {
+        SecondaryOpening {
+            primary_path: self.canonical_primary_path.to_path_buf(),
+            secondary_path: self.secondary_path.to_path_buf(),
+            activations: Arc::clone(self.network_upgrade_activations),
+            raw_blob_retention: self.raw_blob_retention,
+            reorg_policy: self.reorg_policy,
+            resource_budget: self.resource_budget,
+        }
+    }
+
     /// Opens the secondary once a READY store is published, retrying while
     /// none is, or returns `None` once `cancel` fires.
     ///
@@ -127,14 +145,7 @@ impl BackgroundSecondary<'_> {
     }
 
     async fn open<Handle: BackgroundSecondaryHandle>(&self) -> Result<Handle, String> {
-        let opening = SecondaryOpening {
-            primary_path: self.canonical_primary_path.to_path_buf(),
-            secondary_path: self.secondary_path.to_path_buf(),
-            activations: Arc::clone(self.network_upgrade_activations),
-            raw_blob_retention: self.raw_blob_retention,
-            reorg_policy: self.reorg_policy,
-            resource_budget: self.resource_budget,
-        };
+        let opening = self.secondary_opening();
         tokio::task::spawn_blocking(move || {
             Handle::open_ready(&opening).map_err(|error| error.to_string())
         })

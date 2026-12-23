@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
+use arc_swap::ArcSwap;
 use lru::LruCache;
 use parking_lot::{Condvar, Mutex, RwLock};
 use zinder_core::BlockHeight;
@@ -100,6 +101,7 @@ impl SharedSettledSegmentReaders {
                 SettledSegmentReaderCache::adopt_corpus_locked(
                     &mut inner,
                     &shared.cache.metrics,
+                    &shared.cache.resident_shielded,
                     measured,
                 );
                 shared.cache.replace_payload_vouchers(std::mem::take(
@@ -163,6 +165,38 @@ impl fmt::Debug for CachedSettledSegmentReaders {
 }
 
 type CacheIdentityPin = SettledSegmentIndexEntry;
+
+struct ResidentShieldedEntry {
+    start_height: BlockHeight,
+    pin: CacheIdentityPin,
+    reader: Arc<SettledShieldedSegmentReader>,
+}
+
+type ResidentShieldedDirectory = Vec<ResidentShieldedEntry>;
+
+fn rebuild_resident_shielded(
+    slots: &LruCache<BlockHeight, CachedSlot>,
+) -> ResidentShieldedDirectory {
+    let mut entries = Vec::with_capacity(slots.len());
+    for (&start_height, slot) in slots {
+        if let Some(reader) = &slot.shielded {
+            entries.push(ResidentShieldedEntry {
+                start_height,
+                pin: slot.pin.clone(),
+                reader: Arc::clone(reader),
+            });
+        }
+    }
+    entries.sort_unstable_by_key(|entry| entry.start_height);
+    entries
+}
+
+fn publish_resident_shielded(
+    target: &ArcSwap<ResidentShieldedDirectory>,
+    slots: &LruCache<BlockHeight, CachedSlot>,
+) {
+    target.store(Arc::new(rebuild_resident_shielded(slots)));
+}
 
 #[derive(Clone)]
 enum LoadedModuleReader {
@@ -537,13 +571,18 @@ impl LruReaderState {
         }
     }
 
-    fn clear_resident_readers(&mut self, metrics: &CacheMetrics) {
+    fn clear_resident_readers(
+        &mut self,
+        metrics: &CacheMetrics,
+        resident_shielded: &ArcSwap<ResidentShieldedDirectory>,
+    ) {
         while let Some((_, slot)) = self.slots.pop_lru() {
             metrics.remove_slot(&slot, false);
         }
         while let Some((_, slot)) = self.raw_slots.pop_lru() {
             metrics.remove_raw_slot(&slot, false);
         }
+        resident_shielded.store(Arc::new(Vec::new()));
     }
 }
 
@@ -567,6 +606,10 @@ pub(crate) struct SettledSegmentReaderCache {
     max_open_segments: usize,
     require_fs_verity: bool,
     inner: Mutex<LruReaderState>,
+    /// Sorted read-only snapshot of resident `ZSHRNG01` readers so warm
+    /// lookups in [`Self::get_resident_shielded`] avoid locking `inner`.
+    /// Updated only while holding `inner`.
+    resident_shielded: ArcSwap<ResidentShieldedDirectory>,
     payload_vouchers: RwLock<PayloadVouchers>,
     metrics: CacheMetrics,
     unary_read_phases: UnaryReadPhaseMetrics,
@@ -685,6 +728,7 @@ impl SettledSegmentReaderCache {
             max_open_segments,
             require_fs_verity,
             inner: Mutex::new(LruReaderState::new(max_open_segments)),
+            resident_shielded: ArcSwap::from_pointee(Vec::new()),
             payload_vouchers: RwLock::new(PayloadVouchers::default()),
             metrics: CacheMetrics(SEGMENT_KINDS.map(CacheKindMetrics::new)),
             unary_read_phases: UnaryReadPhaseMetrics::new(),
@@ -779,7 +823,12 @@ impl SettledSegmentReaderCache {
         role: StoreRole,
     ) {
         let mut inner = self.inner.lock();
-        let changed = Self::adopt_corpus_locked(&mut inner, &self.metrics, page_cache);
+        let changed = Self::adopt_corpus_locked(
+            &mut inner,
+            &self.metrics,
+            &self.resident_shielded,
+            page_cache,
+        );
         // Records the measurement the cache keeps, not `page_cache`, which an
         // older growth may have lost to a newer one. Recorded under the lock,
         // so the gauges never step back to an older measurement.
@@ -791,6 +840,7 @@ impl SettledSegmentReaderCache {
     fn adopt_corpus_locked(
         inner: &mut LruReaderState,
         metrics: &CacheMetrics,
+        resident_shielded: &ArcSwap<ResidentShieldedDirectory>,
         page_cache: SettledSegmentPageCache,
     ) -> bool {
         if page_cache.measured_through() < inner.page_cache.measured_through() {
@@ -800,7 +850,7 @@ impl SettledSegmentReaderCache {
         inner.page_cache = page_cache;
         if changed {
             inner.generation = inner.generation.wrapping_add(1);
-            inner.clear_resident_readers(metrics);
+            inner.clear_resident_readers(metrics, resident_shielded);
             inner.inflight.clear();
             inner.raw_inflight.clear();
         }
@@ -963,6 +1013,9 @@ impl SettledSegmentReaderCache {
         let removed_core = guard.slots.pop(&start_height);
         if let Some(slot) = &removed_core {
             self.metrics.remove_slot(slot, false);
+            if slot.shielded.is_some() {
+                publish_resident_shielded(&self.resident_shielded, &guard.slots);
+            }
         }
         let removed_raw = guard.raw_slots.pop(&start_height);
         if let Some(slot) = &removed_raw {
@@ -977,38 +1030,29 @@ impl SettledSegmentReaderCache {
     pub(crate) fn clear(&self) {
         let mut guard = self.inner.lock();
         guard.generation = guard.generation.wrapping_add(1);
-        guard.clear_resident_readers(&self.metrics);
+        guard.clear_resident_readers(&self.metrics, &self.resident_shielded);
     }
 
     /// Returns the already-open `ZSHRNG01` shielded segment reader without
-    /// opening files or waiting on an in-flight load.
+    /// locking the LRU mutex, opening files, or waiting on an in-flight load.
     #[must_use]
     pub(crate) fn get_resident_shielded(
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Option<Arc<SettledShieldedSegmentReader>> {
-        self.get_resident_module(entry, SettledSegmentKind::Shielded)
-            .and_then(|reader| match reader {
-                LoadedModuleReader::Shielded(inner) => Some(inner),
-                LoadedModuleReader::Supplement(_) => None,
-            })
-    }
-
-    fn get_resident_module(
-        &self,
-        entry: &SettledSegmentIndexEntry,
-        kind: SettledSegmentKind,
-    ) -> Option<LoadedModuleReader> {
-        let mut guard = self.inner.lock();
-        let slot = guard.slots.peek(&entry.start_height)?;
-        if slot.pin != *entry {
+        let directory = self.resident_shielded.load();
+        let index = directory
+            .binary_search_by_key(&entry.start_height, |resident| resident.start_height)
+            .ok()?;
+        let resident = &directory[index];
+        if resident.pin != *entry {
             return None;
         }
-        let reader = slot.module(kind)?;
-        guard.slots.promote(&entry.start_height);
-        drop(guard);
-        self.metrics.for_kind(kind).hits.increment(1);
-        Some(reader)
+        self.metrics
+            .for_kind(SettledSegmentKind::Shielded)
+            .hits
+            .increment(1);
+        Some(Arc::clone(&resident.reader))
     }
 
     /// Lazily opens (or returns cached) ONLY the `ZSHRNG01` shielded segment reader.
@@ -1145,15 +1189,18 @@ impl SettledSegmentReaderCache {
         entry: &SettledSegmentIndexEntry,
         reader: SettledShieldedSegmentReader,
     ) -> Result<(), SettledSegmentsError> {
-        if let Some(slot) = self.inner.lock().slots.peek_mut(&entry.start_height) {
+        let mut guard = self.inner.lock();
+        if let Some(slot) = guard.slots.peek_mut(&entry.start_height) {
             slot.check_pin(entry)?;
             if slot.shielded.is_some() {
                 slot.set_module(
                     LoadedModuleReader::Shielded(Arc::new(reader)),
                     &self.metrics,
                 );
+                publish_resident_shielded(&self.resident_shielded, &guard.slots);
             }
         }
+        drop(guard);
         Ok(())
     }
 
@@ -1444,6 +1491,7 @@ impl SettledSegmentReaderCache {
         expected_pin: &CacheIdentityPin,
         reader: LoadedModuleReader,
     ) -> Result<(), CachedOpenFailure> {
+        let mut directory_dirty = matches!(reader, LoadedModuleReader::Shielded(_));
         if let Some(existing) = guard.slots.get_mut(&start_height) {
             if existing.pin != *expected_pin {
                 return Err(CachedOpenFailure::ChainLinkage(format!(
@@ -1452,17 +1500,26 @@ impl SettledSegmentReaderCache {
                 )));
             }
             existing.set_module(reader, &self.metrics);
+            if directory_dirty {
+                publish_resident_shielded(&self.resident_shielded, &guard.slots);
+            }
             return Ok(());
         }
         while guard.slots.len() >= self.max_open_segments {
             let Some((_, slot)) = guard.slots.pop_lru() else {
                 break;
             };
+            if slot.shielded.is_some() {
+                directory_dirty = true;
+            }
             self.metrics.remove_slot(&slot, true);
         }
         let mut new_slot = CachedSlot::empty(expected_pin.clone());
         new_slot.set_module(reader, &self.metrics);
         let _ = guard.slots.put(start_height, new_slot);
+        if directory_dirty {
+            publish_resident_shielded(&self.resident_shielded, &guard.slots);
+        }
         Ok(())
     }
 
@@ -1611,4 +1668,185 @@ fn open_raw_block_module(
         cache.constrained(),
     )?;
     Ok(Arc::new(reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tempfile::{NamedTempFile, TempDir};
+    use zinder_canonical_facts::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
+    use zinder_core::{BlockHash, BlockId, CompactBlock, CompactChainMetadata, Network};
+
+    use super::*;
+    use crate::{
+        CanonicalSequenceCheckpoint,
+        settled_shielded_segment::{SettledShieldedSegmentWriter, ShieldedSegmentIdentity},
+    };
+
+    type TestOutcome = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn block_hash(height: u32) -> BlockHash {
+        let mut bytes = [0_u8; 32];
+        bytes[0..4].copy_from_slice(&height.to_be_bytes());
+        bytes[31] = 0x5a;
+        BlockHash::from_bytes(bytes)
+    }
+
+    fn build_shielded_entry(
+        dir: &Path,
+        start: u32,
+    ) -> Result<
+        (SettledSegmentIndexEntry, Arc<SettledShieldedSegmentReader>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let start_height = BlockHeight::new(start);
+        let end_block = BlockId::new(start_height, block_hash(start));
+        let path = dir.join(format!("seg-{start}.zshrng"));
+        let staged = NamedTempFile::new_in(dir)?;
+        let span = ShieldedSegmentIdentity {
+            network: Network::ZcashRegtest,
+            artifact_schema_version: 1,
+            start_height,
+            end_block,
+            sha256: [0_u8; 32],
+            index_sha256: [0_u8; 32],
+            fs_verity_sha256: None,
+        };
+        let mut writer = SettledShieldedSegmentWriter::create(&path, staged, span)?;
+        let meta = CompactChainMetadata {
+            sapling_commitment_tree_size: 1,
+            orchard_commitment_tree_size: 1,
+            ironwood_commitment_tree_size: 0,
+        };
+        let prev = if start == 0 {
+            BlockHash::from_bytes([0_u8; 32])
+        } else {
+            block_hash(start - 1)
+        };
+        let compact = CompactBlock::empty(end_block, prev, 1_700_000_000 + start, meta);
+        writer.push(&compact, 64)?;
+        let identity = writer.finish()?;
+        let reader = Arc::new(SettledShieldedSegmentReader::open_file(
+            std::fs::File::open(&path)?,
+            &identity,
+            SettledShieldedSegmentOpenOptions {
+                require_fs_verity: false,
+                verify_full_payload: false,
+            },
+        )?);
+        let digest = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+            u64::from(start),
+            [u8::try_from(start % 251).unwrap_or(1); 32],
+        );
+        let checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
+            end_block,
+            u64::from(start),
+            digest,
+            64,
+        );
+        let entry = SettledSegmentIndexEntry {
+            start_height,
+            end_block,
+            end_sequence_checkpoint: checkpoint,
+            shielded_identity: identity,
+            supplement_identity: None,
+            has_supplement: false,
+        };
+        Ok((entry, reader))
+    }
+
+    #[test]
+    fn resident_shielded_lookup_is_lock_free_and_tracks_bounds_eviction_and_clear() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let cache = SettledSegmentReaderCache::new(dir.path(), 2, false)?;
+        let (entry_1, reader_1) = build_shielded_entry(dir.path(), 1)?;
+        let (entry_2, reader_2) = build_shielded_entry(dir.path(), 2)?;
+        let (entry_3, reader_3) = build_shielded_entry(dir.path(), 3)?;
+
+        cache.insert_verified_readers(&entry_1, Arc::clone(&reader_1), None)?;
+        cache.insert_verified_readers(&entry_2, Arc::clone(&reader_2), None)?;
+
+        // Hold the LRU mutex on this same thread: a mutex acquisition inside
+        // get_resident_shielded would deadlock immediately.
+        let inner_guard = cache.inner.lock();
+        let hit_1 = cache.get_resident_shielded(&entry_1);
+        let hit_2 = cache.get_resident_shielded(&entry_2);
+        assert!(hit_1.is_some_and(|found| Arc::ptr_eq(&found, &reader_1)));
+        assert!(hit_2.is_some_and(|found| Arc::ptr_eq(&found, &reader_2)));
+
+        let mut wrong_pin = entry_1.clone();
+        wrong_pin.has_supplement = true;
+        assert!(cache.get_resident_shielded(&wrong_pin).is_none());
+        drop(inner_guard);
+
+        // Inserting a third entry evicts the oldest slot (entry_1) from both
+        // the LRU map and the lock-free snapshot.
+        cache.insert_verified_readers(&entry_3, Arc::clone(&reader_3), None)?;
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_resident_shielded(&entry_1).is_none());
+        assert!(cache.get_resident_shielded(&entry_2).is_some());
+        assert!(cache.get_resident_shielded(&entry_3).is_some());
+
+        // Explicit evict and clear remove entries from the snapshot immediately.
+        assert!(cache.evict(entry_2.start_height));
+        assert!(cache.get_resident_shielded(&entry_2).is_none());
+        assert!(cache.get_resident_shielded(&entry_3).is_some());
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.get_resident_shielded(&entry_3).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resident_shielded_lookup_is_safe_under_concurrent_insert_evict_and_clear() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let cache = Arc::new(SettledSegmentReaderCache::new(dir.path(), 2, false)?);
+        let mut fixtures = Vec::new();
+        for height in 1..=4_u32 {
+            fixtures.push(build_shielded_entry(dir.path(), height)?);
+        }
+        let fixtures = Arc::new(fixtures);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let fixtures = Arc::clone(&fixtures);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    for (entry, expected_reader) in fixtures.iter() {
+                        if let Some(found) = cache.get_resident_shielded(entry) {
+                            assert!(Arc::ptr_eq(&found, expected_reader));
+                        }
+                    }
+                }
+            }));
+        }
+
+        for round in 0..64_usize {
+            let (entry, reader) = &fixtures[round % fixtures.len()];
+            cache.insert_verified_readers(entry, Arc::clone(reader), None)?;
+            assert!(cache.len() <= 2);
+            if round % 5 == 0 {
+                let _ = cache.evict(entry.start_height);
+            }
+            if round % 13 == 0 {
+                cache.clear();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for handle in readers {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        assert!(cache.len() <= 2);
+        Ok(())
+    }
 }
