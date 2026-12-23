@@ -63,7 +63,7 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. [Use RocksDB for production `WalletIndex` traffic](../features.md#deployment-profiles). On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
 
-The examples below use public Testnet, [`grpcurl`](https://github.com/fullstorydev/grpcurl#installation), and `jq`. For a local Mainnet server with default settings, replace `testnet.wallet.zfnd.org:443` with `127.0.0.1:9102` and add `-plaintext` before `-d`. If your server has [gRPC reflection](configuration.md#public-status-and-reflection) turned off, give `grpcurl` the [protocol files](generating-bindings.md).
+The examples below use public Testnet, [`grpcurl`](https://github.com/fullstorydev/grpcurl#installation), and `jq`. To read the last ten blocks from a local Mainnet server with default settings, replace `testnet.wallet.zfnd.org:443` with `127.0.0.1:9102` and add `-plaintext` before `-d`. The sample address works only on Testnet. If your server has [gRPC reflection](configuration.md#public-status-and-reflection) turned off, give `grpcurl` the [protocol files](generating-bindings.md).
 
 ### Read the last ten blocks
 
@@ -88,9 +88,9 @@ You get ten lines. The last one matches `tip.json`. If the server answers `visib
 
 ### Look up a transparent address
 
-Find every payment to an address, including payments that were spent later. The server learns which address you ask about.
+Find the payments an address received, including payments that were spent later. The server learns which address you ask about.
 
-List the transactions that involve the address, oldest first.
+List the transactions that involve the address, oldest first. This example stops at block 4,773,502, and a reply holds up to 1,000 transactions.
 
 ```bash
 grpcurl -d '{"address": {"address": "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp"},
@@ -134,7 +134,7 @@ At block 4776350, this printed nothing because the address had already spent tha
 
 - **Zero values.** `grpcurl` hides fields that are zero, such as the first output’s index. Add `-emit-defaults` to show them.
 - **Post-quantum addresses.** Look in `postQuantumOutputs` instead. Their output indexes continue after the last entry in `transparentOutputs`.
-- **Long histories.** A reply holds up to 1,000 transactions. If the last one has a `cursor`, send it as `from_cursor` to [read the next page](../architecture/wallet-data-plane.md#transaction-history).
+- **Long histories.** If the last transaction in a reply has a `cursor`, send it as `from_cursor` to [read the next page](../architecture/wallet-data-plane.md#transaction-history).
 
 ### Follow new deposits
 
@@ -164,18 +164,23 @@ The command prints nothing until something happens. `chainCommitted` means that 
 **Don’t look for deposits in the unspent list.** A deposit leaves that list as soon as it’s spent. Build your records from the address history.
 
 1. Call `ChainEventsResumePoint`. Keep its `throughBlock` and `resumeCursor`.
-2. [Read the address history](#look-up-a-transparent-address) from block 1 through that block, including every page. For each reply, compare the `visibleTip` in its `header` with `throughBlock`. Read again if the tip is lower, or if it has the same height but a different hash. That server is behind or on another fork.
-3. Read each transaction’s block. If its `blockHash` differs from the one in the history, repeat step 2. Record every output that pays your address, with its transaction ID, output index, amount, and block height. The ID and index together identify one deposit.
-4. Save the deposits and the cursor in one database transaction.
-5. Call `TransparentAddressChainEvents` with the saved cursor. For each event:
+2. [Read the address history](#look-up-a-transparent-address) from block 1 through that block, including every page. Remove the `jq` filter so you can see each reply’s `header`.
+3. Check that each reply comes from the same chain as `throughBlock`. A server on another fork can leave out a deposit.
+   - If `header.chainEpoch.visibleTip` is lower than `throughBlock`, the server is behind. Read again.
+   - Otherwise, call `BlockIdBySelector` for the height of `throughBlock`, with `at_visible_tip` set to that `visibleTip`. If the hash differs from `throughBlock`, start again.
+4. Call `CompactBlock` for each transaction’s block, with the same `at_visible_tip`. If its hash differs from the one in the history, start again. Record every output that pays your address, with its transaction ID, output index, amount, block height, and block hash. The ID and index together identify one deposit.
+5. Save the deposits and the cursor in one database transaction.
+6. Call `TransparentAddressChainEvents` with the saved cursor. For each event:
    - On `chainReorged`, first remove the deposits at or above `reverted.startHeight` and undo their credits.
-   - Repeat steps 2 and 3 for the blocks from `committed.startHeight` through `committed.endHeight`. This time, compare the reply with the event’s `committed.chainEpoch.visibleTip`.
+   - Repeat steps 2 through 4 for the blocks from `committed.startHeight` through `committed.endHeight`. This time, compare with the event’s `committed.chainEpoch.visibleTip` instead of `throughBlock`.
    - Save the changes and the event’s `cursor` in one database transaction.
-6. Credit each deposit once, when it has the confirmations you require. `VisibleTipBlock` gives the current height.
+7. Before you credit a deposit, call `Transaction` with `status_only` set to `true`. Check that it’s still mined in the block you recorded and has the `confirmations` you require. Credit each deposit once.
 
-If the connection drops, repeat step 5 with your last saved cursor.
+If the connection drops, repeat step 6 with your last saved cursor.
 
-**The cursor of a quiet address expires.** The server keeps events for [seven days by default](../architecture/chain-events.md#retention), and the stream sends no new cursor while nothing happens. If you’ve saved no new cursor for half that time, start again from step 1.
+If a server refuses `at_visible_tip` with `CHAIN_EPOCH_PIN_UNAVAILABLE`, start again from step 1.
+
+**A saved cursor can expire.** The server keeps events for [seven days by default](../architecture/chain-events.md#retention). A quiet address can go longer than that without a new cursor. If you’ve saved no new cursor for half that time, start again from step 1.
 
 Also start again if the server refuses your cursor with `CHAIN_EVENT_CURSOR_EXPIRED` or `STORE_REPLACED`. In code, match the [error reason](../architecture/chain-events.md#errors), not the message.
 
@@ -255,9 +260,19 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
    settled tip height <settled-tip>
    ```
 
+### Endpoint and network
+
+To use your own [Testnet `wallet` server](../runbooks/deploying.md#processes-and-canonical-ports), run the quickstart with `cargo run -- http://127.0.0.1:19102 testnet`.
+
+The client checks the network before reading chain data. For example, passing `mainnet` with the public Testnet address gives this error.
+
+```text
+Error: NetworkMismatch { expected: ZcashMainnet, actual: "zcash-testnet" }
+```
+
 ### Read an address in Rust
 
-Find every payment to a public Testnet address, including payments that were spent later. The program asks for the [address history](#look-up-a-transparent-address), then reads the amounts from the blocks. The server learns which address you look up.
+Find the payments that a public Testnet address received up to block 4,773,502, including payments that were spent later. The program reads one page of the [address history](#look-up-a-transparent-address), up to 1,000 transactions, then reads the amounts from the blocks. The server learns which address you look up.
 
 1. Create a project with Rust 1.100 or later.
 
@@ -290,7 +305,7 @@ Find every payment to a public Testnet address, including payments that were spe
        })?;
        let lock_hash = TransparentLockHash::of_address(ADDRESS, network)?;
 
-       // Every read below answers from this one point in the chain.
+       // Every read uses this snapshot, even with `at_epoch: None`.
        let snapshot = index.snapshot().await?;
        let mut history = snapshot
            .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
@@ -342,17 +357,7 @@ Find every payment to a public Testnet address, including payments that were spe
    5227500 zatoshis in block 4773502, output e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2:0
    ```
 
-The program reads one page of up to 1,000 transactions. If the last entry has a `cursor`, pass it as `from_cursor` to read the next page. To keep up with new payments, call `chain_events_resume_point` and `chain_events_with_filter` as in [Record every deposit](#record-every-deposit).
-
-### Endpoint and network
-
-For your own `wallet` server on the [Testnet Compose ports](../runbooks/deploying.md#processes-and-canonical-ports), run `cargo run -- http://127.0.0.1:19102 testnet`.
-
-The client checks the network before reading chain data. For example, passing `mainnet` with the public Testnet address gives this error.
-
-```text
-Error: NetworkMismatch { expected: ZcashMainnet, actual: "zcash-testnet" }
-```
+To read the next page, pass the `cursor` of the last entry as `from_cursor`. The program drops it when it takes `artifact`, so save it first. To keep up with new payments, call `chain_events_resume_point` before you read the history, then follow [Record every deposit](#record-every-deposit) with `chain_events_with_filter`.
 
 ### TLS
 
@@ -449,7 +454,7 @@ fn next_step(error: &IndexerError) -> &'static str {
         RetryPolicy::RetryWithBackoff => "wait, then retry the read",
         RetryPolicy::RefreshChainEpoch => "take a new snapshot and restart the operation",
         RetryPolicy::RefreshMempoolSnapshot => "read a new mempool snapshot, then resubscribe",
-        RetryPolicy::RestartFromEarliestRetained => "rebuild from the earliest retained event",
+        RetryPolicy::RestartFromEarliestRetained => "rebuild from a new resume point",
         RetryPolicy::Resnapshot => "rebuild followed state from a fresh snapshot",
         RetryPolicy::OperatorActionRequired | RetryPolicy::ClientError => "stop and report",
         _ => "report an unrecognized policy",

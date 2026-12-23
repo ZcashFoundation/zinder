@@ -78,7 +78,7 @@ If `grpcurl` cannot find `service.proto`, check your working directory. You can 
 
 ## Check the native API
 
-The native servers support gRPC reflection, so tools such as [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files. If your tool says that reflection is unimplemented, give it the [protocol files](generating-bindings.md).
+The native servers support gRPC reflection, so tools such as [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files. An older tool may say that reflection is unimplemented. If yours does, give it the [protocol files](generating-bindings.md).
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
