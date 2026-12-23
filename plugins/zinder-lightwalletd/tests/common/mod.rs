@@ -241,6 +241,17 @@ macro_rules! delegate_wallet_query_api {
                     .await
             }
 
+            async fn transparent_addresses_unspent_outputs_on_demand(
+                &self,
+                request: zinder_query::TransparentAddressesUnspentOutputsBatchRequest,
+                at_epoch_id: Option<zinder_core::ChainEpochId>,
+            ) -> Result<Vec<zinder_query::TransparentAddressUnspentOutputs>, zinder_query::QueryError> {
+                $(self.$before().await;)?
+                self.$field
+                    .transparent_addresses_unspent_outputs_on_demand(request, at_epoch_id)
+                    .await
+            }
+
             async fn transparent_address_tx_ids_in_range(
                 &self,
                 request: zinder_query::TransparentAddressTxIdsInRangeRequest,

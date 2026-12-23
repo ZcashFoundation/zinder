@@ -683,6 +683,36 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         .await
     }
 
+    /// Opens on-demand unspent-output streams for every address in `request`,
+    /// returning one stream per entry in exact request order at one pinned
+    /// chain epoch.
+    ///
+    /// Engines that support batched first-page reads preload the initial page
+    /// for each address in bounded chunks and spawn background continuation
+    /// tasks only for addresses whose first page reports more rows.
+    async fn transparent_addresses_unspent_outputs_on_demand(
+        &self,
+        request: TransparentAddressesUnspentOutputsBatchRequest,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Vec<TransparentAddressUnspentOutputs>, QueryError> {
+        let mut streams = Vec::with_capacity(request.lock_hashes.len());
+        for lock_hash in request.lock_hashes {
+            let stream = self
+                .transparent_address_unspent_outputs_on_demand(
+                    TransparentAddressUnspentOutputsRequest {
+                        lock_hash,
+                        start_height: request.start_height,
+                    },
+                    request.first_page_size,
+                    at_epoch_id,
+                )
+                .await?
+                .with_on_demand_page_limit(request.page_size_limit);
+            streams.push(stream);
+        }
+        Ok(streams)
+    }
+
     /// Reads a bounded page of transparent-address tx-history index
     /// artifacts.
     ///
@@ -1327,6 +1357,21 @@ pub struct TransparentAddressUnspentOutputsRequest {
     /// Wallet-birthday floor: minimum mined height to include.
     /// `BlockHeight::new(0)` means scan from genesis.
     pub start_height: BlockHeight,
+}
+
+/// Request parameters for opening on-demand unspent-output streams across
+/// multiple transparent addresses at one pinned chain epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransparentAddressesUnspentOutputsBatchRequest {
+    /// Transparent lock hashes to read, in request order.
+    pub lock_hashes: Vec<TransparentLockHash>,
+    /// Wallet-birthday floor: minimum mined height to include.
+    /// `BlockHeight::new(0)` means scan from genesis.
+    pub start_height: BlockHeight,
+    /// Row count for each address's initial page.
+    pub first_page_size: NonZeroU16,
+    /// Maximum row count for subsequent on-demand pages.
+    pub page_size_limit: NonZeroU16,
 }
 
 /// Spend status of a batch of transparent outpoints, read at one chain epoch.

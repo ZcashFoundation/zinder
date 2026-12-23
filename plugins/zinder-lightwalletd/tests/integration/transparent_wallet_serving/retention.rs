@@ -51,7 +51,7 @@ async fn publish_during_lookup(read: AddressRead, cancel: bool) -> eyre::Result<
     let epoch = inner.visible_tip_block(None).await?.chain_epoch.id;
     let query = PausedAddressQuery {
         inner: inner.clone(),
-        pause_at: usize::from(matches!(read, AddressRead::Outputs)),
+        pause_at: 0,
         reads: Arc::default(),
         paused: Arc::default(),
         resume: Arc::default(),
