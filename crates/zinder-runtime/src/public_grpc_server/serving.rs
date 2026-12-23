@@ -44,19 +44,38 @@ use tonic::{
     transport::server::{Connected, TcpConnectInfo},
 };
 use tower::{
-    Layer, Service, ServiceBuilder, ServiceExt as _,
+    Layer, Service, ServiceBuilder,
     layer::util::{Identity, Stack},
 };
 
 use super::{
     GrpcDeadline, GrpcProxyProtocol, HTTP2_KEEPALIVE_INTERVAL, HTTP2_KEEPALIVE_TIMEOUT,
     HTTP2_MAX_LOCAL_ERROR_RESETS, HTTP2_MAX_SEND_BUF_SIZE, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
-    RELEASE_PROBES_METRIC, grpc_timeout, proxy_protocol,
+    RELEASE_PROBES_METRIC, SEND_STALLS_METRIC, grpc_timeout, proxy_protocol,
     public_status_route::PublicStatusRoute,
-    release_gate::{GateObserver, ReleaseGate},
+    release_gate::{
+        DEFAULT_ENDED_STREAM_BUDGET_BYTES, EndedStreamBudget, EndedStreamStallWatch, GateObserver,
+        ReleaseGate, ReleaseGatedBody, scope_deferred_response,
+    },
     stream_reset::{ResettableStreams, resettable},
     tls::{HTTP1_ALPN, HTTP2_ALPN, ListenerTls, PublicGrpcTls, TLS_HANDSHAKE_TIMEOUT},
 };
+
+/// Peer address metadata scoped to a stream task so plaintext connections
+/// avoid cloning `TcpConnectInfo` and allocating `http::Extensions` on every RPC.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ConnectionPeer {
+    pub(super) remote_addr: Option<SocketAddr>,
+    pub(super) is_tls: bool,
+}
+
+tokio::task_local! {
+    static CURRENT_CONNECTION_PEER: ConnectionPeer;
+}
+
+pub(super) fn current_connection_peer() -> Option<ConnectionPeer> {
+    CURRENT_CONNECTION_PEER.try_with(|peer| *peer).ok()
+}
 use crate::{
     PublicStatus,
     http_listener::{accept_failure_needs_backoff, connection_io::ConnectionIo},
@@ -84,6 +103,7 @@ pub struct PublicGrpcServer<L = Identity, T = Identity> {
     public_status: Option<PublicStatus>,
     reflection: bool,
     gate_observer: GateObserver,
+    ended_stream_budget: usize,
 }
 
 impl PublicGrpcServer {
@@ -102,6 +122,7 @@ impl PublicGrpcServer {
             public_status: None,
             reflection: true,
             gate_observer: GateObserver::default(),
+            ended_stream_budget: DEFAULT_ENDED_STREAM_BUDGET_BYTES,
         }
     }
 
@@ -110,6 +131,14 @@ impl PublicGrpcServer {
     #[cfg(test)]
     pub(super) const fn with_write_stall_timeout(mut self, write_stall_timeout: Duration) -> Self {
         self.write_stall_timeout = write_stall_timeout;
+        self
+    }
+
+    /// Overrides the per-connection ended-stream byte budget so tests can
+    /// exercise the probe fallback path or custom caps.
+    #[cfg(test)]
+    pub(super) const fn with_ended_stream_budget(mut self, ended_stream_budget: usize) -> Self {
+        self.ended_stream_budget = ended_stream_budget;
         self
     }
 
@@ -187,6 +216,7 @@ impl<L, T> PublicGrpcServer<L, T> {
             public_status: self.public_status,
             reflection: self.reflection,
             gate_observer: self.gate_observer,
+            ended_stream_budget: self.ended_stream_budget,
         }
     }
 
@@ -209,6 +239,7 @@ impl<L, T> PublicGrpcServer<L, T> {
             public_status: self.public_status,
             reflection: self.reflection,
             gate_observer: self.gate_observer,
+            ended_stream_budget: self.ended_stream_budget,
         }
     }
 
@@ -350,6 +381,7 @@ where
             .server
             .tls
             .map(|settings| ListenerTls::start(settings, accept_http1, drain.clone()));
+        let attach_plain_connect_info = self.server.proxy_protocol.is_enabled();
         let connections = Connections {
             builder: connection_builder(
                 accept_http1 || tls.is_some(),
@@ -360,21 +392,24 @@ where
             pending_proxy_headers: Arc::new(Semaphore::new(MAX_PENDING_PROXY_HEADERS)),
             proxy_protocol: self.server.proxy_protocol,
             tls,
-            gate_state: GateState {
+            gate_state: Arc::new(GateState {
                 observer: self.server.gate_observer,
                 release_probes: metrics::counter!(RELEASE_PROBES_METRIC),
-            },
+                ended_stream_budget: self.server.ended_stream_budget,
+                attach_plain_connect_info,
+            }),
         };
         connections.serve(listener, service, signal, drain).await;
         Ok(())
     }
 }
 
-/// Shared release-gate state cloned for every connection and request of one listener.
-#[derive(Clone)]
+/// Shared release-gate state shared across every connection and request of one listener.
 struct GateState {
     observer: GateObserver,
     release_probes: metrics::Counter,
+    ended_stream_budget: usize,
+    attach_plain_connect_info: bool,
 }
 
 /// How the listener serves each connection it accepts.
@@ -385,7 +420,7 @@ struct Connections {
     pending_proxy_headers: Arc<Semaphore>,
     tls: Option<Arc<ListenerTls>>,
     proxy_protocol: GrpcProxyProtocol,
-    gate_state: GateState,
+    gate_state: Arc<GateState>,
 }
 
 impl Connections {
@@ -467,7 +502,8 @@ impl Connections {
         disable_nagle(&stream);
         let connection_drain = drain.clone();
         let builder = self.builder.clone();
-        let gate_state = self.gate_state.clone();
+        let gate_state = Arc::clone(&self.gate_state);
+        let send_stall_timeout = self.send_stall_timeout;
         let write_stall_timeout = self.write_stall_timeout;
         tracker.spawn(resettable(
             async move {
@@ -480,46 +516,86 @@ impl Connections {
                     local_addr: stream.local_addr().ok(),
                     remote_addr: Some(remote_addr),
                 };
-                match tls {
-                    Some(tls) => {
-                        let stream = tls
-                            .accept(
-                                GrpcSocket {
-                                    io: TokioIo::new(ConnectionIo::new(
-                                        TokioIo::new(stream),
-                                        write_stall_timeout,
-                                        None,
-                                    )),
-                                    connect_info,
-                                },
-                                &connection_drain,
-                            )
-                            .await;
-                        if let Some(stream) = stream {
-                            serve_tls_connection(
-                                builder,
-                                stream,
-                                service,
-                                gate_state,
-                                connection_drain,
-                            )
-                            .await;
-                        }
-                    }
-                    None => {
-                        serve_connection(
-                            builder,
-                            ConnectionIo::new(TokioIo::new(stream), write_stall_timeout, None),
-                            connection_service(service, connect_info, gate_state),
-                            connection_drain,
+                let ended_budget = Arc::new(EndedStreamBudget::new(gate_state.ended_stream_budget));
+                let conn_gate = ConnectionGate {
+                    state: gate_state,
+                    ended_budget,
+                    send_stall_timeout,
+                    drain: connection_drain,
+                };
+                if let Some(tls) = tls {
+                    let stream = tls
+                        .accept(
+                            GrpcSocket {
+                                io: TokioIo::new(ConnectionIo::new(
+                                    TokioIo::new(stream),
+                                    write_stall_timeout,
+                                    None,
+                                )),
+                                connect_info,
+                            },
+                            &conn_gate.drain,
                         )
                         .await;
+                    if let Some(stream) = stream {
+                        serve_tls_connection(builder, stream, service, conn_gate).await;
                     }
+                } else {
+                    serve_plain_connection(
+                        builder,
+                        (stream, connect_info),
+                        service,
+                        conn_gate,
+                        write_stall_timeout,
+                    )
+                    .await;
                 }
             },
-            self.send_stall_timeout,
+            send_stall_timeout,
         ));
     }
+}
+
+async fn serve_plain_connection<S, ResponseBody>(
+    builder: auto::Builder<ResettableStreams>,
+    (stream, connect_info): (TcpStream, TcpConnectInfo),
+    service: S,
+    conn_gate: ConnectionGate,
+    write_stall_timeout: Duration,
+) where
+    S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<axum::BoxError>,
+    ResponseBody: http_body::Body<Data = Bytes> + Send + 'static,
+    ResponseBody::Error: Into<axum::BoxError>,
+{
+    let peer = ConnectionPeer {
+        remote_addr: connect_info.remote_addr(),
+        is_tls: false,
+    };
+    let plain_connect_info = conn_gate
+        .state
+        .attach_plain_connect_info
+        .then_some(connect_info);
+    let requests = connection_service(
+        service,
+        peer,
+        plain_connect_info,
+        Arc::new(ConnectionReleaseGate {
+            state: Arc::clone(&conn_gate.state),
+            ended_budget: Arc::clone(&conn_gate.ended_budget),
+        }),
+    );
+    serve_connection(
+        builder,
+        ConnectionIo::new(TokioIo::new(stream), write_stall_timeout, None),
+        requests,
+        conn_gate,
+    )
+    .await;
 }
 
 fn disable_nagle(stream: &TcpStream) {
@@ -575,12 +651,23 @@ impl ListenerTls {
     }
 }
 
+struct ConnectionGate {
+    state: Arc<GateState>,
+    ended_budget: Arc<EndedStreamBudget>,
+    send_stall_timeout: Duration,
+    drain: CancellationToken,
+}
+
+struct ConnectionReleaseGate {
+    state: Arc<GateState>,
+    ended_budget: Arc<EndedStreamBudget>,
+}
+
 async fn serve_tls_connection<S, ResponseBody>(
     builder: auto::Builder<ResettableStreams>,
     stream: TlsStream<GrpcSocket>,
     service: S,
-    gate_state: GateState,
-    drain: CancellationToken,
+    conn_gate: ConnectionGate,
 ) where
     S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
         + Clone
@@ -597,13 +684,20 @@ async fn serve_tls_connection<S, ResponseBody>(
         _ => return,
     };
     let connect_info = stream.connect_info();
-    serve_connection(
-        builder,
-        TokioIo::new(stream),
-        connection_service(service, connect_info, gate_state),
-        drain,
-    )
-    .await;
+    let peer = ConnectionPeer {
+        remote_addr: connect_info.get_ref().remote_addr(),
+        is_tls: true,
+    };
+    let requests = connection_service(
+        service,
+        peer,
+        Some(connect_info),
+        Arc::new(ConnectionReleaseGate {
+            state: Arc::clone(&conn_gate.state),
+            ended_budget: Arc::clone(&conn_gate.ended_budget),
+        }),
+    );
+    serve_connection(builder, TokioIo::new(stream), requests, conn_gate).await;
 }
 
 struct GrpcSocket {
@@ -665,36 +759,59 @@ impl AsyncWrite for GrpcSocket {
     clippy::significant_drop_tightening,
     reason = "the connection must stay alive across the select that drives it"
 )]
-async fn serve_connection<I, S>(
+async fn serve_connection<I, S, RespBody>(
     builder: auto::Builder<ResettableStreams>,
     io: I,
     requests: S,
-    drain: CancellationToken,
+    conn_gate: ConnectionGate,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     S: hyper::service::Service<
             http::Request<Incoming>,
-            Response = http::Response<Body>,
+            Response = http::Response<RespBody>,
             Error = axum::BoxError,
         >,
     S::Future: Send + 'static,
+    RespBody: http_body::Body<Data = Bytes> + Send + 'static,
+    RespBody::Error: Into<axum::BoxError>,
 {
     let mut connection = std::pin::pin!(builder.serve_connection(io, requests));
+    let mut budget_stall = EndedStreamStallWatch::new(conn_gate.send_stall_timeout);
     let mut draining = false;
     loop {
         tokio::select! {
-            outcome = connection.as_mut() => {
-                if let Err(error) = outcome {
-                    tracing::debug!(
-                        target: "zinder::runtime",
-                        event = "grpc_connection_closed",
-                        error = %error,
-                        "gRPC connection ended with an error"
-                    );
+            outcome = std::future::poll_fn(|cx| match connection.as_mut().poll(cx) {
+                Poll::Ready(outcome) => Poll::Ready(Ok(outcome)),
+                Poll::Pending => {
+                    if budget_stall.poll_stalled(&conn_gate.ended_budget, cx) {
+                        Poll::Ready(Err(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }) => {
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            target: "zinder::runtime",
+                            event = "grpc_connection_closed",
+                            error = %error,
+                            "gRPC connection ended with an error"
+                        );
+                    }
+                    Err(()) => {
+                        metrics::counter!(SEND_STALLS_METRIC).increment(1);
+                        tracing::debug!(
+                            target: "zinder::runtime",
+                            event = "grpc_connection_budget_stalled",
+                            "gRPC connection closed after budgeted ended-stream bytes stalled"
+                        );
+                    }
                 }
                 break;
             }
-            () = drain.cancelled(), if !draining => {
+            () = conn_gate.drain.cancelled(), if !draining => {
                 draining = true;
                 connection.as_mut().graceful_shutdown();
             }
@@ -726,15 +843,18 @@ fn connection_builder(
 
 /// Adapts `service` to one connection.
 ///
-/// Each request carries the connection's `connect_info`. Each response is
-/// sent through a [`ReleaseGate`].
+/// Plaintext connections scope `peer` via task-local inside [`GateFuture`]
+/// rather than cloning `TcpConnectInfo` into `http::Extensions` on every RPC.
+/// TLS connections retain `TlsConnectInfo` in request extensions. Each
+/// response is returned unboxed inside [`ReleaseGatedBody`].
 fn connection_service<S, ResponseBody, C>(
     service: S,
-    connect_info: C,
-    gate_state: GateState,
+    peer: ConnectionPeer,
+    tls_connect_info: Option<C>,
+    conn_gate: Arc<ConnectionReleaseGate>,
 ) -> impl hyper::service::Service<
     http::Request<Incoming>,
-    Response = http::Response<Body>,
+    Response = http::Response<ReleaseGatedBody<Body>>,
     Error = axum::BoxError,
     Future: Send + 'static,
 >
@@ -751,19 +871,119 @@ where
 {
     hyper::service::service_fn(move |request: http::Request<Incoming>| {
         let mut request = request.map(Body::new);
-        request.extensions_mut().insert(connect_info.clone());
-        let gate = ReleaseGate {
-            probe_window: request.version() == http::Version::HTTP_2,
-            observer: gate_state.observer.clone(),
-            release_probes: gate_state.release_probes.clone(),
-        };
-        let mut service = service.clone();
-        async move {
-            service.ready().await.map_err(Into::into)?;
-            let response = grpc_timeout::transport_response(service.call(request).await)?;
-            Ok(gate.apply(response))
+        if let Some(connect_info) = &tls_connect_info {
+            request.extensions_mut().insert(connect_info.clone());
+        }
+        let probe_window = request.version() == http::Version::HTTP_2;
+        let native_http2_grpc = probe_window
+            && request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|content_type| {
+                    let bytes = content_type.as_bytes();
+                    bytes == b"application/grpc" || bytes.starts_with(b"application/grpc+")
+                });
+        GateFuture {
+            state: GateFutureState::Readying {
+                service: service.clone(),
+                request: Some(request),
+            },
+            peer,
+            probe_window,
+            native_http2_grpc,
+            conn_gate: Arc::clone(&conn_gate),
         }
     })
+}
+
+enum GateFutureState<S, F> {
+    Readying {
+        service: S,
+        request: Option<http::Request<Body>>,
+    },
+    Calling(Pin<Box<F>>),
+    Done,
+}
+
+/// Polls one listener request with [`ConnectionPeer`] and deferred call-body
+/// handoff active, returning an unboxed [`ReleaseGatedBody`].
+struct GateFuture<S: Service<http::Request<Body>>> {
+    state: GateFutureState<S, S::Future>,
+    peer: ConnectionPeer,
+    probe_window: bool,
+    native_http2_grpc: bool,
+    conn_gate: Arc<ConnectionReleaseGate>,
+}
+
+impl<S: Service<http::Request<Body>>> Unpin for GateFuture<S> {}
+
+impl<S, ResponseBody> Future for GateFuture<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<ResponseBody>> + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<axum::BoxError>,
+    ResponseBody: http_body::Body<Data = Bytes> + Send + 'static,
+    ResponseBody::Error: Into<axum::BoxError>,
+{
+    type Output = Result<http::Response<ReleaseGatedBody<Body>>, axum::BoxError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let (polled, handoff) = CURRENT_CONNECTION_PEER.sync_scope(this.peer, || {
+            scope_deferred_response(this.native_http2_grpc, || {
+                loop {
+                    match &mut this.state {
+                        GateFutureState::Readying { service, request } => {
+                            match service.poll_ready(cx) {
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(Err(error)) => {
+                                    this.state = GateFutureState::Done;
+                                    return Poll::Ready(Err(error.into()));
+                                }
+                                Poll::Ready(Ok(())) => {
+                                    let Some(request) = request.take() else {
+                                        this.state = GateFutureState::Done;
+                                        return Poll::Ready(Err(Box::new(io::Error::other(
+                                            "request polled after completion",
+                                        ))));
+                                    };
+                                    let future = service.call(request);
+                                    this.state = GateFutureState::Calling(Box::pin(future));
+                                }
+                            }
+                        }
+                        GateFutureState::Calling(future) => {
+                            return match future.as_mut().poll(cx) {
+                                Poll::Pending => Poll::Pending,
+                                Poll::Ready(outcome) => {
+                                    this.state = GateFutureState::Done;
+                                    Poll::Ready(grpc_timeout::transport_response(outcome))
+                                }
+                            };
+                        }
+                        GateFutureState::Done => {
+                            return Poll::Ready(Err(Box::new(io::Error::other(
+                                "response future polled after completion",
+                            ))));
+                        }
+                    }
+                }
+            })
+        });
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(response)) => {
+                let gate = ReleaseGate {
+                    probe_window: this.probe_window,
+                    observer: this.conn_gate.state.observer.clone(),
+                    release_probes: this.conn_gate.state.release_probes.clone(),
+                    ended_budget: Arc::clone(&this.conn_gate.ended_budget),
+                };
+                Poll::Ready(Ok(gate.apply_with(response, handoff)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
 }
 
 #[cfg(test)]
