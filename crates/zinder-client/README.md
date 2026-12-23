@@ -46,8 +46,8 @@ client needs a
 [native API address](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/public-endpoints.md#native-hosts).
 The lightwalletd address serves a different protocol.
 
-[Integration surfaces](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
-covers your own server, TLS, and matching the client to the server version.
+To use your own server, [choose its address and network](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#endpoint-and-network)
+and a client release that [matches the server](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#match-your-client-to-the-server).
 
 ## Connect through a private CA or proxy
 

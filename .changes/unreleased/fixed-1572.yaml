@@ -1,5 +1,5 @@
 kind: fixed
-body: When a server is too old for `zinder-client`, the error now names the client version, the contract revision the server speaks, the revision the client requires, and whether to upgrade the server or switch to the matching client release.
+body: When a server's contract revision is too old, the `zinder-client` error now tells you to upgrade the server or use the matching client release. It names your client version, the server's revision, and the oldest revision the client accepts.
 time: 2026-12-23T11:09:59.342790512Z
 custom:
     Bump: patch
