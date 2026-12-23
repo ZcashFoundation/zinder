@@ -98,16 +98,34 @@ async fn verify_slot_reuse(fixture: &AcceptanceStore, encoding: &str, end: EndRa
     let mut body = wide.into_body();
     let first = CompactBlock::decode(next_web_payload(&mut body, encoding, 0).await?)?;
     assert_eq!(first.height, 1);
-    later_chunk_read_at_gate(&reader).await?;
 
     // Keep a stalled response unread until the next call has used the slot.
     let stale_body = match end {
         EndRange::Cancel => {
+            // Drain chunk-1 frames until the pull-driven stream starts reading
+            // the gated second chunk, then cancel mid-read.
+            let gate_wait = later_chunk_read_at_gate(&reader);
+            tokio::pin!(gate_wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    reached = &mut gate_wait => {
+                        reached?;
+                        break;
+                    }
+                    frame = body.frame() => {
+                        let frame = frame
+                            .ok_or_else(|| eyre!("browser range ended before gated chunk"))??;
+                        ensure!(frame.is_data(), "unexpected non-data frame before gated chunk");
+                    }
+                }
+            }
             drop(body);
             None
         }
         EndRange::StopReading => {
-            tokio::time::advance(STALL + Duration::from_millis(1)).await;
+            // Leave `body` unpolled after the first data frame so
+            // GrpcSendStallLayer keeps its send-stall timer armed.
             Some(body)
         }
     };
@@ -123,8 +141,16 @@ async fn verify_slot_reuse(fixture: &AcceptanceStore, encoding: &str, end: EndRa
         .parse::<i32>()?;
     assert!((500..=1500).contains(&delay_ms));
 
+    if stale_body.is_some() {
+        tokio::time::advance(STALL + Duration::from_millis(1)).await;
+    }
     gate.add_permits(1);
     let admitted = server.oneshot(range_request(encoding, 1)?).await?;
+    ensure!(
+        admitted.headers().get("grpc-status").is_none(),
+        "admitted request unexpectedly failed with headers {:?}",
+        admitted.headers()
+    );
     let mut next = admitted.into_body();
     let first = CompactBlock::decode(next_web_payload(&mut next, encoding, 0).await?)?;
     assert_eq!(first.height, 1);

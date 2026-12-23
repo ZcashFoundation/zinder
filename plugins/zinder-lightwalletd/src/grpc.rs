@@ -317,6 +317,18 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         self
     }
 
+    /// Overrides the detected container memory budget used to size local
+    /// encoded block-range reader permits (`None` selects the unconstrained
+    /// default pool; values in `1..=8 GiB` select the constrained pool).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_local_range_memory_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.block_methods = self
+            .block_methods
+            .with_local_range_memory_budget(budget_bytes);
+        self
+    }
+
     /// Sets how old the served tip may be before `GetLatestBlock` and
     /// `GetLightdInfo` fail with `UNAVAILABLE`.
     ///

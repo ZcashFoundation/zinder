@@ -629,6 +629,10 @@ Each setting has an environment variable and a TOML field. The usage column show
 
 </div>
 
+### Block-range stream concurrency and local read fairness
+
+The shipped default of `lightwalletd.max_concurrent_block_range_streams = 100` protects memory-constrained deployments. On trusted high-concurrency endpoints or aggregators (for example when serving 256 concurrent streams), raise this setting (such as to 256 or higher, up to 2560) when memory allows and slot wait or refusal metrics rise. On local storage, resident streams pull-read up to 256 KiB inline and yield every 32 KiB emitted instead of eager 1 MiB producer buffering, and containers with 8 GiB or less memory automatically tighten concurrent local cold blocking reads from 40 to 16 (6 sparse, 4 dense, and 6 shared) to curb disk thrashing.
+
 ### Tree-state coverage by engine
 
 [Tree-state densification](../architecture/chain-ingestion.md#tree-state-densification) applies to RocksDB. On PostgreSQL, leave the section unset or set `enabled = false`. The PostgreSQL `light-wallet` preset writes a checkpoint at every height during construction.

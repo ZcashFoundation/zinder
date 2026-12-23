@@ -18,17 +18,22 @@
 use std::{
     mem::size_of,
     num::{NonZeroU32, NonZeroUsize},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwapOption;
 use lru::LruCache;
-
 use prost::Message as _;
+use tokio::sync::Notify;
+use tokio_stream::Stream;
 use tonic::{Code, Status};
+use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds, ChainEpoch,
     ChainEpochId, CompactBlock, Network, NetworkUpgradeActivations,
@@ -48,9 +53,12 @@ use zinder_store::{
 use crate::block_range::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, BlockRangeChunks,
     BlockRangeContinuity, BlockRangeResponse, BlockRangeSink, BlockRangeStage,
-    BlockRangeStreamLimit, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, EncodedRangeReadPermit,
-    FirstChunkHold, LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
-    LocalReadLane, RangeBlock, RangeReadBackend, classify_local_read_lane,
+    BlockRangeStreamLimit, BlockRangeStreamSlot, CHUNK_YIELD_EVERY,
+    DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, EncodedRangeReadPermit, FirstChunkHold,
+    LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
+    LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES, LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES,
+    LOCAL_RESIDENT_YIELD_QUANTUM_BYTES, LocalReadLane, MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING,
+    RangeBlock, RangeReadBackend, StreamItemEndsStream, classify_local_read_lane,
 };
 use crate::compact_block_messages::{CompactBlockShape, ironwood_active_at_or_below};
 use crate::encoded_range::{EncodedFrameRangeRead, EncodedRangeRead};
@@ -579,11 +587,112 @@ impl SettledUnaryBlockCache {
 }
 
 #[derive(Clone)]
+struct LightdInfoTemplate {
+    activations: NetworkUpgradeActivations,
+    transparent_address_support: bool,
+    serves_post_quantum_addresses: bool,
+    base_info: lightwalletd::LightdInfo,
+}
+
+impl LightdInfoTemplate {
+    fn matches(
+        &self,
+        activations: &NetworkUpgradeActivations,
+        transparent_address_support: bool,
+        serves_post_quantum_addresses: bool,
+    ) -> bool {
+        self.transparent_address_support == transparent_address_support
+            && self.serves_post_quantum_addresses == serves_post_quantum_addresses
+            && self.activations == *activations
+    }
+}
+
+/// Pre-materialized immutable metadata for one published chain epoch, reused
+/// across `GetLatestBlock` and `GetLightdInfo` calls until the epoch changes.
+#[derive(Clone)]
+struct TipSnapshot {
+    id: ChainEpochId,
+    network: Network,
+    visible_tip_height: BlockHeight,
+    visible_tip_hash: BlockHash,
+    latest_block_id: lightwalletd::BlockId,
+    times: TipBlockTime,
+    lightd_info_template: Option<LightdInfoTemplate>,
+}
+
+impl TipSnapshot {
+    fn new(chain_epoch: &ChainEpoch, times: TipBlockTime) -> Self {
+        Self {
+            id: chain_epoch.id,
+            network: chain_epoch.network,
+            visible_tip_height: chain_epoch.visible_tip_height,
+            visible_tip_hash: chain_epoch.visible_tip_hash,
+            latest_block_id: lightwalletd::BlockId {
+                height: u64::from(chain_epoch.visible_tip_height.value()),
+                hash: encode_internal_block_hash(chain_epoch.visible_tip_hash).to_vec(),
+            },
+            times,
+            lightd_info_template: None,
+        }
+    }
+
+    fn matches(&self, chain_epoch: &ChainEpoch) -> bool {
+        self.id == chain_epoch.id
+            && self.network == chain_epoch.network
+            && self.visible_tip_height == chain_epoch.visible_tip_height
+            && self.visible_tip_hash == chain_epoch.visible_tip_hash
+    }
+}
+
+#[derive(Clone, Default)]
+struct TipSnapshotCache {
+    current: Arc<ArcSwapOption<TipSnapshot>>,
+}
+
+impl TipSnapshotCache {
+    fn matching(&self, chain_epoch: &ChainEpoch) -> Option<Arc<TipSnapshot>> {
+        let guard = self.current.load();
+        guard
+            .as_ref()
+            .filter(|snapshot| snapshot.matches(chain_epoch))
+            .cloned()
+    }
+
+    fn store_tip(&self, snapshot: &Arc<TipSnapshot>) {
+        self.current.rcu(|existing| {
+            if let Some(current) = existing.as_ref()
+                && (current.id > snapshot.id
+                    || (current.id == snapshot.id
+                        && current.visible_tip_height == snapshot.visible_tip_height
+                        && current.visible_tip_hash == snapshot.visible_tip_hash
+                        && current.network == snapshot.network))
+            {
+                return Some(Arc::clone(current));
+            }
+            Some(Arc::clone(snapshot))
+        });
+    }
+
+    fn store_lightd_info_template(&self, chain_epoch: &ChainEpoch, template: &LightdInfoTemplate) {
+        self.current.rcu(|existing| {
+            let current = existing.as_ref()?;
+            if !current.matches(chain_epoch) {
+                return Some(Arc::clone(current));
+            }
+            let mut updated = (**current).clone();
+            updated.lightd_info_template = Some(template.clone());
+            Some(Arc::new(updated))
+        });
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct BlockMethods {
     block_range_streams: BlockRangeStreamLimit,
     /// How old the served tip may be before the tip calls refuse it.
     pub(crate) stale_tip_limit: StaleTipLimit,
     tip_block_times: TipBlockTimeCache,
+    tip_snapshots: TipSnapshotCache,
     settled_unary_blocks: SettledUnaryBlockCache,
     node_tip_witness: NodeTipWitness,
     unix_clock: UnixClock,
@@ -617,6 +726,7 @@ impl Default for BlockMethods {
             ),
             stale_tip_limit: StaleTipLimit::DISABLED,
             tip_block_times: TipBlockTimeCache::default(),
+            tip_snapshots: TipSnapshotCache::default(),
             settled_unary_blocks: SettledUnaryBlockCache::default(),
             node_tip_witness: NodeTipWitness::default(),
             unix_clock: Arc::new(unix_now_seconds),
@@ -641,6 +751,7 @@ struct ServedTip<View> {
     chain_epoch: ChainEpoch,
     times: TipBlockTime,
     now_unix_seconds: i64,
+    snapshot: Arc<TipSnapshot>,
 }
 
 impl BlockMethods {
@@ -651,13 +762,23 @@ impl BlockMethods {
     }
 
     /// Limits how many block-range streams these methods serve at once,
-    /// keeping the admission wait.
+    /// keeping the admission wait and local permit-pool limits.
     pub(crate) fn with_max_concurrent_block_range_streams(
         mut self,
         max_streams: NonZeroU32,
     ) -> Self {
         self.block_range_streams = BlockRangeStreamLimit::new(max_streams)
-            .with_max_wait(self.block_range_streams.max_wait());
+            .with_max_wait(self.block_range_streams.max_wait())
+            .with_local_range_limits_from(&self.block_range_streams);
+        self
+    }
+
+    /// Overrides the detected container memory budget used to size local
+    /// encoded block-range reader permits.
+    pub(crate) fn with_local_range_memory_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.block_range_streams = self
+            .block_range_streams
+            .with_local_range_memory_budget(budget_bytes);
         self
     }
 
@@ -832,13 +953,35 @@ impl BlockMethods {
         let estimated_height = upgrade_park.map_or(estimated_height, |park| {
             estimated_height.max(BlockHeight::new(park.height))
         });
-        Ok(lightd_info(
+        let estimated_height_u64 = u64::from(estimated_height.max(tip_height).value());
+        if let Some(template) = served_tip.snapshot.lightd_info_template.as_ref()
+            && template.matches(
+                &activations,
+                transparent_address_support,
+                serves_post_quantum_addresses,
+            )
+        {
+            let mut lightd_reply = template.base_info.clone();
+            lightd_reply.estimated_height = estimated_height_u64;
+            return Ok(lightd_reply);
+        }
+        let lightd_reply = lightd_info(
             &activations,
             tip_height,
             estimated_height,
             transparent_address_support,
             serves_post_quantum_addresses,
-        ))
+        );
+        self.tip_snapshots.store_lightd_info_template(
+            &served_tip.chain_epoch,
+            &LightdInfoTemplate {
+                activations,
+                transparent_address_support,
+                serves_post_quantum_addresses,
+                base_info: lightd_reply.clone(),
+            },
+        );
+        Ok(lightd_reply)
     }
 
     /// Answers `GetLatestBlock` with the served tip, its hash in internal
@@ -847,14 +990,8 @@ impl BlockMethods {
         &self,
         reads: &Reads,
     ) -> Result<lightwalletd::BlockId, Status> {
-        let tip = self
-            .served_tip(reads, "get_latest_block")
-            .await?
-            .chain_epoch;
-        Ok(lightwalletd::BlockId {
-            height: u64::from(tip.visible_tip_height.value()),
-            hash: encode_internal_block_hash(tip.visible_tip_hash).to_vec(),
-        })
+        let served_tip = self.served_tip(reads, "get_latest_block").await?;
+        Ok(served_tip.snapshot.latest_block_id.clone())
     }
 
     /// Streams the compact blocks `request` names, shaped by `shape`.
@@ -936,7 +1073,7 @@ impl BlockMethods {
         Ok(served_tip)
     }
 
-    /// Captures the current view and reads the times of its tip.
+    /// Captures the current view and returns its pre-materialized tip snapshot.
     async fn capture_served_tip<Reads: CompactBlockReads>(
         &self,
         reads: &Reads,
@@ -946,6 +1083,16 @@ impl BlockMethods {
             block_time_unix_seconds,
         } = reads.capture_tip().await?;
         let chain_epoch = Reads::view_chain_epoch(&view);
+        if let Some(snapshot) = self.tip_snapshots.matching(&chain_epoch) {
+            let now_unix_seconds = (self.unix_clock)();
+            return Ok(ServedTip {
+                view,
+                chain_epoch,
+                times: snapshot.times,
+                now_unix_seconds,
+                snapshot,
+            });
+        }
         let tip_height = chain_epoch.visible_tip_height;
         let times = self
             .tip_block_times
@@ -956,6 +1103,8 @@ impl BlockMethods {
                 }
             })
             .await?;
+        let snapshot = Arc::new(TipSnapshot::new(&chain_epoch, times));
+        self.tip_snapshots.store_tip(&snapshot);
         // Sampled after the header read, which can wait for a blocking
         // thread, so the tip's age is the one it has when the call answers.
         let now_unix_seconds = (self.unix_clock)();
@@ -964,6 +1113,7 @@ impl BlockMethods {
             chain_epoch,
             times,
             now_unix_seconds,
+            snapshot,
         })
     }
 }
@@ -1104,6 +1254,9 @@ async fn read_uncached_first_chunk<Reads: CompactBlockReads, Source: RangeSource
     (encoded_limit, first_max_bytes, tip_checked): (Option<&BlockRangeStreamLimit>, usize, bool),
     (stream_slot, conversion): (&crate::block_range::BlockRangeStreamSlot, Source),
 ) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
+    let _cold_guard = encoded_limit
+        .filter(|_| range_read_backend(reads) == RangeReadBackend::Local)
+        .map(BlockRangeStreamLimit::enter_cold_read);
     let (view, read_permit) =
         first_chunk_view(reads, block_range.end, encoded_limit, tip_checked).await?;
     let first_cancel = Arc::new(AtomicBool::new(false));
@@ -1143,13 +1296,12 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     let mut chunks = BlockRangeChunks::new(block_range, is_descending);
     let encoded_limit = chunks
         .next_chunk()
-        .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
-    let first_max_bytes = first_chunk_budget(backend, encoded_limit);
+        .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None))
+        .cloned();
+    let first_max_bytes = first_chunk_budget(backend, encoded_limit.as_ref());
+    let use_pull_stream = backend == RangeReadBackend::Local && encoded_limit.is_some();
     let mut tip_checked = false;
-    let cached = if backend == RangeReadBackend::Local
-        && encoded_limit.is_some()
-        && let Some(first_chunk) = chunks.next_chunk()
-    {
+    let cached = if use_pull_stream && let Some(first_chunk) = chunks.next_chunk() {
         let tip_view = reads.capture_ephemeral_view().await?;
         reject_future_block_height(
             block_range.end,
@@ -1159,13 +1311,18 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         let hit = conversion.try_read_cached(
             reads,
             Some(&tip_view),
-            (first_chunk, chunks.order(), first_max_bytes),
+            (
+                first_chunk,
+                chunks.order(),
+                LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES,
+            ),
         );
         drop(tip_view);
         hit.map(|hit| (first_chunk, hit))
     } else {
         None
     };
+    let opened_resident = cached.is_some();
     let (first_messages, later_chunks) =
         if let Some((first_chunk, (read_at, blocks, read_duration))) = cached {
             let mut timings = ChunkTimings {
@@ -1175,7 +1332,10 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             let outcome = finalize_first_chunk(
                 &conversion,
                 &mut chunks,
-                (offered_height_count(first_chunk), first_max_bytes),
+                (
+                    offered_height_count(first_chunk),
+                    LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES,
+                ),
                 (read_at, blocks),
                 &mut timings,
             );
@@ -1186,17 +1346,29 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
                 reads,
                 block_range,
                 chunks,
-                (encoded_limit, first_max_bytes, tip_checked),
+                (encoded_limit.as_ref(), first_max_bytes, tip_checked),
                 (&stream_slot, conversion.clone()),
             )
             .await?
         };
-    let Some(later) = later_chunks else {
+    let Some((later_chunks, continuity, lane)) = later_chunks else {
         return Ok(stream_slot.hold_for(first_messages));
     };
     let reads = reads.clone();
+    if let Some(limit) = encoded_limit
+        && use_pull_stream
+    {
+        let pull_stream = PullRangeStream::new(
+            reads,
+            conversion,
+            (later_chunks, continuity, lane),
+            first_messages,
+            (limit, stream_slot.clone(), opened_resident),
+        );
+        return Ok(stream_slot.hold_for_stream(Box::pin(pull_stream)));
+    }
     Ok(stream_slot.hold_with_reader(first_messages, |sink| {
-        stream_later_chunks(reads, later, conversion, sink)
+        stream_later_chunks(reads, (later_chunks, continuity, lane), conversion, sink)
     }))
 }
 
@@ -1475,6 +1647,10 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
         _retry: Option<BlockHeightRange>,
     ) -> Option<&BlockRangeStreamLimit> {
         None
+    }
+
+    fn message_byte_len(_message: &Self::Message) -> usize {
+        0
     }
 
     fn messages(&self, blocks: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status>;
@@ -1759,6 +1935,320 @@ async fn read_uncached_later_chunk_with_retry<
     outcome
 }
 
+type StreamPollResult<Message> = Poll<Option<Result<Message, Status>>>;
+
+type ColdReadFuture<Message> =
+    Pin<Box<dyn Future<Output = Result<LaterChunkStep<Message>, Status>> + Send>>;
+
+/// Pull-driven stateful stream for local canonical encoded block ranges.
+///
+/// Serves resident `RWF_NOWAIT` chunks inline up to `256 KiB` without spawning
+/// a producer task or allocating an `mpsc` channel, while yielding every
+/// `32 KiB` emitted for reactor fairness. Falls back lazily to at most one
+/// spawned cold blocking read sized for sequential disk I/O (`512 KiB` to
+/// `1 MiB`). Caps consecutive inline resident chunks when cold blocking reads
+/// are waiting so warm bursts cannot starve cold streams.
+struct PullRangeStream<Reads: CompactBlockReads, Source: RangeSource<Reads>>
+where
+    Result<Source::Message, Status>: StreamItemEndsStream,
+{
+    reads: Reads,
+    conversion: Source,
+    chunks: BlockRangeChunks,
+    continuity: BlockRangeContinuity,
+    lane: LocalReadLane,
+    current: std::vec::IntoIter<Result<Source::Message, Status>>,
+    cold_read: Option<ColdReadFuture<Source::Message>>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    limit: BlockRangeStreamLimit,
+    slot: Option<BlockRangeStreamSlot>,
+    consecutive_resident_chunks: usize,
+    polled_since_yield: usize,
+    emitted_bytes_since_yield: usize,
+    done: bool,
+}
+
+impl<Reads: CompactBlockReads, Source: RangeSource<Reads>> PullRangeStream<Reads, Source>
+where
+    Result<Source::Message, Status>: StreamItemEndsStream,
+{
+    fn new(
+        reads: Reads,
+        conversion: Source,
+        (chunks, continuity, lane): (BlockRangeChunks, BlockRangeContinuity, LocalReadLane),
+        first_messages: ChunkMessages<Source::Message>,
+        (limit, slot, opened_resident): (BlockRangeStreamLimit, BlockRangeStreamSlot, bool),
+    ) -> Self {
+        Self {
+            reads,
+            conversion,
+            chunks,
+            continuity,
+            lane,
+            current: first_messages.into_iter(),
+            cold_read: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            limit,
+            slot: Some(slot),
+            consecutive_resident_chunks: usize::from(opened_resident),
+            polled_since_yield: 0,
+            emitted_bytes_since_yield: 0,
+            done: false,
+        }
+    }
+
+    fn poll_budget_exhausted(&self) -> bool {
+        self.polled_since_yield > 0
+            && (self.emitted_bytes_since_yield >= LOCAL_RESIDENT_YIELD_QUANTUM_BYTES
+                || self.polled_since_yield >= CHUNK_YIELD_EVERY)
+    }
+
+    fn yield_turn(
+        &mut self,
+        context: &Context<'_>,
+    ) -> Poll<Option<Result<Source::Message, Status>>> {
+        self.polled_since_yield = 0;
+        self.emitted_bytes_since_yield = 0;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn finish_with_error(&mut self, status: Status) -> StreamPollResult<Source::Message> {
+        self.done = true;
+        drop(self.slot.take());
+        Poll::Ready(Some(Err(status)))
+    }
+
+    fn finish_eof(&mut self) -> StreamPollResult<Source::Message> {
+        self.done = true;
+        drop(self.slot.take());
+        Poll::Ready(None)
+    }
+
+    fn spawn_cold_read(
+        &mut self,
+        chunk: BlockHeightRange,
+        checked: Option<(BlockHeightRange, BlockRangeChunks)>,
+        has_limit: bool,
+        cold_max_bytes: usize,
+    ) {
+        self.consecutive_resident_chunks = 0;
+        let reads = self.reads.clone();
+        let conversion = self.conversion.clone();
+        let chunks = self.chunks;
+        let continuity = self.continuity;
+        let lane = self.lane;
+        let limit = self.limit.clone();
+        let cancel = Arc::clone(&self.cancel);
+        let cancel_notify = Arc::clone(&self.cancel_notify);
+        let slot = self.slot.clone();
+        let span = tracing::Span::current();
+        let join = tokio::spawn(
+            async move {
+                // Keep `slot` alive until the cold blocking read finishes and
+                // drops its chunk, even if the caller drops the response.
+                let _slot = slot;
+                let _cold_guard = limit.enter_cold_read();
+                let read_permit = if has_limit {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    // Register the wakeup before reading `cancel` so a Drop
+                    // racing with startup cannot lose its notification.
+                    notified.as_mut().enable();
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Status::cancelled("block-range stream cancelled"));
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut notified => {
+                            return Err(Status::cancelled("block-range stream cancelled"));
+                        }
+                        admission = limit.encoded_range_read_permit_for(RangeReadBackend::Local, lane) => {
+                            Some(admission?)
+                        }
+                    }
+                } else {
+                    None
+                };
+                if cancel.load(Ordering::Acquire) {
+                    drop(read_permit);
+                    return Err(Status::cancelled("block-range stream cancelled"));
+                }
+                let mut outcome = read_later_chunk(
+                    &reads,
+                    chunk,
+                    chunks,
+                    continuity,
+                    (
+                        conversion.clone(),
+                        cold_max_bytes,
+                        Arc::clone(&cancel),
+                        checked.is_none() || cancel.load(Ordering::Acquire),
+                    ),
+                )
+                .await;
+                if let Err(status) = &outcome
+                    && matches!(status.code(), Code::NotFound | Code::OutOfRange)
+                    && !cancel.load(Ordering::Acquire)
+                    && let Some((checked_range, only_checked)) = checked
+                {
+                    outcome = read_later_chunk(
+                        &reads,
+                        checked_range,
+                        only_checked,
+                        continuity,
+                        (conversion, cold_max_bytes, cancel, true),
+                    )
+                    .await;
+                }
+                drop(read_permit);
+                outcome
+            }
+            .instrument(span),
+        );
+        self.cold_read = Some(Box::pin(async move {
+            join.await
+                .map_err(|error| Status::unavailable(format!("block-range read failed: {error}")))?
+        }));
+    }
+    fn poll_current_message(
+        &mut self,
+        context: &Context<'_>,
+    ) -> Option<StreamPollResult<Source::Message>> {
+        if self.current.len() == 0 {
+            return None;
+        }
+        if self.poll_budget_exhausted() {
+            return Some(self.yield_turn(context));
+        }
+        let message_result = self.current.next()?;
+        if let Ok(ref message) = message_result {
+            self.polled_since_yield += 1;
+            self.emitted_bytes_since_yield = self
+                .emitted_bytes_since_yield
+                .saturating_add(Source::message_byte_len(message));
+        } else {
+            return Some(self.finish_with_error(match message_result {
+                Err(status) => status,
+                Ok(_) => Status::internal("expected terminal stream error"),
+            }));
+        }
+        Some(Poll::Ready(Some(message_result)))
+    }
+
+    fn apply_chunk_step(
+        &mut self,
+        (next_chunks, next_continuity, next_lane, messages): LaterChunkStep<Source::Message>,
+    ) {
+        self.chunks = next_chunks;
+        self.continuity = next_continuity;
+        self.lane = next_lane;
+        self.current = messages.into_iter();
+    }
+}
+
+impl<Reads: CompactBlockReads, Source: RangeSource<Reads>> Drop for PullRangeStream<Reads, Source>
+where
+    Result<Source::Message, Status>: StreamItemEndsStream,
+{
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
+}
+
+impl<Reads: CompactBlockReads, Source: RangeSource<Reads>> Unpin for PullRangeStream<Reads, Source> where
+    Result<Source::Message, Status>: StreamItemEndsStream
+{
+}
+
+impl<Reads: CompactBlockReads, Source: RangeSource<Reads>> Stream for PullRangeStream<Reads, Source>
+where
+    Result<Source::Message, Status>: StreamItemEndsStream,
+{
+    type Item = Result<Source::Message, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            if let Some(ready) = this.poll_current_message(context) {
+                return ready;
+            }
+            if let Some(cold_read) = this.cold_read.as_mut() {
+                let outcome = match cold_read.as_mut().poll(context) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(outcome) => outcome,
+                };
+                this.cold_read = None;
+                this.consecutive_resident_chunks = 0;
+                this.polled_since_yield = 0;
+                this.emitted_bytes_since_yield = 0;
+                match outcome {
+                    Ok(step) => {
+                        this.apply_chunk_step(step);
+                        continue;
+                    }
+                    Err(status) => return this.finish_with_error(status),
+                }
+            }
+            let Some(chunk) = this.chunks.next_chunk() else {
+                return this.finish_eof();
+            };
+            if this.poll_budget_exhausted() {
+                this.consecutive_resident_chunks = 0;
+                return this.yield_turn(context);
+            }
+            if this.limit.cold_readers_waiting() > 0
+                && this.consecutive_resident_chunks >= MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING
+            {
+                this.consecutive_resident_chunks = 0;
+                return this.yield_turn(context);
+            }
+            let checked = this.chunks.checked_heights();
+            let (has_limit, cold_max_bytes) = {
+                let read_limit = this
+                    .conversion
+                    .encoded_range_read_limit(chunk, checked.map(|(range, _)| range));
+                (
+                    read_limit.is_some(),
+                    later_chunk_budget(RangeReadBackend::Local, read_limit),
+                )
+            };
+            if has_limit
+                && let Some(hit) = try_cached_later_chunk(
+                    &this.reads,
+                    &this.conversion,
+                    (chunk, this.chunks, this.continuity),
+                    LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES,
+                )
+            {
+                match hit {
+                    Ok(step) => {
+                        this.apply_chunk_step(step);
+                        this.consecutive_resident_chunks += 1;
+                        continue;
+                    }
+                    Err(status) => return this.finish_with_error(status),
+                }
+            }
+            this.spawn_cold_read(chunk, checked, has_limit, cold_max_bytes);
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done {
+            (0, Some(0))
+        } else {
+            (self.current.len(), None)
+        }
+    }
+}
+
 async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
     (mut chunks, mut continuity, mut lane): (BlockRangeChunks, BlockRangeContinuity, LocalReadLane),
@@ -1948,16 +2438,22 @@ mod tests {
             Arc,
             atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         },
+        task::Poll,
         time::Duration,
     };
 
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
     use tonic::{Code, Status};
     use zinder_core::{
-        ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-        CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
-        wire::encode_branch_id_hex,
+        ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
+        ChainEpochId, ChainTipMetadata, CompactBlock, Network, NetworkUpgradeActivations,
+        UnixTimestampMillis, wire::encode_branch_id_hex,
     };
+    use zinder_query::ServedNetworkUpgrades;
+    use zinder_store::HeightOrder;
+
+    use super::{ChunkMessages, RangeSource};
+    use crate::block_range::{BlockRangeStreamLimit, FirstChunkHold};
     use zinder_proto::compat::lightwalletd;
 
     use super::{
@@ -3380,5 +3876,664 @@ mod tests {
             super::range_read_backend(&BackendFlagReads(false)),
             crate::block_range::RangeReadBackend::Local
         );
+    }
+
+    #[derive(Clone)]
+    struct TipSnapshotTestReads {
+        epoch: Arc<parking_lot::Mutex<ChainEpoch>>,
+        activations: Arc<parking_lot::Mutex<NetworkUpgradeActivations>>,
+        block_time: i64,
+        tip_block_time_calls: Arc<AtomicUsize>,
+    }
+
+    impl TipSnapshotTestReads {
+        fn new(epoch: ChainEpoch, activations: NetworkUpgradeActivations, block_time: i64) -> Self {
+            Self {
+                epoch: Arc::new(parking_lot::Mutex::new(epoch)),
+                activations: Arc::new(parking_lot::Mutex::new(activations)),
+                block_time,
+                tip_block_time_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl CompactBlockReads for TipSnapshotTestReads {
+        type View = (ChainEpoch, NetworkUpgradeActivations);
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            let epoch = *self.epoch.lock();
+            let activations = self.activations.lock().clone();
+            std::future::ready(Ok((epoch, activations)))
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            view.0
+        }
+
+        fn view_activations(
+            &self,
+            view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(view.1.clone()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            let calls = Arc::clone(&self.tip_block_time_calls);
+            let block_time = self.block_time;
+            async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                tokio::task::spawn_blocking(move || block_time)
+                    .await
+                    .map_err(|_| Status::internal("blocking task failed"))
+            }
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            _read: ChunkRead<Self::View>,
+            _convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
+                Status::unimplemented("unused"),
+            )))
+        }
+    }
+
+    fn test_tip_epoch() -> ChainEpoch {
+        ChainEpoch {
+            id: ChainEpochId::new(10),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(2_500_000),
+            visible_tip_hash: BlockHash::from_bytes([0xab; 32]),
+            settled_tip_height: BlockHeight::new(2_499_900),
+            settled_tip_hash: BlockHash::from_bytes([0xcd; 32]),
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        }
+    }
+
+    async fn call_lightd_info(
+        methods: &BlockMethods,
+        reads: &TipSnapshotTestReads,
+        taddr_support: bool,
+        pq_support: bool,
+    ) -> Result<lightwalletd::LightdInfo, Status> {
+        methods
+            .lightd_info(reads, taddr_support, |view| async move {
+                Ok(ServedNetworkUpgrades {
+                    activations: view.1,
+                    serves_post_quantum_addresses: pq_support,
+                })
+            })
+            .await
+    }
+
+    #[test]
+    fn tip_snapshot_warm_hits_avoid_blocking_pool_and_recompute_time_fields() -> Result<(), Status>
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|error| Status::internal(error.to_string()))?;
+
+        runtime.block_on(async {
+            let tip_time = 1_700_000_000_i64;
+            let clock = Arc::new(AtomicI64::new(tip_time));
+            let epoch = test_tip_epoch();
+            let reads = TipSnapshotTestReads::new(
+                epoch,
+                zinder_testkit::sample_regtest_upgrade_activations(),
+                tip_time,
+            );
+            let clock_clone = Arc::clone(&clock);
+            let methods = BlockMethods {
+                stale_tip_limit: StaleTipLimit::after(Duration::from_mins(25)),
+                ..BlockMethods::default()
+            }
+            .with_unix_clock(move || clock_clone.load(Ordering::Acquire));
+
+            let first_info = call_lightd_info(&methods, &reads, true, false).await?;
+            let first_latest = methods.latest_block(&reads).await?;
+            assert_eq!(reads.tip_block_time_calls.load(Ordering::Acquire), 1);
+            assert_eq!(first_latest.height, 2_500_000);
+            assert_eq!(
+                first_latest.hash,
+                super::encode_internal_block_hash(epoch.visible_tip_hash).to_vec()
+            );
+            assert!(first_info.taddr_support && !first_info.pq_transparent_support);
+
+            // Park the sole blocking thread so any blocking-pool hop hangs.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            entered_rx
+                .await
+                .map_err(|_| Status::internal("blocker failed to start"))?;
+
+            clock.store(tip_time + 150, Ordering::Release);
+            let warm_info = tokio::time::timeout(
+                Duration::from_secs(1),
+                call_lightd_info(&methods, &reads, true, false),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("warm GetLightdInfo hit blocking pool"))??;
+            let warm_latest =
+                tokio::time::timeout(Duration::from_secs(1), methods.latest_block(&reads))
+                    .await
+                    .map_err(|_| {
+                        Status::deadline_exceeded("warm GetLatestBlock hit blocking pool")
+                    })??;
+            assert_eq!(reads.tip_block_time_calls.load(Ordering::Acquire), 1);
+            assert_eq!(warm_latest, first_latest);
+            assert!(warm_info.estimated_height > first_info.estimated_height);
+            assert_eq!(
+                warm_info.consensus_branch_id,
+                first_info.consensus_branch_id
+            );
+
+            let refreshed = tokio::time::timeout(
+                Duration::from_secs(1),
+                call_lightd_info(&methods, &reads, false, true),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("flag refresh hit blocking pool"))??;
+            assert!(!refreshed.taddr_support && refreshed.pq_transparent_support);
+
+            clock.store(tip_time + 25 * 60 + 1, Ordering::Release);
+            let stale = tokio::time::timeout(Duration::from_secs(1), methods.latest_block(&reads))
+                .await
+                .map_err(|_| Status::deadline_exceeded("stale check hit blocking pool"))?;
+            assert_eq!(
+                stale.err().map(|status| status.code()),
+                Some(Code::Unavailable)
+            );
+
+            let _ = release_tx.send(());
+            let _ = blocker.await;
+            Ok(())
+        })
+    }
+
+    #[derive(Clone)]
+    struct PullStreamTestReads {
+        epoch: ChainEpoch,
+        resident_remaining: Arc<AtomicUsize>,
+        resident_calls: Arc<AtomicUsize>,
+        resident_budgets: Arc<parking_lot::Mutex<Vec<usize>>>,
+        cold_calls: Arc<AtomicUsize>,
+        cold_budgets: Arc<parking_lot::Mutex<Vec<usize>>>,
+        cold_gate: Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        cold_started: Arc<tokio::sync::Notify>,
+        cold_finished: Arc<tokio::sync::Notify>,
+        cancel_seen: Arc<AtomicBool>,
+        block_payload_bytes: usize,
+    }
+
+    impl CompactBlockReads for PullStreamTestReads {
+        type View = ChainEpoch;
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            std::future::ready(Ok(self.epoch))
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            *view
+        }
+
+        fn view_activations(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(zinder_testkit::sample_regtest_upgrade_activations()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            std::future::ready(Ok(1_700_000_000))
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            _read: ChunkRead<Self::View>,
+            _convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
+                Status::unimplemented("unused"),
+            )))
+        }
+    }
+
+    #[derive(Clone)]
+    struct PullStreamTestSource {
+        limit: BlockRangeStreamLimit,
+    }
+
+    impl RangeSource<PullStreamTestReads> for PullStreamTestSource {
+        type Chunk = Vec<CompactBlock>;
+        type Message = (u32, usize);
+
+        fn encoded_range_read_limit(
+            &self,
+            _chunk: BlockHeightRange,
+            _retry: Option<BlockHeightRange>,
+        ) -> Option<&BlockRangeStreamLimit> {
+            Some(&self.limit)
+        }
+
+        fn message_byte_len(message: &Self::Message) -> usize {
+            message.1
+        }
+
+        fn messages(&self, blocks: Self::Chunk) -> Result<ChunkMessages<Self::Message>, Status> {
+            Ok(blocks
+                .into_iter()
+                .map(|block| Ok((block.height().value(), 16 * 1024)))
+                .collect())
+        }
+
+        fn try_read_cached(
+            &self,
+            reads: &PullStreamTestReads,
+            _view: Option<&ChainEpoch>,
+            (chunk, _order, max_bytes): (BlockHeightRange, HeightOrder, usize),
+        ) -> Option<(ChainEpoch, Self::Chunk, Duration)> {
+            let remaining = reads.resident_remaining.load(Ordering::Acquire);
+            if remaining == 0 {
+                return None;
+            }
+            reads.resident_remaining.fetch_sub(1, Ordering::AcqRel);
+            reads.resident_calls.fetch_add(1, Ordering::AcqRel);
+            reads.resident_budgets.lock().push(max_bytes);
+            let count =
+                u32::try_from((max_bytes / reads.block_payload_bytes).max(1)).unwrap_or(u32::MAX);
+            let end = chunk
+                .start
+                .value()
+                .saturating_add(count - 1)
+                .min(chunk.end.value());
+            let blocks = (chunk.start.value()..=end)
+                .map(|height| {
+                    let parent = height.saturating_sub(1);
+                    CompactBlock::empty(
+                        BlockId::new(
+                            BlockHeight::new(height),
+                            BlockHash::from_bytes({
+                                let mut b = [0_u8; 32];
+                                b[..4].copy_from_slice(&height.to_le_bytes());
+                                b
+                            }),
+                        ),
+                        BlockHash::from_bytes({
+                            let mut b = [0_u8; 32];
+                            b[..4].copy_from_slice(&parent.to_le_bytes());
+                            b
+                        }),
+                        0,
+                        zinder_core::CompactChainMetadata {
+                            sapling_commitment_tree_size: 0,
+                            orchard_commitment_tree_size: 0,
+                            ironwood_commitment_tree_size: 0,
+                        },
+                    )
+                })
+                .collect();
+            Some((reads.epoch, blocks, Duration::ZERO))
+        }
+
+        async fn read<Output, Convert>(
+            &self,
+            reads: &PullStreamTestReads,
+            read: ChunkRead<ChainEpoch>,
+            convert: Convert,
+            _hold: Option<FirstChunkHold>,
+        ) -> ChunkReadOutcome<Output>
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Self::Chunk) -> Output + Send + 'static,
+        {
+            reads.cold_calls.fetch_add(1, Ordering::AcqRel);
+            reads.cold_budgets.lock().push(read.max_bytes);
+            reads.cold_started.notify_waiters();
+            let gate = reads.cold_gate.lock().take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            if read.cancel.load(Ordering::Acquire) {
+                reads.cancel_seen.store(true, Ordering::Release);
+            }
+            reads.cold_finished.notify_waiters();
+            let count = u32::try_from((read.max_bytes / reads.block_payload_bytes).max(1))
+                .unwrap_or(u32::MAX);
+            let end = read
+                .chunk
+                .start
+                .value()
+                .saturating_add(count - 1)
+                .min(read.chunk.end.value());
+            let blocks = (read.chunk.start.value()..=end)
+                .map(|height| {
+                    let parent = height.saturating_sub(1);
+                    CompactBlock::empty(
+                        BlockId::new(
+                            BlockHeight::new(height),
+                            BlockHash::from_bytes({
+                                let mut b = [0_u8; 32];
+                                b[..4].copy_from_slice(&height.to_le_bytes());
+                                b
+                            }),
+                        ),
+                        BlockHash::from_bytes({
+                            let mut b = [0_u8; 32];
+                            b[..4].copy_from_slice(&parent.to_le_bytes());
+                            b
+                        }),
+                        0,
+                        zinder_core::CompactChainMetadata {
+                            sapling_commitment_tree_size: 0,
+                            orchard_commitment_tree_size: 0,
+                            ironwood_commitment_tree_size: 0,
+                        },
+                    )
+                })
+                .collect();
+            ChunkReadOutcome {
+                read_duration: Some(Duration::ZERO),
+                converted: Ok(convert(reads.epoch, blocks)),
+            }
+        }
+    }
+
+    fn test_pull_reads(resident_chunks: usize) -> PullStreamTestReads {
+        PullStreamTestReads {
+            epoch: ChainEpoch {
+                id: ChainEpochId::new(1),
+                network: Network::ZcashRegtest,
+                visible_tip_height: BlockHeight::new(500),
+                visible_tip_hash: BlockHash::from_bytes([1; 32]),
+                settled_tip_height: BlockHeight::new(500),
+                settled_tip_hash: BlockHash::from_bytes([1; 32]),
+                artifact_schema_version: ArtifactSchemaVersion::new(1),
+                tip_metadata: ChainTipMetadata::empty(),
+                created_at: UnixTimestampMillis::new(0),
+            },
+            resident_remaining: Arc::new(AtomicUsize::new(resident_chunks)),
+            resident_calls: Arc::new(AtomicUsize::new(0)),
+            resident_budgets: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cold_calls: Arc::new(AtomicUsize::new(0)),
+            cold_budgets: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cold_gate: Arc::new(parking_lot::Mutex::new(None)),
+            cold_started: Arc::new(tokio::sync::Notify::new()),
+            cold_finished: Arc::new(tokio::sync::Notify::new()),
+            cancel_seen: Arc::new(AtomicBool::new(false)),
+            block_payload_bytes: 16 * 1024,
+        }
+    }
+
+    #[test]
+    fn pull_stream_serves_resident_32k_quanta_without_blocking_pool() -> Result<(), Status> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|error| Status::internal(error.to_string()))?;
+        runtime.block_on(async {
+            let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+            let reads = test_pull_reads(10);
+            let source = PullStreamTestSource {
+                limit: limit.clone(),
+            };
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            entered_rx
+                .await
+                .map_err(|_| Status::internal("blocker failed"))?;
+
+            let mut stream = super::stream_range(
+                &reads,
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(20)),
+                false,
+                limit.open().await?,
+                source,
+            )
+            .await?;
+
+            let mut heights = Vec::new();
+            let mut yields = 0_usize;
+            loop {
+                let poll =
+                    std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await;
+                match poll {
+                    Poll::Ready(Some(Ok((height, _)))) => heights.push(height),
+                    Poll::Ready(Some(Err(status))) => return Err(status),
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {
+                        yields += 1;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            assert_eq!(heights, (1..=20).collect::<Vec<_>>());
+            assert_eq!(reads.cold_calls.load(Ordering::Acquire), 0);
+            assert!(
+                yields >= 8,
+                "stream must yield between 32 KiB per-poll budgets, got {yields}"
+            );
+            assert_eq!(reads.resident_calls.load(Ordering::Acquire), 2);
+            assert!(
+                reads
+                    .resident_budgets
+                    .lock()
+                    .iter()
+                    .all(|&budget| budget == super::LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES)
+            );
+            assert!(!limit.has_no_free_slots());
+
+            let _ = release_tx.send(());
+            let _ = blocker.await;
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn pull_stream_decouples_cold_io_size_and_holds_slot_until_cancelled_read_ends()
+    -> Result<(), Status> {
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+        let reads = test_pull_reads(1);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *reads.cold_gate.lock() = Some(release_rx);
+        let source = PullStreamTestSource {
+            limit: limit.clone(),
+        };
+
+        let mut stream = super::stream_range(
+            &reads,
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(60)),
+            false,
+            limit.open().await?,
+            source,
+        )
+        .await?;
+
+        // Opening resident chunk (`256 KiB`) serves heights 1 through 16;
+        // height 17 misses into one cold read with the decoupled 512 KiB-1 MiB
+        // physical budget.
+        let started = reads.cold_started.notified();
+        tokio::pin!(started);
+        started.as_mut().enable();
+        let mut opening = Vec::new();
+        for _ in 0..40 {
+            match std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await {
+                Poll::Ready(Some(Ok((h, _)))) => opening.push(h),
+                Poll::Ready(Some(Err(status))) => return Err(status),
+                Poll::Pending => {
+                    if reads.cold_calls.load(Ordering::Acquire) == 1 {
+                        break;
+                    }
+                }
+                Poll::Ready(None) => break,
+            }
+        }
+        assert_eq!(opening, (1..=16).collect::<Vec<_>>());
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .map_err(|_| Status::deadline_exceeded("cold read did not start"))?;
+        assert_eq!(reads.cold_calls.load(Ordering::Acquire), 1);
+        assert!(
+            reads
+                .cold_budgets
+                .lock()
+                .iter()
+                .all(|&budget| budget >= 512 * 1024),
+            "cold physical I/O budget must stay decoupled from 32 KiB steady quantum"
+        );
+        assert_eq!(limit.cold_readers_waiting(), 1);
+
+        // Dropping the stream mid-cold-read signals cancellation and keeps the
+        // stream slot occupied until the in-flight cold read finishes.
+        let finished = reads.cold_finished.notified();
+        tokio::pin!(finished);
+        finished.as_mut().enable();
+        drop(stream);
+        assert!(limit.has_no_free_slots());
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), finished)
+            .await
+            .map_err(|_| Status::deadline_exceeded("cold read did not finish"))?;
+        assert!(reads.cancel_seen.load(Ordering::Acquire));
+        while limit.has_no_free_slots() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limit.cold_readers_waiting(), 0);
+        Ok(())
+    }
+
+    async fn drain_pull_stream_counting_yields(
+        limit: &BlockRangeStreamLimit,
+        reads: &PullStreamTestReads,
+        end_height: u32,
+    ) -> Result<(usize, bool), Status> {
+        let source = PullStreamTestSource {
+            limit: limit.clone(),
+        };
+        let mut stream = super::stream_range(
+            reads,
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(end_height)),
+            false,
+            limit.open().await?,
+            source,
+        )
+        .await?;
+
+        // Drain without calling yield_now between Pending polls to count how
+        // many explicit fairness yields PullRangeStream triggers.
+        let mut yields = 0_usize;
+        let mut count = 0_usize;
+        let mut prev_pending = false;
+        let mut double_pending = false;
+        while count < usize::try_from(end_height).unwrap_or(usize::MAX) {
+            match std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await {
+                Poll::Ready(Some(Ok(_))) => {
+                    count += 1;
+                    prev_pending = false;
+                }
+                Poll::Ready(Some(Err(status))) => return Err(status),
+                Poll::Pending => {
+                    double_pending |= prev_pending;
+                    prev_pending = true;
+                    yields += 1;
+                }
+                Poll::Ready(None) => break,
+            }
+        }
+        assert_eq!(count, usize::try_from(end_height).unwrap_or(usize::MAX));
+        Ok((yields, double_pending))
+    }
+
+    #[tokio::test]
+    async fn pull_stream_caps_consecutive_resident_chunks_when_cold_reader_waits()
+    -> Result<(), Status> {
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+
+        // One 16 KiB block per resident chunk finishes each chunk below the
+        // 32 KiB per-poll budget, so cold contention must add fairness yields.
+        let mut small_uncontended_reads = test_pull_reads(12);
+        small_uncontended_reads.block_payload_bytes = 256 * 1024;
+        let (small_uncontended_yields, small_uncontended_double) =
+            drain_pull_stream_counting_yields(&limit, &small_uncontended_reads, 6).await?;
+        assert!(!small_uncontended_double);
+        assert_eq!(small_uncontended_yields, 2);
+
+        let cold_guard = limit.enter_cold_read();
+        let mut small_contended_reads = test_pull_reads(12);
+        small_contended_reads.block_payload_bytes = 256 * 1024;
+        let (small_contended_yields, small_contended_double) =
+            drain_pull_stream_counting_yields(&limit, &small_contended_reads, 6).await?;
+        assert!(
+            !small_contended_double,
+            "cold contention must not emit consecutive Pending polls"
+        );
+        assert_eq!(
+            small_contended_yields, 5,
+            "expected one yield per resident chunk while a cold reader waits (contended {small_contended_yields}, uncontended {small_uncontended_yields})"
+        );
+        drop(cold_guard);
+
+        // When chunk boundaries coincide with the 32 KiB per-poll yield
+        // budget (16 blocks x 16 KiB per 256 KiB chunk), that boundary yield
+        // must also clear the consecutive resident counter so cold contention
+        // does not emit a second consecutive Pending poll.
+        let uncontended_reads = test_pull_reads(12);
+        let (uncontended_yields, uncontended_double) =
+            drain_pull_stream_counting_yields(&limit, &uncontended_reads, 48).await?;
+        assert!(!uncontended_double);
+
+        let _cold_guard = limit.enter_cold_read();
+        let contended_reads = test_pull_reads(12);
+        let (contended_yields, contended_double) =
+            drain_pull_stream_counting_yields(&limit, &contended_reads, 48).await?;
+        assert!(
+            !contended_double,
+            "boundary poll-budget yield must not be followed by a second Pending poll under cold contention"
+        );
+        assert_eq!(contended_yields, uncontended_yields);
+        Ok(())
     }
 }

@@ -1,0 +1,7 @@
+kind: changed
+body: Replace eager producer-task and `mpsc::channel` buffering on local canonical encoded block-range streams with a pull-driven stream (`PullRangeStream`) that serves resident `RWF_NOWAIT` reads inline up to 256 KiB while yielding every 32 KiB emitted. Add lock-free `TipSnapshot` caching, fairness yields when cold reads are waiting, and tighter constrained-memory cold read limits (from 40 to 16 on containers with 8 GiB or less memory).
+time: 2026-12-23T10:16:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1559"
