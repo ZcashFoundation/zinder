@@ -1100,10 +1100,8 @@ impl ZebraJsonRpcSource {
     ) -> Result<Vec<MinedTransactionEntry>, SourceError> {
         let mut batch = BatchRequestBuilder::new();
         for &transaction_id in transaction_ids {
-            let params = positional_params([
-                Value::from(display_order_transaction_id_hex(transaction_id)),
-                Value::from(1),
-            ])?;
+            let params =
+                hex_and_verbosity_params(display_order_transaction_id_hex(transaction_id), 1)?;
             batch
                 .insert(JsonRpcMethod::GetRawTransaction.as_str(), params)
                 .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
@@ -1187,10 +1185,7 @@ impl ZebraJsonRpcSource {
             return Ok(Some(Vec::new()));
         }
         let method = JsonRpcMethod::GetBlock;
-        let params = positional_params([
-            Value::from(encode_rpc_block_hash(block_id.hash)),
-            Value::from(0),
-        ])?;
+        let params = hex_and_verbosity_params(encode_rpc_block_hash(block_id.hash), 0)?;
         let slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
         let started_at = Instant::now();
         let response = self
@@ -3513,6 +3508,17 @@ fn positional_params(
             .insert(param_value)
             .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
     }
+    Ok(params)
+}
+
+fn hex_and_verbosity_params(hex: String, verbosity: u8) -> Result<ArrayParams, SourceError> {
+    let mut params = ArrayParams::new();
+    params
+        .insert(hex)
+        .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
+    params
+        .insert(verbosity)
+        .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
     Ok(params)
 }
 
