@@ -40,6 +40,13 @@ pub const MAX_TIP: u64 = 24_000;
 pub const PIR_ADDRESS: &str = "127.0.0.1:19090";
 /// A separate endpoint for stale and incomplete publications in negative tests.
 pub const FROZEN_ADDRESS: &str = "127.0.0.1:19091";
+
+/// Check that a compact block omits every transparent field on a shielded-only route.
+pub fn is_shielded_only_block(block: &zinder_proto::compat::lightwalletd::CompactBlock) -> bool {
+    block.vtx.iter().all(|tx| {
+        tx.vin.is_empty() && tx.vout.is_empty() && tx.pq_vin.is_empty() && tx.pq_vout.is_empty()
+    })
+}
 /// What a frozen negative fixture leaves out of an otherwise complete publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withhold {

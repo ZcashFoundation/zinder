@@ -9,7 +9,10 @@ height. Both cases verify the canonical block, exactly-once credit, debit, and f
 and persistence across wallet process restarts.
 """
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from hashlib import sha256
 from importlib import import_module
 from ipaddress import ip_network
@@ -24,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+from threading import Lock
 import time
 import traceback
 from urllib.parse import urlsplit
@@ -61,11 +65,15 @@ MEMO_OUTBOUND = "zinder-payment-recovery-v1/outbound"
 MEMO_RETURN = "zinder-payment-recovery-v1/return"
 NODE_CONFIG = SCRIPTS.parent / "deploy/zebra/regtest-nu6-at-one.toml"
 CASES = ("disconnect", "rollback")
-DEFAULT_PORT_BASES = {"disconnect": 50000, "rollback": 50100}
+STANDALONE_CASES = (*CASES, "accepted_send_reply_lost")
+DEFAULT_PORT_BASES = {"disconnect": 50000, "rollback": 50100, "accepted_send_reply_lost": 50200}
 PORT_OFFSETS = (2, 5, 6, 7, 10, 32, 67, 82)
 LIGHTWALLETD_SCAN_METHODS = {"GetBlock", "GetBlockRange", "GetTransaction", "FindBlocks", "GetTreeState"}
 PROJECT_PREFIX = "zinder-fixture-payment-recovery-"
-PROJECT = re.compile(r"zinder-fixture-payment-recovery-(?:disconnect|rollback|transport)-[a-f0-9]{12}")
+PROJECT = re.compile(
+    r"zinder-fixture-payment-recovery-(?:disconnect|rollback|transport|accepted_send_reply_lost)-[a-f0-9]{12}"
+)
+LOST_REPLY_MARKER = "controlled lost reply after upstream SendTransaction acceptance"
 DEFAULT_CASE_TIMEOUT = 7200
 DEFAULT_CASE_GRACE = 30
 CLEANUP_TIMEOUT = SUPERVISOR["CLEANUP_TIMEOUT"]
@@ -106,7 +114,7 @@ def input_pins(wallets, sources):
 
 
 def project_name(case):
-    require(case in (*CASES, "transport"), "unsupported recovery case")
+    require(case in (*STANDALONE_CASES, "transport"), "unsupported recovery case")
     return f"{PROJECT_PREFIX}{case}-{secrets.token_hex(6)}"
 
 
@@ -274,6 +282,210 @@ def wallet_scan_delta(before, after):
     return delta
 
 
+class SendReplyDropAdapter:
+    """Test-only loopback gRPC adapter that drops one accepted SendTransaction reply.
+
+    For a single armed SendTransaction, the adapter forwards the request once to the
+    upstream lightwalletd endpoint, confirms upstream errorCode == 0, records only
+    a private SHA-256 fingerprint of the raw transaction bytes (never the raw bytes),
+    and aborts the downstream response before delivery. Subsequent SendTransaction
+    requests are passed through and classified separately as identical-byte replays
+    versus distinct second payments.
+    """
+
+    def __init__(self, upstream, *, armed=False, pb=None, unavailable_code=None):
+        self.upstream = upstream
+        self.armed = bool(armed)
+        self._pb = pb
+        self._unavailable_code = unavailable_code
+        self.fault_fired = False
+        self.fault = None
+        self.send_attempts = []
+        self.wallet_retries = []
+        self.methods = Counter()
+        self.lock = Lock()
+
+    def _runtime(self):
+        pb = self._pb
+        code = self._unavailable_code
+        if pb is None:
+            import service_pb2 as pb  # noqa: PLC0415
+        if code is None:
+            import grpc  # noqa: PLC0415
+            code = grpc.StatusCode.UNAVAILABLE
+        return pb, code
+
+    def arm(self):
+        with self.lock:
+            require(not self.fault_fired, "SendReplyDropAdapter already fired its single fault")
+            self.armed = True
+
+    def handle(self, method, request, context):
+        with self.lock:
+            self.methods[method] += 1
+        if method != "SendTransaction":
+            rows = self.upstream.call(method, request)
+            try:
+                yield from rows
+            finally:
+                if hasattr(rows, "cancel"):
+                    rows.cancel()
+            return
+
+        pb, unavailable = self._runtime()
+        raw_tx = pb.RawTransaction.FromString(request)
+        raw_bytes = bytes(raw_tx.data)
+        raw_digest = sha256(raw_bytes).hexdigest()
+        raw_len = len(raw_bytes)
+        rows = self.upstream.call("SendTransaction", request)
+        try:
+            response_bytes = next(rows)
+        finally:
+            if hasattr(rows, "cancel"):
+                rows.cancel()
+        response = pb.SendResponse.FromString(response_bytes)
+        accepted = response.errorCode == 0
+        should_abort = False
+        with self.lock:
+            attempt_no = len(self.send_attempts) + 1
+            if self.armed and not self.fault_fired:
+                if accepted:
+                    self.fault_fired = True
+                    self.armed = False
+                    should_abort = True
+                    self.fault = {
+                        "attempt": attempt_no,
+                        "raw_sha256": raw_digest,
+                        "raw_len": raw_len,
+                        "upstream_error_code": 0,
+                        "downstream_aborted": True,
+                        "abort_code": "UNAVAILABLE",
+                        "abort_reason": LOST_REPLY_MARKER,
+                    }
+                    self.send_attempts.append({
+                        "attempt": attempt_no,
+                        "raw_sha256": raw_digest,
+                        "raw_len": raw_len,
+                        "upstream_error_code": 0,
+                        "upstream_accepted": True,
+                        "downstream_aborted": True,
+                        "replay_of_fault": False,
+                    })
+                else:
+                    self.send_attempts.append({
+                        "attempt": attempt_no,
+                        "raw_sha256": raw_digest,
+                        "raw_len": raw_len,
+                        "upstream_error_code": response.errorCode,
+                        "upstream_accepted": False,
+                        "downstream_aborted": False,
+                        "replay_of_fault": None,
+                    })
+            else:
+                replay = (raw_digest == self.fault["raw_sha256"]) if self.fault_fired else None
+                self.send_attempts.append({
+                    "attempt": attempt_no,
+                    "raw_sha256": raw_digest,
+                    "raw_len": raw_len,
+                    "upstream_error_code": response.errorCode,
+                    "upstream_accepted": accepted,
+                    "downstream_aborted": False,
+                    "replay_of_fault": replay,
+                })
+                if self.fault_fired:
+                    self.wallet_retries.append({
+                        "attempt": attempt_no,
+                        "raw_sha256": raw_digest,
+                        "raw_len": raw_len,
+                        "upstream_error_code": response.errorCode,
+                        "upstream_accepted": accepted,
+                        "identical_bytes_replay": replay,
+                        "second_payment": not replay,
+                    })
+        if should_abort:
+            context.abort(unavailable, LOST_REPLY_MARKER)
+            return
+        yield response_bytes
+
+    def require_fault_fired(self):
+        with self.lock:
+            require(self.fault_fired and self.fault is not None,
+                    "armed SendTransaction reply-drop fault never fired")
+            return dict(self.fault)
+
+    def summary(self):
+        with self.lock:
+            return {
+                "fault_fired": self.fault_fired,
+                "fault": dict(self.fault) if self.fault is not None else None,
+                "send_attempt_count": len(self.send_attempts),
+                "send_attempts": [dict(row) for row in self.send_attempts],
+                "wallet_retry_count": len(self.wallet_retries),
+                "wallet_retries": [dict(row) for row in self.wallet_retries],
+                "identical_bytes_replays": sum(
+                    1 for row in self.wallet_retries if row["identical_bytes_replay"]
+                ),
+                "distinct_second_payments": sum(
+                    1 for row in self.wallet_retries if row["second_payment"]
+                ),
+                "methods": dict(self.methods),
+            }
+
+
+class UpstreamLightwalletd:
+    """Raw byte-level upstream caller for all CompactTxStreamer methods."""
+
+    def __init__(self, channel, service_descriptor, timeout=120):
+        self.channel = channel
+        self.service = service_descriptor
+        self.methods = {m.name: m for m in service_descriptor.methods if not m.client_streaming}
+        self.timeout = timeout
+
+    def call(self, method_name, request_bytes):
+        method = self.methods[method_name]
+        path = f"/{self.service.full_name}/{method_name}"
+        if method.server_streaming:
+            return self.channel.unary_stream(path)(request_bytes, timeout=self.timeout)
+        return iter((self.channel.unary_unary(path)(request_bytes, timeout=self.timeout),))
+
+
+def serve_payer_adapter(upstream_endpoint, adapter_factory=SendReplyDropAdapter, port=0):
+    """Start a test-only loopback gRPC adapter in front of the payer's lightwalletd endpoint."""
+    import grpc  # noqa: PLC0415
+    import service_pb2  # noqa: PLC0415
+
+    upstream_url = loopback(upstream_endpoint)
+    service = service_pb2.DESCRIPTOR.services_by_name["CompactTxStreamer"]
+    channel = grpc.insecure_channel(urlsplit(upstream_url).netloc)
+    upstream = UpstreamLightwalletd(channel, service)
+    adapter = adapter_factory(upstream)
+
+    def stream(name, request, context):
+        try:
+            yield from adapter.handle(name, request, context)
+        except grpc.RpcError as error:
+            context.abort(error.code(), error.details())
+
+    def unary(name, request, context):
+        response, = stream(name, request, context)
+        return response
+
+    handlers = {}
+    for method in upstream.methods.values():
+        if method.server_streaming:
+            handlers[method.name] = grpc.unary_stream_rpc_method_handler(partial(stream, method.name))
+        else:
+            handlers[method.name] = grpc.unary_unary_rpc_method_handler(partial(unary, method.name))
+    server = grpc.server(ThreadPoolExecutor(max_workers=16), options=(("grpc.so_reuseport", 0),))
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(service.full_name, handlers),))
+    bound = server.add_insecure_port(f"127.0.0.1:{port}")
+    if bound == 0:
+        channel.close()
+        raise RuntimeError("could not bind loopback payer gRPC adapter")
+    server.start()
+    return adapter, server, f"http://127.0.0.1:{bound}", channel
+
+
 def validate_receipt(receipt, case):
     require(receipt.get("schema_version") == 1 and receipt.get("case") == case,
             "unexpected recovery receipt identity")
@@ -306,6 +518,10 @@ class Recovery:
         self.payer = None
         self.payee = None
         self.pins = None
+        self.payer_adapter = None
+        self.payer_adapter_server = None
+        self.payer_adapter_endpoint = None
+        self.payer_adapter_channel = None
         self.receipt = {
             "schema_version": 1,
             "case": case,
@@ -455,8 +671,9 @@ class Recovery:
             data["birthday"] = max(1, anchor - 10)
             self.journal.save()
         birthday = data["birthday"]
+        zingo_endpoint = self.payer_adapter_endpoint or self.ready["lightwalletd"]
         self.zingo = Zingo(self.args.zingo.resolve(), self.private / "zingo", "regtest",
-                           self.ready["lightwalletd"], birthday)
+                           zingo_endpoint, birthday)
         self.zallet = Zallet(self.args.zallet_backend.resolve(), self.private / "zallet", "regtest",
                              self.ready["native_wallet_query"], birthday,
                              self.args.port_base + 82, warmup_timeout=self.args.wait_seconds)
@@ -1023,6 +1240,173 @@ class Recovery:
             "assertions": assertions,
         })
 
+    def find_node_tx_by_raw_sha256(self, expected_sha256, timeout=30):
+        require(isinstance(expected_sha256, str) and HASH.fullmatch(expected_sha256),
+                "invalid expected signed transaction digest")
+
+        def inspect():
+            for txid in self.rpc("getrawmempool"):
+                raw_digest = self.raw_digest(txid)
+                if raw_digest == expected_sha256:
+                    return {
+                        "observed": True,
+                        "txid": txid,
+                        "tx_fingerprint": tx_fingerprint(txid),
+                        "raw_sha256": raw_digest,
+                        "in_mempool": True,
+                        "matches_adapter_fingerprint": True,
+                    }
+            return None
+
+        return self.wait("independent node observation of accepted transaction",
+                         inspect, timeout=timeout, interval=1)
+
+    def stop_payer_adapter(self):
+        server, channel = self.payer_adapter_server, self.payer_adapter_channel
+        self.payer_adapter_server = None
+        self.payer_adapter_channel = None
+        try:
+            if server is not None:
+                server.stop(0).wait()
+        finally:
+            if channel is not None:
+                channel.close()
+
+    def run_accepted_send_reply_lost(self):
+        self.start()
+        (self.payer_adapter, self.payer_adapter_server,
+         self.payer_adapter_endpoint, self.payer_adapter_channel) = serve_payer_adapter(
+            self.ready["lightwalletd"])
+        self.prepare_wallets()
+        self.fund()
+        before = self.balances()
+        intent = {"address": self.payee, "amount_zat": OUTBOUND, "memo": MEMO_OUTBOUND}
+        self.payer_adapter.arm()
+        payer_send_errored = False
+        payer_returned_txid = None
+        try:
+            payer_returned_txid = self.journal.once(
+                "outbound", intent,
+                lambda: self.zingo.send(self.payee, OUTBOUND, MEMO_OUTBOUND),
+            )
+        except Exception:
+            payer_send_errored = True
+
+        # Fail the scenario immediately if the armed fault never fired.
+        fault = self.payer_adapter.require_fault_fired()
+        require("outbound" in self.journal.data["operations"]
+                and self.journal.data["operations"]["outbound"]["intent"] == intent,
+                "original payment intent was not preserved in Journal.once")
+
+        # Independently verify the control node observed the exact accepted transaction bytes.
+        node_obs = self.find_node_tx_by_raw_sha256(fault["raw_sha256"])
+        observed_txid = node_obs["txid"]
+        if payer_returned_txid is not None:
+            require(payer_returned_txid == observed_txid,
+                    "payer returned a different transaction than the accepted submission")
+
+        pending = {
+            "node_mempool": True,
+            "payer": bool(transaction_rows(self.zingo.snapshot(), observed_txid)),
+            "payee": bool(transaction_rows(self.zallet.snapshot(), observed_txid)),
+        }
+        self.trip.mine_to("outbound-after-lost-reply", 10)
+        inclusion = self.canonical(observed_txid)
+        surfaces = self.wait_tip("outbound surfaces")
+
+        # Resume reconciliation from both wallets without ever initiating a second payment.
+        def forbidden_second_send():
+            raise RuntimeError("harness must never initiate a second payment")
+
+        def reconcile_both():
+            payer_snap, payee_snap = self.zingo.snapshot(), self.zallet.snapshot()
+            candidates = [
+                row["txid"] for row in payee_snap["transactions"]
+                if row["amount_zat"] == OUTBOUND and MEMO_OUTBOUND in row["memos"]
+                and transaction_rows(payer_snap, row["txid"])
+            ]
+            if len(candidates) > 1:
+                raise ValueError("ambiguous transaction reconciliation across wallets")
+            if len(candidates) == 1 and candidates[0] == observed_txid:
+                return candidates[0]
+            return None
+
+        try:
+            def wait_reconciled():
+                if "txid" in self.journal.data["operations"]["outbound"]:
+                    return self.journal.data["operations"]["outbound"]["txid"]
+                return reconcile_both()
+
+            reconciled_txid = self.wait("lost-reply wallet reconciliation", wait_reconciled,
+                                        timeout=self.args.wait_seconds, interval=3)
+            txid = self.journal.once("outbound", intent, forbidden_second_send,
+                                     reconcile=lambda: reconciled_txid)
+        except Exception as error:
+            payee_seen = bool(transaction_rows(self.zallet.snapshot(), observed_txid))
+            payer_seen = bool(transaction_rows(self.zingo.snapshot(), observed_txid))
+            outcome = "wallet_limitation" if payee_seen and not payer_seen else "unknown"
+            self.receipt.setdefault("scenario", {})["lost_reply"] = {
+                "outcome": outcome,
+                "adapter": self.payer_adapter.summary(),
+                "payer_send_errored": payer_send_errored,
+                "journal_reconciled": False,
+                "node_observation": {k: v for k, v in node_obs.items() if k != "txid"},
+                "second_payment_initiated_by_harness": False,
+                "distinct_second_payment_observed": (
+                    self.payer_adapter.summary()["distinct_second_payments"] > 0
+                ),
+            }
+            raise RuntimeError(f"lost-reply reconciliation ended with {outcome}: {error}") from error
+
+        require(txid == observed_txid, "reconciled transaction differs from node-observed transfer")
+        adapter_summary = self.payer_adapter.summary()
+        require(adapter_summary["distinct_second_payments"] == 0,
+                "wallet sent a distinct second payment after lost SendTransaction reply")
+
+        confirmed = self.wait_confirmed(txid, inclusion["height"], "outbound lost-reply confirmation")
+        accounting = self.assert_outbound(before, confirmed, txid, inclusion["height"])
+        spendable = self.wait_spendable(self.zallet, OUTBOUND, "Zallet outbound spendability")
+        after_outbound = self.balances()
+        legs = {"outbound": (txid, inclusion)}
+        return_leg = self.settle_return(after_outbound, legs)
+        final = self.balances()
+        persistence = self.persist(final, legs)
+
+        self.receipt.update({
+            "status": "passed",
+            "scenario": {
+                "outbound": {"tx_fingerprint": tx_fingerprint(txid), "mined_height": inclusion["height"],
+                             "block_hash": inclusion["block_hash"], "pending": pending,
+                             "surfaces": surfaces, "accounting": accounting,
+                             "spendable_after_zat": spendable["spendable_zat"]},
+                "lost_reply": {
+                    "outcome": "reconciled",
+                    "adapter": adapter_summary,
+                    "payer_send_errored": payer_send_errored,
+                    "journal_reconciled": True,
+                    "node_observation": {k: v for k, v in node_obs.items() if k != "txid"},
+                    "second_payment_initiated_by_harness": False,
+                    "distinct_second_payment_observed": False,
+                },
+                "return": return_leg,
+                "persistence": persistence,
+            },
+            "assertions": {
+                "armed_send_reply_fault_fired": True,
+                "upstream_send_accepted_before_abort": True,
+                "node_independently_observed_accepted_tx": True,
+                "no_second_payment_initiated": True,
+                "no_distinct_second_payment_sent": True,
+                "journal_reconciled_original_intent": True,
+                "canonical_block_and_hash_verified": True,
+                "exactly_once_credit": True,
+                "exactly_once_debit": True,
+                "fee_reconciles": True,
+                "received_funds_spendable": True,
+                "persisted_across_wallet_restart": True,
+            },
+        })
+
     def execute(self, exercise):
         self.output.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.private.mkdir(mode=0o700)
@@ -1046,7 +1430,10 @@ class Recovery:
 
     def teardown(self):
         try:
-            self.close_wallets()
+            try:
+                self.close_wallets()
+            finally:
+                self.stop_payer_adapter()
         finally:
             self.record_teardown()
 
@@ -1064,7 +1451,13 @@ class Recovery:
 
 def run_case(case, args):
     recovery = Recovery(case, args)
-    recovery.execute(recovery.run_disconnect if case == "disconnect" else recovery.run_rollback)
+    dispatch = {
+        "disconnect": recovery.run_disconnect,
+        "rollback": recovery.run_rollback,
+        "accepted_send_reply_lost": recovery.run_accepted_send_reply_lost,
+    }
+    require(case in dispatch, f"unsupported recovery case {case!r}")
+    recovery.execute(dispatch[case])
 
 
 def case_command(case, args):
@@ -1341,7 +1734,7 @@ def campaign(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for case in CASES:
+    for case in STANDALONE_CASES:
         command = commands.add_parser(case, help=f"run the {case} recovery case on one fresh fixture")
         command.add_argument("--output", type=Path, required=True, help="new private evidence directory")
         command.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASES[case])
