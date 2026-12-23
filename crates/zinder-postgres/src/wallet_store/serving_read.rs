@@ -99,6 +99,193 @@ pub(super) async fn read_unspent_outputs_page_from_height_in_txn(
     execute_unspent_outputs_page(ctx, &sql, &params, lock_hash, page_size).await
 }
 
+pub(super) async fn read_unspent_outputs_first_pages_from_height_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+    lock_hashes: &[TransparentLockHash],
+    start_height: BlockHeight,
+    page_size: NonZeroU16,
+) -> Result<Vec<WalletAddressUnspentOutputsPage>, PostgresStoreError> {
+    if lock_hashes.is_empty() {
+        validate_fork_statement_in_txn(ctx, fork).await?;
+        return Ok(Vec::new());
+    }
+
+    let (unique_locks, request_slots) = deduplicate_lock_hashes(lock_hashes);
+    let lock_params: Vec<Vec<u8>> = unique_locks
+        .iter()
+        .map(|lock_hash| encode_transparent_lock_hash(*lock_hash).to_vec())
+        .collect();
+    let sql = unspent_outputs_first_pages_sql(ctx.schema, ctx.expected_build_state);
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let start_h = u32_to_i64(start_height.value());
+    let page_limit = i64::from(page_size.get()) + 1;
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(8);
+    prefix.push_to(&mut params);
+    params.push((&lock_params, Type::BYTEA_ARRAY));
+    params.push((&start_h, Type::INT8));
+    params.push((&page_limit, Type::INT8));
+
+    let rows = ctx
+        .query_typed(
+            "reading wallet addresses unspent outputs first pages",
+            &sql,
+            &params,
+        )
+        .await?;
+    let first = rows.first().ok_or_else(|| {
+        PostgresStoreError::wallet_corrupt(
+            "addresses unspent outputs first pages query returned zero rows",
+        )
+    })?;
+    let _ = ctx.validate_row(first)?;
+
+    let unique_pages = decode_unspent_first_pages_rows(&rows, &unique_locks, page_size)?;
+    Ok(reconstruct_requested_pages(unique_pages, &request_slots))
+}
+
+fn deduplicate_lock_hashes(
+    lock_hashes: &[TransparentLockHash],
+) -> (Vec<TransparentLockHash>, Vec<usize>) {
+    let mut unique_locks = Vec::with_capacity(lock_hashes.len());
+    let mut slot_by_lock = HashMap::with_capacity(lock_hashes.len());
+    let mut request_slots = Vec::with_capacity(lock_hashes.len());
+    for &lock_hash in lock_hashes {
+        let slot = *slot_by_lock.entry(lock_hash).or_insert_with(|| {
+            let next_slot = unique_locks.len();
+            unique_locks.push(lock_hash);
+            next_slot
+        });
+        request_slots.push(slot);
+    }
+    (unique_locks, request_slots)
+}
+
+fn unspent_outputs_first_pages_sql(
+    schema: &str,
+    expected: crate::wallet_store::read::ExpectedBuildState,
+) -> String {
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             r.creating_txid, r.output_index, r.encoded_lock, r.creating_height,
+             r.creating_tx_index, r.value_zat, r.block_hash
+         FROM fork_valid AS fv
+         CROSS JOIN unnest($6::bytea[]) WITH ORDINALITY AS req(lock_hash, ord)
+         LEFT JOIN LATERAL (
+             SELECT
+                 u.creating_txid, u.output_index, u.encoded_lock, u.creating_height,
+                 u.creating_tx_index, u.value_zat, u.block_hash
+             FROM (
+                 SELECT
+                     suo.creating_txid, suo.output_index, suo.encoded_lock,
+                     suo.creating_height, suo.creating_tx_index, suo.value_zat,
+                     sbh.block_hash
+                 FROM {schema}.settled_unspent_output AS suo
+                 LEFT JOIN {schema}.settled_block_hash AS sbh
+                     ON sbh.height = suo.creating_height
+                 WHERE suo.lock_hash = req.lock_hash
+                   AND suo.creating_height >= $7
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM {schema}.live_spent_output AS lso
+                       WHERE lso.block_hash = ANY($3)
+                         AND lso.creating_txid = suo.creating_txid
+                         AND lso.output_index = suo.output_index
+                   )
+                 UNION ALL
+                 SELECT
+                     lco.creating_txid, lco.output_index, lco.encoded_lock,
+                     lco.creating_height, lco.creating_tx_index, lco.value_zat,
+                     lco.block_hash
+                 FROM {schema}.live_created_output AS lco
+                 WHERE lco.block_hash = ANY($3)
+                   AND lco.lock_hash = req.lock_hash
+                   AND lco.creating_height >= $7
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM {schema}.live_spent_output AS lso
+                       WHERE lso.block_hash = ANY($3)
+                         AND lso.creating_txid = lco.creating_txid
+                         AND lso.output_index = lco.output_index
+                   )
+             ) AS u
+             ORDER BY u.creating_height ASC, u.creating_txid ASC, u.output_index ASC
+             LIMIT $8
+         ) AS r ON fv.is_valid
+         ORDER BY req.ord ASC,
+                  r.creating_height ASC NULLS LAST,
+                  r.creating_txid ASC NULLS LAST,
+                  r.output_index ASC NULLS LAST",
+        fork_statement_check_sql(schema, expected)
+    )
+}
+
+fn decode_unspent_first_pages_rows(
+    rows: &[Row],
+    unique_locks: &[TransparentLockHash],
+    page_size: NonZeroU16,
+) -> Result<Vec<WalletAddressUnspentOutputsPage>, PostgresStoreError> {
+    let max_outputs = usize::from(page_size.get());
+    let mut outputs_by_slot: Vec<Vec<WalletUnspentOutput>> = vec![Vec::new(); unique_locks.len()];
+    let mut has_more_by_slot = vec![false; unique_locks.len()];
+    for row in rows {
+        let ord_raw: i64 = row.get("ord");
+        let slot = ord_raw
+            .checked_sub(1)
+            .and_then(|zero_based| usize::try_from(zero_based).ok())
+            .filter(|&slot| slot < unique_locks.len())
+            .ok_or_else(|| {
+                PostgresStoreError::wallet_corrupt(
+                    "addresses unspent outputs query returned out-of-range ordinality",
+                )
+            })?;
+        let Some(output) = decode_unspent_page_row(row, unique_locks[slot])? else {
+            continue;
+        };
+        if outputs_by_slot[slot].len() == max_outputs {
+            has_more_by_slot[slot] = true;
+            continue;
+        }
+        outputs_by_slot[slot].push(output);
+    }
+    Ok(outputs_by_slot
+        .into_iter()
+        .zip(has_more_by_slot)
+        .map(|(outputs, has_more)| {
+            let next_page_after = if has_more {
+                outputs.last().map(WalletAddressUnspentOutputKey::new)
+            } else {
+                None
+            };
+            WalletAddressUnspentOutputsPage {
+                outputs,
+                next_page_after,
+            }
+        })
+        .collect())
+}
+
+fn reconstruct_requested_pages(
+    unique_pages: Vec<WalletAddressUnspentOutputsPage>,
+    request_slots: &[usize],
+) -> Vec<WalletAddressUnspentOutputsPage> {
+    if unique_pages.len() == request_slots.len() {
+        return unique_pages;
+    }
+    request_slots
+        .iter()
+        .map(|&slot| unique_pages[slot].clone())
+        .collect()
+}
+
 fn unspent_outputs_page_sql(
     schema: &str,
     fork: &CachedPinnedFork,

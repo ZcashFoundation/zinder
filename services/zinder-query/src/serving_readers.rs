@@ -710,6 +710,12 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
         false
     }
 
+    /// Returns whether this reader benefits from reading first unspent-output
+    /// pages for multiple addresses in one batched call.
+    fn prefers_batched_unspent_first_pages(&self) -> bool {
+        false
+    }
+
     /// Reads at most `page_size` of the address's unspent outputs created at
     /// or above `start_height`, after the `after` key, in ascending
     /// `(height, outpoint)` order.
@@ -722,6 +728,32 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
         after: Option<WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError>;
+
+    /// Reads the first unspent-output page at or above `start_height` for each
+    /// address in `lock_hashes`, returning one page per entry in exact request
+    /// order.
+    ///
+    /// Empty input returns `Ok(Vec::new())`.
+    async fn addresses_unspent_outputs_first_pages_from_height(
+        &self,
+        lock_hashes: Vec<TransparentLockHash>,
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, StorageReadError> {
+        let mut pages = Vec::with_capacity(lock_hashes.len());
+        for lock_hash in lock_hashes {
+            pages.push(
+                self.address_unspent_outputs_page_from_height(
+                    lock_hash,
+                    start_height,
+                    None,
+                    page_size,
+                )
+                .await?,
+            );
+        }
+        Ok(pages)
+    }
 
     /// Reads at most `page_size` of the transactions touching the address
     /// within an inclusive height range, after the `after` key, in ascending

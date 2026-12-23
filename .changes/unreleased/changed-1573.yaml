@@ -1,0 +1,7 @@
+kind: changed
+body: Indexed wallet GetAddressUtxos and GetAddressUtxosStream reads now batch first-page lookups across up to 256 selectors per PostgreSQL transaction or RocksDB blocking-pool hop and skip spawning background stream tasks for empty or single-page addresses, reducing database transactions, server CPU, and peak memory on multi-address refreshes while keeping wire bytes, limits, configuration, and storage schemas unchanged.
+time: 2026-12-23T13:04:36Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1573"

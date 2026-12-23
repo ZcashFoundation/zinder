@@ -291,6 +291,18 @@ impl RocksDbWalletSecondary {
         )
     }
 
+    /// Returns the first bounded page of current outputs at or above
+    /// `start_height` for each address in `lock_hashes`, in request order.
+    pub fn addresses_unspent_outputs_first_pages_from_height(
+        &self,
+        lock_hashes: &[TransparentLockHash],
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, RocksDbWalletError> {
+        self.store
+            .addresses_unspent_outputs_first_pages_from_height(lock_hashes, start_height, page_size)
+    }
+
     /// Returns one bounded page of transaction history for an address.
     pub fn address_transaction_history_page(
         &self,

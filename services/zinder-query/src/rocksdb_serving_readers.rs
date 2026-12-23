@@ -1315,6 +1315,10 @@ impl WalletProjectionReader for RocksDbWalletReader {
         true
     }
 
+    fn prefers_batched_unspent_first_pages(&self) -> bool {
+        true
+    }
+
     async fn address_unspent_outputs_page_from_height(
         &self,
         lock_hash: TransparentLockHash,
@@ -1327,6 +1331,25 @@ impl WalletProjectionReader for RocksDbWalletReader {
                 lock_hash,
                 start_height,
                 after,
+                page_size,
+            )
+        })
+        .await
+    }
+
+    async fn addresses_unspent_outputs_first_pages_from_height(
+        &self,
+        lock_hashes: Vec<TransparentLockHash>,
+        start_height: BlockHeight,
+        page_size: NonZeroU16,
+    ) -> Result<Vec<WalletAddressUnspentOutputsPage>, StorageReadError> {
+        if lock_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read(move |secondary| {
+            secondary.addresses_unspent_outputs_first_pages_from_height(
+                &lock_hashes,
+                start_height,
                 page_size,
             )
         })
