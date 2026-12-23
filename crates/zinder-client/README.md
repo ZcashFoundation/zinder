@@ -1,8 +1,8 @@
 # zinder-client
 
 Read Zcash chain and wallet data from a Zinder server with typed Rust values.
-You need Rust 1.100 or later. No node or API key is required to try it: the
-example below uses the public Testnet server.
+You need Rust 1.100 or later. The example below uses the public Testnet
+server, so you don't need a node or an API key.
 
 ## Quickstart
 
@@ -46,8 +46,9 @@ client needs a
 [native API address](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/public-endpoints.md#native-hosts).
 The lightwalletd address serves a different protocol.
 
-To use your own server, [choose its address and network](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#endpoint-and-network)
-and a client release that [matches the server](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#match-your-client-to-the-server).
+To use your own server, set `endpoint` to its native API address and `network`
+to the network it serves. On the Testnet Compose ports, the address is
+`http://127.0.0.1:19102`. Use a client release that [matches the server](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#match-your-client-to-the-server).
 
 ## Connect through a private CA or proxy
 

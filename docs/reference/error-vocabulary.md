@@ -72,7 +72,7 @@ A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `R
 
 If the server's contract revision is too old, upgrade the server or use the `zinder-client` release that matches it. Newer revisions are accepted. The error depends on how you connected:
 
-- `RemoteChainIndex::connect` doesn't contact the server. A later call, such as `server_info()`, fails with `IndexerError::FailedPrecondition`.
+- After `RemoteChainIndex::connect`, call `server_info()` before you read. It fails with `IndexerError::FailedPrecondition` if the server is too old. Other calls, such as `snapshot()`, can succeed without reporting it.
 - `RemoteChainIndex::connect_and_preflight` checks the server before it returns, and again whenever it opens a new connection. It fails with `IndexerError::IncompatibleServer`, which lists every missing capability and any unsupported revision.
 
 The client raises both errors itself, so neither has a wire reason. Their policy is `OperatorActionRequired`.
