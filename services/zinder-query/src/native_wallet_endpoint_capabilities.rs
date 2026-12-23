@@ -154,6 +154,18 @@ impl NativeWalletEndpointCapabilities {
         }
     }
 
+    /// Derives the capabilities of an in-process `ChainIndex` query backed by
+    /// the live mempool owner inside the same OS process.
+    pub(crate) fn for_in_process_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
+        Self::for_postgres_chain_index(raw_blob_retention)
+    }
+
+    /// Derives the capabilities of an in-process `ChainIndex` and `WalletIndex`
+    /// query backed by the live mempool owner inside the same OS process.
+    pub(crate) fn for_in_process_wallet_index(raw_blob_retention: RawBlobRetention) -> Self {
+        Self::for_postgres_wallet_index(raw_blob_retention)
+    }
+
     /// Drops `FollowBlocks` from an endpoint whose canonical reader issues no
     /// follow checkpoints, so the endpoint never advertises a stream it
     /// refuses.

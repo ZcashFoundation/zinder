@@ -219,6 +219,24 @@ impl WalletServingReadiness {
         readiness
     }
 
+    /// Starts the composition for single-process in-process serving: storage
+    /// admission unadmitted, and the node source as the only dependency input
+    /// (withholding traffic until the node probe's first observation), with no
+    /// `IngestControl` dependency.
+    #[must_use]
+    pub fn for_in_process(runtime: Readiness) -> Self {
+        let mut readiness = Self::with_dependencies(runtime, &[ReadinessInput::NodeSource]);
+        readiness.composed = readiness
+            .composed
+            .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        readiness
+    }
+
+    /// Publishes an admitted or withdrawn storage state for in-process serving.
+    pub fn publish_in_process_pair_state(&self, pair_state: ReadinessState) {
+        self.composed.publish_admission(pair_state);
+    }
+
     /// Starts the composition for `PostgreSQL` wallet serving: the storage
     /// admission unadmitted, and the node source as the only dependency input
     /// (withholding traffic until the node probe's first observation), with no

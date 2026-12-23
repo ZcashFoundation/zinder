@@ -1488,6 +1488,14 @@ pub fn map_canonical_store_error(error: CanonicalStoreError) -> StorageReadError
             }
         }
         CanonicalStoreError::ReplayCancelled => StorageReadError::Cancelled,
+        error @ CanonicalStoreError::ReaderInvalidated { .. } => {
+            StorageReadError::ReaderInvalidated {
+                source: Box::new(error),
+            }
+        }
+        error @ CanonicalStoreError::SnapshotExpired { .. } => StorageReadError::Unavailable {
+            source: Box::new(error),
+        },
         other => StorageReadError::Unavailable {
             source: Box::new(other),
         },
@@ -1499,7 +1507,13 @@ fn canonical_read_error(error: CanonicalStoreError) -> StorageReadError {
 }
 
 fn wallet_read_error(error: RocksDbWalletError) -> StorageReadError {
-    if error.is_missing_table_file() {
+    if error.is_missing_table_file()
+        || matches!(
+            error,
+            RocksDbWalletError::ReaderInvalidated { .. }
+                | RocksDbWalletError::SnapshotExpired { .. }
+        )
+    {
         StorageReadError::ReaderInvalidated {
             source: Box::new(error),
         }

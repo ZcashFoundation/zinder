@@ -395,6 +395,188 @@ async fn serve_query(
     Ok(())
 }
 
+/// Server future and background task handles returned by
+/// [`build_in_process_query_server`].
+pub struct InProcessQueryServer {
+    /// Future serving the native gRPC listener until `runtime.stopping()`.
+    pub server: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+    /// Forwarded-read refusal warning task handle.
+    pub forwarded_read_warnings: tokio::task::JoinHandle<()>,
+    /// Node readiness and evidence probe task handle.
+    pub node_readiness_probe: tokio::task::JoinHandle<()>,
+}
+
+/// Builds a native `ChainIndex` (and optional `WalletIndex`) gRPC server
+/// backed directly by an in-process [`crate::WalletServingPairSlot`].
+///
+/// Serves without opening secondary `RocksDB` instances or calling loopback
+/// `IngestControl`. Set `enable_wallet_serving` to `false` for canonical-only
+/// `light-wallet` deployments so `WalletIndex` capabilities and service are
+/// never exposed.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single composition-root entrypoint keeps serving readiness, writer backend, and profile gating explicit"
+)]
+pub fn build_in_process_query_server(
+    query_config: &QueryConfig,
+    runtime: &SupervisedRuntime,
+    pair_slot: crate::WalletServingPairSlot,
+    serving_readiness: WalletServingReadiness,
+    writer_backend: Option<crate::InProcessWriter>,
+    enable_wallet_serving: bool,
+) -> Result<InProcessQueryServer, QueryConfigError> {
+    guard_public_grpc_bind(
+        "query.listen_addr",
+        query_config.listen_addr,
+        query_config.allow_public_bind,
+        query_config.tls.as_ref(),
+    )?;
+    let node_broadcast =
+        build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
+    let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
+    let cancel = runtime.stopping();
+    let readiness = serving_readiness.runtime_readiness();
+    let poll_interval = node_poll_interval(query_config);
+    let listener = QueryListener::new(query_config, &readiness);
+    let (server, node_readiness_probe) = match (writer_backend, enable_wallet_serving) {
+        (Some(writer), true) => {
+            let query = WalletServingQuery::in_process_wallet_index(pair_slot, writer)
+                .with_node_broadcast(node_broadcast)
+                .with_verified_cold_transactions(forwarded_reads.clone())
+                .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
+                .with_tree_state_replay_waiters_per_slot(
+                    query_config.tree_state_replay_waiters_per_slot,
+                );
+            let probe =
+                query.spawn_node_readiness_probe(serving_readiness, poll_interval, cancel.clone());
+            let servers = NativeIndexGrpcAdapter::new(query, endpoint_metadata(query_config))
+                .with_traffic_readiness(readiness.clone())
+                .with_shutdown(cancel)
+                .with_response_compression(query_config.response_compression)
+                .into_servers();
+            let server = serve_listener(
+                runtime,
+                (servers.chain, Some(servers.wallet)),
+                None,
+                &listener,
+                &readiness,
+            )?;
+            (
+                Box::pin(server)
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+                    >,
+                probe,
+            )
+        }
+        (Some(writer), false) => {
+            let query = WalletServingQuery::in_process_chain_index(pair_slot, writer)
+                .with_node_broadcast(node_broadcast)
+                .with_verified_cold_transactions(forwarded_reads.clone())
+                .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
+                .with_tree_state_replay_waiters_per_slot(
+                    query_config.tree_state_replay_waiters_per_slot,
+                );
+            let probe =
+                query.spawn_node_readiness_probe(serving_readiness, poll_interval, cancel.clone());
+            let servers = NativeIndexGrpcAdapter::new(query, endpoint_metadata(query_config))
+                .with_traffic_readiness(readiness.clone())
+                .with_shutdown(cancel)
+                .with_response_compression(query_config.response_compression)
+                .into_servers();
+            let server = serve_listener(
+                runtime,
+                (servers.chain, false.then_some(servers.wallet)),
+                None,
+                &listener,
+                &readiness,
+            )?;
+            (
+                Box::pin(server)
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+                    >,
+                probe,
+            )
+        }
+        (None, true) => {
+            let query = WalletServingQuery::from_serving_pair_slot(pair_slot)
+                .with_node_broadcast(node_broadcast)
+                .with_verified_cold_transactions(forwarded_reads.clone())
+                .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
+                .with_tree_state_replay_waiters_per_slot(
+                    query_config.tree_state_replay_waiters_per_slot,
+                );
+            let probe =
+                query.spawn_node_readiness_probe(serving_readiness, poll_interval, cancel.clone());
+            let servers = NativeIndexGrpcAdapter::new(query, endpoint_metadata(query_config))
+                .with_traffic_readiness(readiness.clone())
+                .with_shutdown(cancel)
+                .with_response_compression(query_config.response_compression)
+                .into_servers();
+            let server = serve_listener(
+                runtime,
+                (servers.chain, Some(servers.wallet)),
+                None,
+                &listener,
+                &readiness,
+            )?;
+            (
+                Box::pin(server)
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+                    >,
+                probe,
+            )
+        }
+        (None, false) => {
+            let query = WalletServingQuery::chain_index_only(pair_slot)
+                .with_node_broadcast(node_broadcast)
+                .with_verified_cold_transactions(forwarded_reads.clone())
+                .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
+                .with_tree_state_replay_waiters_per_slot(
+                    query_config.tree_state_replay_waiters_per_slot,
+                );
+            let probe =
+                query.spawn_node_readiness_probe(serving_readiness, poll_interval, cancel.clone());
+            let servers = NativeIndexGrpcAdapter::new(query, endpoint_metadata(query_config))
+                .with_traffic_readiness(readiness.clone())
+                .with_shutdown(cancel)
+                .with_response_compression(query_config.response_compression)
+                .into_servers();
+            let server = serve_listener(
+                runtime,
+                (servers.chain, false.then_some(servers.wallet)),
+                None,
+                &listener,
+                &readiness,
+            )?;
+            (
+                Box::pin(server)
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+                    >,
+                probe,
+            )
+        }
+    };
+    let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Query,
+            &runtime.serving_drained(),
+        );
+    let server = Box::pin(async move {
+        let _stop_forwarded_read_warnings = stop_forwarded_read_warnings;
+        server.await
+    });
+    Ok(InProcessQueryServer {
+        server,
+        forwarded_read_warnings,
+        node_readiness_probe,
+    })
+}
+
 fn endpoint_metadata(query_config: &QueryConfig) -> WalletEndpointMetadata {
     WalletEndpointMetadata {
         network: encode_zinder_native_chain_name(query_config.network).to_owned(),

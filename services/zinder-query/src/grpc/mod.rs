@@ -31,7 +31,9 @@ pub use encode::{
     compact_blocks_in_range_item, parse_transparent_lock, parse_transparent_lookup,
 };
 pub use request_limits::{CHAIN_INDEX_FIELD_LIMITS, WALLET_INDEX_FIELD_LIMITS};
-pub use writer_reads::PostgresLiveMempool;
+pub use writer_reads::{
+    InProcessMempoolEventStream, InProcessWriter, InProcessWriterBackend, PostgresLiveMempool,
+};
 
 /// A served-view refusal sent nothing to the node and usually clears at the
 /// next verification, so it asks for a short fixed delay rather than the

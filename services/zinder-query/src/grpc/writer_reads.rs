@@ -7,7 +7,7 @@
 
 mod postgres;
 
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use tokio_stream::{Stream, StreamExt as _};
@@ -32,8 +32,60 @@ use crate::{
 pub use postgres::PostgresLiveMempool;
 
 /// Encoded mempool events, in the order the live mempool applied them.
-pub(super) type MempoolEventMessages =
+pub type InProcessMempoolEventStream =
     Pin<Box<dyn Stream<Item = Result<chain::MempoolEventEnvelope, Status>> + Send>>;
+
+pub(super) type MempoolEventMessages = InProcessMempoolEventStream;
+
+/// Host-implemented live mempool and writer freshness backend bridged into
+/// `zinder-query` for single-process `zinder serve` without loopback
+/// `IngestControl` gRPC traffic.
+#[async_trait]
+pub trait InProcessWriterBackend: Send + Sync + 'static {
+    /// Looks `transaction_id` up in the live mempool.
+    async fn mempool_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<chain::TransactionStatusResponse, Status>;
+
+    /// Reads one page of the live mempool.
+    async fn mempool_snapshot(
+        &self,
+        request: chain::MempoolSnapshotRequest,
+    ) -> Result<chain::MempoolSnapshotResponse, Status>;
+
+    /// Opens a stream of the live mempool's events.
+    async fn mempool_events(
+        &self,
+        request: chain::MempoolEventsRequest,
+    ) -> Result<InProcessMempoolEventStream, Status>;
+
+    /// Reads the writer's latest freshness attestation and schedule revision.
+    async fn writer_attestation(&self) -> WriterAttestation;
+}
+
+/// Wrapper around an [`InProcessWriterBackend`] supplying live mempool reads
+/// and writer freshness to [`WalletServingQuery`].
+#[derive(Clone)]
+pub struct InProcessWriter {
+    backend: Arc<dyn InProcessWriterBackend>,
+}
+
+impl std::fmt::Debug for InProcessWriter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InProcessWriter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl InProcessWriter {
+    /// Creates an in-process writer handle backed directly by `backend`.
+    #[must_use]
+    pub fn new(backend: Arc<dyn InProcessWriterBackend>) -> Self {
+        Self { backend }
+    }
+}
 
 /// The reads a composed query answers from the writer: through the writer's
 /// ingest control over `RocksDB` storage, or from the writer's mempool tables
@@ -246,6 +298,56 @@ where
 
     async fn writer_attestation(&self) -> WriterAttestation {
         self.postgres_live_mempool().writer_attestation().await
+    }
+}
+
+#[async_trait]
+impl<Broadcaster> WriterReads for WalletServingQuery<Broadcaster, InProcessWriter>
+where
+    Broadcaster: NodeChainValuePools,
+{
+    async fn mempool_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<chain::TransactionStatusResponse, Status> {
+        self.in_process_writer()
+            .backend
+            .mempool_transaction(transaction_id)
+            .await
+    }
+
+    async fn mempool_snapshot(
+        &self,
+        request: chain::MempoolSnapshotRequest,
+    ) -> Result<chain::MempoolSnapshotResponse, Status> {
+        self.in_process_writer()
+            .backend
+            .mempool_snapshot(request)
+            .await
+    }
+
+    async fn mempool_events(
+        &self,
+        request: chain::MempoolEventsRequest,
+    ) -> Result<MempoolEventMessages, Status> {
+        self.in_process_writer()
+            .backend
+            .mempool_events(request)
+            .await
+    }
+
+    async fn chain_value_pools_at_tip(
+        &self,
+        _request: chain::ChainValuePoolsAtTipRequest,
+    ) -> Result<chain::ChainValuePoolsAtTipResponse, Status> {
+        self.node_chain_value_pools_at_tip()
+            .await
+            .map(chain_value_pools_at_tip_message)
+            .map_err(|error| status_from_query_error(&error))
+    }
+
+    async fn writer_attestation(&self) -> WriterAttestation {
+        self.in_process_writer().backend.writer_attestation().await
     }
 }
 

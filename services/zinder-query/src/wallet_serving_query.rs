@@ -579,6 +579,60 @@ impl WalletServingQuery<()> {
     }
 }
 
+impl WalletServingQuery<(), crate::InProcessWriter> {
+    /// Builds an in-process `ChainIndex` query backed by the host's live
+    /// mempool owner without loopback `IngestControl` traffic.
+    #[must_use]
+    pub fn in_process_chain_index(
+        serving_pair_slot: WalletServingPairSlot,
+        writer: crate::InProcessWriter,
+    ) -> Self {
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
+        let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
+        Self {
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_in_process_chain_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
+            serving_pair_slot: storage_only.serving_pair_slot,
+            broadcaster: (),
+            native_ingest: writer,
+            tree_state_replays: storage_only.tree_state_replays,
+            compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
+            broadcast_bytes: storage_only.broadcast_bytes,
+            node_verifications: None,
+            cold_transactions: None,
+        }
+    }
+
+    /// Builds an in-process `ChainIndex` and `WalletIndex` query backed by the
+    /// host's live mempool owner without loopback `IngestControl` traffic.
+    #[must_use]
+    pub fn in_process_wallet_index(
+        serving_pair_slot: WalletServingPairSlot,
+        writer: crate::InProcessWriter,
+    ) -> Self {
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
+        let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
+        Self {
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_in_process_wallet_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
+            serving_pair_slot: storage_only.serving_pair_slot,
+            broadcaster: (),
+            native_ingest: writer,
+            tree_state_replays: storage_only.tree_state_replays,
+            compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
+            broadcast_bytes: storage_only.broadcast_bytes,
+            node_verifications: None,
+            cold_transactions: None,
+        }
+    }
+}
+
 impl WalletServingQuery<()> {
     /// Builds a storage-only `ChainIndex` query over a slot of
     /// [canonical-only](WalletServingReadPair::canonical_only) pairs.
@@ -671,11 +725,13 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
     }
 }
 
-impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
-    pub(crate) const fn postgres_live_mempool(&self) -> &PostgresLiveMempool {
+impl<Broadcaster> WalletServingQuery<Broadcaster, crate::InProcessWriter> {
+    pub(crate) const fn in_process_writer(&self) -> &crate::InProcessWriter {
         &self.native_ingest
     }
+}
 
+impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
     /// Reads the chain value pools from the query's node, bound to the epoch
     /// the query served when the read started.
     pub(crate) async fn node_chain_value_pools_at_tip(
@@ -683,6 +739,7 @@ impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
     ) -> Result<ChainValuePoolsAtTip, QueryError>
     where
         Broadcaster: NodeChainValuePools,
+        NativeIngest: Sync,
     {
         serving_read::record("chain_value_pools_at_tip", None, async {
             let chain_epoch = self.capture_pair().chain_epoch();
@@ -695,6 +752,12 @@ impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
             Ok(ChainValuePoolsAtTip::from_source(chain_epoch, value_pools))
         })
         .await
+    }
+}
+
+impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
+    pub(crate) const fn postgres_live_mempool(&self) -> &PostgresLiveMempool {
+        &self.native_ingest
     }
 }
 

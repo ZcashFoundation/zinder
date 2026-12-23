@@ -1,6 +1,7 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-lightwalletd`.
 
 mod config;
+pub mod in_process;
 mod light_wallet_serving;
 pub(crate) mod listener;
 mod postgres_serving;

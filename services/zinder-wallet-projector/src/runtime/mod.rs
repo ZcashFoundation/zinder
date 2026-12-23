@@ -3,6 +3,7 @@
 mod canonical_writer_control;
 pub mod config;
 pub(crate) mod following_readiness;
+pub mod in_process;
 mod parked_following;
 mod postgres;
 mod projector_control;
@@ -3806,7 +3807,7 @@ mod tests {
         )
     }
 
-    fn publish_test_canonical_store(
+    pub(super) fn publish_test_canonical_store(
         canonical_path: &Path,
         reorg_policy: CanonicalReorgPolicy,
     ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
