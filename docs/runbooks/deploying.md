@@ -63,7 +63,15 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
    sha256sum --check --ignore-missing SHA256SUMS
    ```
 
-   To confirm that the release workflow signed `SHA256SUMS`, [verify it with Cosign](deploying-on-a-vm.md#run-the-release-binary-without-docker).
+   If you have [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/), you can also confirm that the release workflow signed `SHA256SUMS`. Run this in the same shell. It should print `Verified OK`.
+
+   ```bash
+   curl -fsSL -O "$release/SHA256SUMS.sigstore.json"
+   cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+     --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/v1.0.0-beta.1" \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     SHA256SUMS
+   ```
 
    On x86-64 CPUs without the [optimized CPU features](#private-or-standard-mainnet-vm), use `zinder-personal-compose-portable.yaml` instead, here and in every command below.
 
@@ -109,7 +117,9 @@ Then continue with step 3. `/readyz` should report `"network":"zcash-testnet"`. 
 
 #### Build it from a checkout
 
-To run unreleased code, use the Compose file in the repository. Run these commands from the repository root. They use the same volumes as the release file, so stop that one first.
+To run unreleased code, use the Compose file in the repository. Run these commands from the repository root.
+
+This setup uses the same volumes as the release file. If you already ran the release, stop it and back up both volumes first. The release may not be able to open data that a [newer build has changed](upgrading-zinder.md#decide-what-to-do).
 
 ```bash
 mkdir -p "$HOME/.config/zinder"
