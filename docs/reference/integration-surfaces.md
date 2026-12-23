@@ -86,7 +86,7 @@ printf '%s\n' "$tip" |
   jq -c '.item // empty | {height, blockHash, transactions: (.transactions | length)}'
 ```
 
-You get ten lines, and the last one matches the block you read first. The stream also starts with a `header` message that names the snapshot, which this command leaves out. If you wait too long between the two commands, the server can release the snapshot and return `CHAIN_EPOCH_PIN_UNAVAILABLE`. Run both again.
+You get ten lines, and the last one matches the block you read first. The stream also starts with a `header` message that names the snapshot, which this command leaves out. If you wait too long between the two commands, the server can release the snapshot. The second command then fails with `visible-tip pin is unavailable`. Run both again.
 
 To use a local Mainnet server with default settings, set `server=127.0.0.1:9102` and add `-plaintext` before each `-d`. If the operator disables [gRPC reflection](configuration.md#public-status-and-reflection), supply the [protocol files](generating-bindings.md) yourself.
 
@@ -178,12 +178,17 @@ Start with a snapshot and the resume point that belongs to it. Then a block that
 
 The second command waits for the next transaction that touches the address. Press Ctrl+C to stop it, and run it again to continue from `cursor.txt`.
 
+If reading the address fails, `grpcurl` prints an error and the command stops handling events, but it can stay open. Press Ctrl+C and run it again. The failed event is still ahead of your saved cursor, so you do not miss it.
+
 Before you credit customers from this stream, handle these cases:
 
 - **Repeats.** The same deposit can appear more than once. Use its `outpoint` as the unique key.
 - **Forks.** On a `chainReorged` event, undo the deposits you recorded at or above `reverted.startHeight`, then apply the new read.
 - **Deposits that are spent quickly.** They leave the unspent list. Read the address history for the same blocks to find them.
-- **An expired cursor.** On `CHAIN_EVENT_CURSOR_EXPIRED` or `STORE_REPLACED`, start again from step 1.
+- **An expired cursor.** The saved cursor moves only when the address has activity or the chain forks, even while the command is running. The server keeps events for seven days by default, so the cursor of a quiet address can expire. Reconnecting then fails with `chain-event cursor expired`.
+- **A replaced store.** If the operator rebuilds or restores the server’s data, reconnecting fails with `chain-event cursor was issued by a replaced store`.
+
+After either cursor error, discard `cursor.txt` and start again from step 1. Step 1 lists only unspent outputs, so also read the address history from the block of your last recorded deposit. In code, match the [error reason](../architecture/chain-events.md#errors) instead of the message. `grpcurl` shows the reason only as base64.
 
 [Chain events](../architecture/chain-events.md) explains cursors, forks, and confirmations in full.
 
