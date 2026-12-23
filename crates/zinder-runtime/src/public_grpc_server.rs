@@ -104,10 +104,14 @@ use tower::{
     Layer, Service, ServiceBuilder,
     layer::util::{Identity, Stack},
 };
-use zinder_proto::compat::lightwalletd::compact_tx_streamer_server;
 
-const REFLECTION_V1_SERVICE_NAME: &str =
-    tonic_reflection::pb::v1::server_reflection_server::SERVICE_NAME;
+/// The health and reflection services a public listener lists through
+/// reflection beside its application services.
+const REFLECTED_SUPPORT_SERVICES: [&str; 3] = [
+    tonic_health::pb::health_server::SERVICE_NAME,
+    tonic_reflection::pb::v1::server_reflection_server::SERVICE_NAME,
+    tonic_reflection::pb::v1alpha::server_reflection_server::SERVICE_NAME,
+];
 
 pub(crate) use self::call_termination::OpenGrpcCalls;
 pub use self::call_termination::{
@@ -350,39 +354,31 @@ where
     }
     // A descriptor set can describe services this listener does not serve,
     // so reflection lists only the served names, health, and reflection.
-    let serves_v1alpha = S::NAME == compact_tx_streamer_server::SERVICE_NAME;
-    let reflection_names: &[&str] = if serves_v1alpha {
-        &[
-            REFLECTION_V1_SERVICE_NAME,
-            tonic_reflection::pb::v1alpha::server_reflection_server::SERVICE_NAME,
-        ]
-    } else {
-        &[REFLECTION_V1_SERVICE_NAME]
-    };
-    let descriptors = || {
+    // `google.rpc` lets a client decode the details a refused call carries.
+    let describe = || {
         served_services
             .iter()
-            .chain([&tonic_health::pb::health_server::SERVICE_NAME])
-            .chain(reflection_names)
+            .chain(&REFLECTED_SUPPORT_SERVICES)
             .fold(
                 ReflectionBuilder::configure()
                     .register_encoded_file_descriptor_set(descriptor_set)
-                    .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET),
+                    .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+                    .register_encoded_file_descriptor_set(
+                        tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET,
+                    )
+                    .register_encoded_file_descriptor_set(
+                        tonic_reflection::pb::v1alpha::FILE_DESCRIPTOR_SET,
+                    )
+                    .register_encoded_file_descriptor_set(tonic_types::pb::FILE_DESCRIPTOR_SET),
                 |builder, name| builder.with_service_name(*name),
             )
     };
-    let mut v1 = descriptors();
-    if serves_v1alpha {
-        let alpha = descriptors()
-            .register_encoded_file_descriptor_set(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
-            .build_v1alpha()?
-            .max_decoding_message_size(crate::MAX_DECODING_MESSAGE_BYTES);
-        router = router.add_service(alpha);
-        v1 = v1.register_encoded_file_descriptor_set(
-            tonic_reflection::pb::v1alpha::FILE_DESCRIPTOR_SET,
-        );
-    }
-    Ok(router.add_service(reflection_v1(v1)?))
+    let v1alpha = describe()
+        .build_v1alpha()?
+        .max_decoding_message_size(crate::MAX_DECODING_MESSAGE_BYTES);
+    Ok(router
+        .add_service(reflection_v1(describe())?)
+        .add_service(v1alpha))
 }
 
 /// Where a public listener learns which client sent a request, so that the

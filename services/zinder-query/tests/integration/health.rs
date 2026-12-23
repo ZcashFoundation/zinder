@@ -23,6 +23,7 @@ const CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
 const WALLET_SERVICE: &str = "zinder.v1.wallet.WalletIndex";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
 const REFLECTION_SERVICE: &str = "grpc.reflection.v1.ServerReflection";
+const REFLECTION_V1ALPHA_SERVICE: &str = "grpc.reflection.v1alpha.ServerReflection";
 
 /// The native listener's health follows `/readyz`.
 ///
@@ -89,12 +90,6 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
         "reflection did not describe the wallet and health services: {reflected:?}"
     );
 
-    assert!(
-        !reflected
-            .iter()
-            .any(|name| name == "grpc.reflection.v1alpha.ServerReflection")
-    );
-
     readiness.set(ReadinessState::ready(Some(1)));
     assert_eq!(probe.agreed_status().await?, ServingStatus::Serving);
     assert_eq!(probe.check(CHAIN_SERVICE).await?, ServingStatus::Serving);
@@ -136,13 +131,19 @@ async fn reflection_lists_only_the_services_a_listener_serves() -> Result<()> {
             &[
                 HEALTH_SERVICE,
                 REFLECTION_SERVICE,
+                REFLECTION_V1ALPHA_SERVICE,
                 CHAIN_SERVICE,
                 WALLET_SERVICE,
             ][..],
         ),
         (
             chain_only,
-            &[HEALTH_SERVICE, REFLECTION_SERVICE, CHAIN_SERVICE][..],
+            &[
+                HEALTH_SERVICE,
+                REFLECTION_SERVICE,
+                REFLECTION_V1ALPHA_SERVICE,
+                CHAIN_SERVICE,
+            ][..],
         ),
     ] {
         let router = runtime.public_grpc_router_with_companion_and_transport(

@@ -190,8 +190,8 @@ impl SupervisedRuntime {
     ///
     /// - `application_service`, behind a [`crate::TrafficReadinessInterceptor`]
     ///   over `readiness`;
-    /// - gRPC reflection v1, plus v1alpha for `CompactTxStreamer`, describing
-    ///   the application, health, and reflection services, unless the
+    /// - gRPC reflection v1 and v1alpha, describing the application, health,
+    ///   and reflection services and the `google.rpc` error details, unless the
     ///   transport adapter turns it off with
     ///   [`crate::PublicGrpcServer::with_reflection`]; and
     /// - `grpc.health.v1.Health`, `SERVING` exactly when `readiness` admits
