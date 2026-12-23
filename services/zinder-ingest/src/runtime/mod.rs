@@ -639,52 +639,64 @@ async fn execute_ingest(
     .await;
     let writer_outcome = match admission {
         Ok(store) => {
-            let store = if writer_config.resource_budget == live_follow_budget {
-                store
-            } else {
-                reopen_with_live_follow_budget(
-                    store,
-                    &writer_config,
-                    &network_upgrade_activations,
-                    live_follow_budget,
-                )
-                .await?
-            };
-            canonical_control_tasks.start_mempool_tasks(&worker_cancel);
-            worker_tasks.node_endpoint_monitor = node_endpoint_monitor.and_then(|monitor| {
-                store.network_upgrade_activations().map(|admitted| {
-                    spawn_node_endpoint_monitor(
-                        monitor,
-                        Arc::new(admitted.clone()),
-                        worker_cancel.clone(),
-                    )
-                })
-            });
-            let control_commands = canonical_control_tasks.commands.take();
-            let source_tip_subscription = start_source_tip_wake(
-                &command_config.runtime_config.node,
-                &mut writer_config.follow,
-                &worker_cancel,
-            );
-            let writer = follow_admitted_canonical_store(
+            match reopen_before_follow(
                 store,
-                &nodes,
-                writer_config.follow,
-                &writer_readiness,
-                &worker_cancel,
-                control_commands,
-            );
-            let followed = Box::pin(supervise_ingest_workers(
-                supervise_canonical_writer(writer, &worker_cancel, &mut canonical_control_tasks),
-                &worker_cancel,
-                &mut worker_tasks,
-            ))
+                writer_config.resource_budget != live_follow_budget,
+                |store| {
+                    reopen_with_live_follow_budget(
+                        store,
+                        &writer_config,
+                        &network_upgrade_activations,
+                        live_follow_budget,
+                    )
+                },
+            )
             .await
-            .map(drop);
-            if let Some(subscription) = source_tip_subscription {
-                subscription.abort();
+            {
+                Ok(store) => {
+                    canonical_control_tasks.start_mempool_tasks(&worker_cancel);
+                    worker_tasks.node_endpoint_monitor =
+                        node_endpoint_monitor.and_then(|monitor| {
+                            store.network_upgrade_activations().map(|admitted| {
+                                spawn_node_endpoint_monitor(
+                                    monitor,
+                                    Arc::new(admitted.clone()),
+                                    worker_cancel.clone(),
+                                )
+                            })
+                        });
+                    let control_commands = canonical_control_tasks.commands.take();
+                    let source_tip_subscription = start_source_tip_wake(
+                        &command_config.runtime_config.node,
+                        &mut writer_config.follow,
+                        &worker_cancel,
+                    );
+                    let writer = follow_admitted_canonical_store(
+                        store,
+                        &nodes,
+                        writer_config.follow,
+                        &writer_readiness,
+                        &worker_cancel,
+                        control_commands,
+                    );
+                    let followed = Box::pin(supervise_ingest_workers(
+                        supervise_canonical_writer(
+                            writer,
+                            &worker_cancel,
+                            &mut canonical_control_tasks,
+                        ),
+                        &worker_cancel,
+                        &mut worker_tasks,
+                    ))
+                    .await
+                    .map(drop);
+                    if let Some(subscription) = source_tip_subscription {
+                        subscription.abort();
+                    }
+                    followed
+                }
+                Err(error) => Err(error),
             }
-            followed
         }
         Err(crate::CanonicalWriterError::Cancelled) => Ok(()),
         Err(error) => Err(error),
@@ -1178,6 +1190,23 @@ fn tree_state_pass_secondary_budget(canonical: RocksDbResourceBudget) -> RocksDb
         .memtable_budget_bytes
         .min(reader_defaults.memtable_budget_bytes);
     budget
+}
+
+/// Reopens the admitted canonical store under the live-follow budget when
+/// needed, returning errors so the caller routes them through lifecycle cleanup.
+async fn reopen_before_follow<Store, ReopenFut>(
+    store: Store,
+    needs_reopen: bool,
+    reopen: impl FnOnce(Store) -> ReopenFut,
+) -> Result<Store, crate::CanonicalWriterError>
+where
+    ReopenFut: std::future::Future<Output = Result<Store, crate::CanonicalWriterError>>,
+{
+    if needs_reopen {
+        reopen(store).await
+    } else {
+        Ok(store)
+    }
 }
 
 /// Drops the construction-sized canonical primary handle and reopens it under
@@ -3384,5 +3413,75 @@ enabled = {enabled}
             super::tree_state_pass_secondary_budget(local_test),
             local_test
         );
+    }
+
+    #[tokio::test]
+    async fn live_follow_reopen_failure_runs_lifecycle_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let worker_cancel = CancellationToken::new();
+        let control_server_cancel = CancellationToken::new();
+        let termination = CancellationToken::new();
+        let (_readiness, composed) = writer_readiness();
+        let worker_joined = Arc::new(AtomicBool::new(false));
+        let control_stopped = Arc::new(AtomicBool::new(false));
+
+        let worker_joined_flag = Arc::clone(&worker_joined);
+        let worker_token = worker_cancel.clone();
+        let worker_handle = tokio::spawn(async move {
+            worker_token.cancelled().await;
+            worker_joined_flag.store(true, Ordering::Release);
+        });
+
+        let control_stopped_flag = Arc::clone(&control_stopped);
+        let control_token = control_server_cancel.clone();
+        let control_handle = tokio::spawn(async move {
+            control_token.cancelled().await;
+            control_stopped_flag.store(true, Ordering::Release);
+            Ok(())
+        });
+
+        let mut control_tasks = super::control_tasks_without_listener(false, false);
+        control_tasks.server = Some(control_handle);
+        let worker_tasks = super::IngestWorkerTaskHandles {
+            memory_metrics: None,
+            upstream_health_probe: None,
+            node_endpoint_monitor: None,
+            tree_state_densification: Some(worker_handle),
+            tree_state_verification: None,
+            spent_output_recording: None,
+        };
+
+        let writer_outcome = super::reopen_before_follow((), true, |()| async {
+            Err(crate::CanonicalWriterError::InstalledFenceMismatch)
+        })
+        .await;
+        let control_server = control_tasks
+            .server
+            .take()
+            .filter(|_| !control_tasks.server_completed);
+
+        let result = super::coordinate_canonical_writer_lifecycle(
+            writer_outcome,
+            &termination,
+            &composed,
+            super::shutdown_ingest_worker_tasks(&worker_cancel, control_tasks, worker_tasks),
+            async move {
+                control_server_cancel.cancel();
+                super::await_canonical_control_server_shutdown(control_server).await;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(super::IngestConfigError::CanonicalWriter(
+                crate::CanonicalWriterError::InstalledFenceMismatch
+            ))
+        ));
+        assert!(worker_cancel.is_cancelled());
+        assert!(worker_joined.load(Ordering::Acquire));
+        assert!(control_stopped.load(Ordering::Acquire));
     }
 }

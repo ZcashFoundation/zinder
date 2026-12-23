@@ -1,7 +1,16 @@
 //! Thread-safe bounded-LRU lazy cache of authenticated settled segment readers
 //! keyed by `(start_height, SettledSegmentKind)` with miss singleflight deduplication.
 
-use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    num::NonZeroU64,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use arc_swap::ArcSwap;
 use lru::LruCache;
@@ -170,6 +179,7 @@ struct ResidentShieldedEntry {
     start_height: BlockHeight,
     pin: CacheIdentityPin,
     reader: Arc<SettledShieldedSegmentReader>,
+    last_hit_tick: Arc<AtomicU64>,
 }
 
 type ResidentShieldedDirectory = Vec<ResidentShieldedEntry>;
@@ -184,6 +194,7 @@ fn rebuild_resident_shielded(
                 start_height,
                 pin: slot.pin.clone(),
                 reader: Arc::clone(reader),
+                last_hit_tick: Arc::clone(&slot.last_hit_tick),
             });
         }
     }
@@ -196,6 +207,27 @@ fn publish_resident_shielded(
     slots: &LruCache<BlockHeight, CachedSlot>,
 ) {
     target.store(Arc::new(rebuild_resident_shielded(slots)));
+}
+
+/// Applies lock-free `get_resident_shielded` hits to the LRU order in
+/// ascending tick order so `pop_lru()` honors hot resident hits.
+fn sync_resident_shielded_promotions(slots: &mut LruCache<BlockHeight, CachedSlot>) {
+    let mut pending: Vec<(u64, BlockHeight)> = Vec::new();
+    for (&start_height, slot) in slots.iter() {
+        let tick = slot.last_hit_tick.load(Ordering::Relaxed);
+        if tick > slot.promoted_hit_tick {
+            pending.push((tick, start_height));
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    pending.sort_unstable_by_key(|&(tick, _)| tick);
+    for (tick, start_height) in pending {
+        if let Some(slot) = slots.get_mut(&start_height) {
+            slot.promoted_hit_tick = tick;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -460,6 +492,8 @@ struct CachedSlot {
     pin: CacheIdentityPin,
     shielded: Option<Arc<SettledShieldedSegmentReader>>,
     supplement: Option<Arc<SettledSupplementSegmentReader>>,
+    last_hit_tick: Arc<AtomicU64>,
+    promoted_hit_tick: u64,
 }
 
 impl CachedSlot {
@@ -473,12 +507,19 @@ impl CachedSlot {
         Ok(())
     }
 
-    const fn empty(pin: CacheIdentityPin) -> Self {
+    fn empty_at(pin: CacheIdentityPin, tick: u64) -> Self {
         Self {
             pin,
             shielded: None,
             supplement: None,
+            last_hit_tick: Arc::new(AtomicU64::new(tick)),
+            promoted_hit_tick: tick,
         }
+    }
+
+    fn record_promoted_tick(&mut self, tick: u64) {
+        self.promoted_hit_tick = tick;
+        self.last_hit_tick.fetch_max(tick, Ordering::Relaxed);
     }
 
     fn module(&self, kind: SettledSegmentKind) -> Option<LoadedModuleReader> {
@@ -610,6 +651,8 @@ pub(crate) struct SettledSegmentReaderCache {
     /// lookups in [`Self::get_resident_shielded`] avoid locking `inner`.
     /// Updated only while holding `inner`.
     resident_shielded: ArcSwap<ResidentShieldedDirectory>,
+    /// Monotonic clock shared between wait-free hits and locked LRU promotions.
+    resident_hit_clock: AtomicU64,
     payload_vouchers: RwLock<PayloadVouchers>,
     metrics: CacheMetrics,
     unary_read_phases: UnaryReadPhaseMetrics,
@@ -729,6 +772,7 @@ impl SettledSegmentReaderCache {
             require_fs_verity,
             inner: Mutex::new(LruReaderState::new(max_open_segments)),
             resident_shielded: ArcSwap::from_pointee(Vec::new()),
+            resident_hit_clock: AtomicU64::new(0),
             payload_vouchers: RwLock::new(PayloadVouchers::default()),
             metrics: CacheMetrics(SEGMENT_KINDS.map(CacheKindMetrics::new)),
             unary_read_phases: UnaryReadPhaseMetrics::new(),
@@ -1033,6 +1077,12 @@ impl SettledSegmentReaderCache {
         guard.clear_resident_readers(&self.metrics, &self.resident_shielded);
     }
 
+    fn next_resident_hit_tick(&self) -> u64 {
+        self.resident_hit_clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
     /// Returns the already-open `ZSHRNG01` shielded segment reader without
     /// locking the LRU mutex, opening files, or waiting on an in-flight load.
     #[must_use]
@@ -1048,6 +1098,8 @@ impl SettledSegmentReaderCache {
         if resident.pin != *entry {
             return None;
         }
+        let tick = self.next_resident_hit_tick();
+        resident.last_hit_tick.fetch_max(tick, Ordering::Relaxed);
         self.metrics
             .for_kind(SettledSegmentKind::Shielded)
             .hits
@@ -1260,7 +1312,10 @@ impl SettledSegmentReaderCache {
         if let Some(slot) = state.slots.peek(&start_height) {
             slot.check_pin(expected_pin)?;
             if let Some(reader) = slot.module(kind) {
-                state.slots.promote(&start_height);
+                sync_resident_shielded_promotions(&mut state.slots);
+                if let Some(promoted) = state.slots.get_mut(&start_height) {
+                    promoted.record_promoted_tick(self.next_resident_hit_tick());
+                }
                 return Ok(MissAcquisition::Hit(reader));
             }
         }
@@ -1491,6 +1546,7 @@ impl SettledSegmentReaderCache {
         expected_pin: &CacheIdentityPin,
         reader: LoadedModuleReader,
     ) -> Result<(), CachedOpenFailure> {
+        sync_resident_shielded_promotions(&mut guard.slots);
         let mut directory_dirty = matches!(reader, LoadedModuleReader::Shielded(_));
         if let Some(existing) = guard.slots.get_mut(&start_height) {
             if existing.pin != *expected_pin {
@@ -1499,6 +1555,7 @@ impl SettledSegmentReaderCache {
                     start_height.value()
                 )));
             }
+            existing.record_promoted_tick(self.next_resident_hit_tick());
             existing.set_module(reader, &self.metrics);
             if directory_dirty {
                 publish_resident_shielded(&self.resident_shielded, &guard.slots);
@@ -1514,7 +1571,8 @@ impl SettledSegmentReaderCache {
             }
             self.metrics.remove_slot(&slot, true);
         }
-        let mut new_slot = CachedSlot::empty(expected_pin.clone());
+        let mut new_slot =
+            CachedSlot::empty_at(expected_pin.clone(), self.next_resident_hit_tick());
         new_slot.set_module(reader, &self.metrics);
         let _ = guard.slots.put(start_height, new_slot);
         if directory_dirty {
@@ -1799,6 +1857,28 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert!(cache.get_resident_shielded(&entry_3).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resident_shielded_hit_preserves_mru_recency_on_eviction() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let cache = SettledSegmentReaderCache::new(dir.path(), 2, false)?;
+        let (entry_a, reader_a) = build_shielded_entry(dir.path(), 1)?;
+        let (entry_b, reader_b) = build_shielded_entry(dir.path(), 2)?;
+        let (entry_c, reader_c) = build_shielded_entry(dir.path(), 3)?;
+
+        cache.insert_verified_readers(&entry_a, Arc::clone(&reader_a), None)?;
+        cache.insert_verified_readers(&entry_b, Arc::clone(&reader_b), None)?;
+
+        let hit_a = cache.get_resident_shielded(&entry_a);
+        assert!(hit_a.is_some_and(|found| Arc::ptr_eq(&found, &reader_a)));
+
+        cache.insert_verified_readers(&entry_c, Arc::clone(&reader_c), None)?;
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_resident_shielded(&entry_b).is_none());
+        assert!(cache.get_resident_shielded(&entry_a).is_some());
+        assert!(cache.get_resident_shielded(&entry_c).is_some());
         Ok(())
     }
 

@@ -27,7 +27,7 @@ use std::{
 use thiserror::Error;
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use zinder_core::{BlockHeight, NetworkUpgradeActivations};
+use zinder_core::{BlockHeight, ChainEpochId, NetworkUpgradeActivations};
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresReaderConfig, PostgresSpentOutputSource,
     PostgresSpentOutputWriter, PostgresStoreError,
@@ -59,6 +59,12 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The canonical writer the pass hands resolved runs to.
 pub trait SpentOutputRunWriter: Send + Sync + 'static {
+    /// Returns the writer's currently published `(chain_epoch_id, chain_event_sequence)`
+    /// marker when available without opening a secondary store.
+    fn published_event_fence(&self) -> impl Future<Output = Option<(ChainEpochId, u64)>> + Send {
+        std::future::ready(None)
+    }
+
     /// Records `run` between live commits and returns the recorded height,
     /// or `None` for an empty run.
     fn commit_spent_outputs(
@@ -87,6 +93,13 @@ pub enum SpentOutputRunWriteError {
 }
 
 impl SpentOutputRunWriter for CanonicalControlHandle {
+    async fn published_event_fence(&self) -> Option<(ChainEpochId, u64)> {
+        self.chain_epoch().await.ok().map(|snapshot| {
+            let fence = snapshot.fence;
+            (fence.chain_epoch_id(), fence.chain_event_sequence())
+        })
+    }
+
     async fn commit_spent_outputs(
         &self,
         run: SpentOutputRun,
@@ -248,6 +261,7 @@ async fn record_spent_outputs<Source: RunSource>(
         .resolver(cache_max_outputs)
         .with_stop_signal(Arc::clone(&stop));
     let mut pass = RecordingPass { source, resolver };
+    let mut caught_up_fence: Option<(ChainEpochId, u64)> = None;
     loop {
         if !gate.is_open() {
             pass.source.release_idle_reader();
@@ -256,48 +270,93 @@ async fn record_spent_outputs<Source: RunSource>(
             pass.source.release_idle_reader();
             return;
         }
+        let Some(fence_before) = cancel
+            .run_until_cancelled(writer.published_event_fence())
+            .await
+        else {
+            pass.source.release_idle_reader();
+            return;
+        };
+        if caught_up_fence.is_some() && caught_up_fence == fence_before {
+            pass.source.release_idle_reader();
+            if sleep_or_cancel(CAUGHT_UP_POLL_INTERVAL, cancel).await {
+                return;
+            }
+            continue;
+        }
         let Some((next_pass, outcome)) = record_next_run(pass, writer, (cancel, &stop)).await
         else {
             return;
         };
         pass = next_pass;
-        let pause = match outcome {
-            Ok(StepOutcome::Cancelled) => {
-                pass.source.release_idle_reader();
-                return;
+        match next_poll_after_outcome(
+            outcome,
+            &mut pass.source,
+            &mut caught_up_fence,
+            fence_before,
+        ) {
+            NextPoll::Stop => return,
+            NextPoll::Immediate => {}
+            NextPoll::Sleep(delay) => {
+                if sleep_or_cancel(delay, cancel).await {
+                    return;
+                }
             }
-            Ok(StepOutcome::Recorded) => continue,
-            Ok(StepOutcome::CaughtUp) => {
-                pass.source.release_idle_reader();
-                CAUGHT_UP_POLL_INTERVAL
-            }
-            Err(SpentOutputRunWriteError::Refused { reason }) => {
-                pass.source.release_idle_reader();
-                metrics::counter!("zinder_ingest_spent_output_runs_refused_total").increment(1);
-                tracing::info!(
-                    target: "zinder::ingest",
-                    event = "spent_output_run_refused",
-                    reason = %reason,
-                    "the canonical writer refused a spent-output run, so the pass resolves it again"
-                );
-                REFUSED_POLL_INTERVAL
-            }
-            Err(SpentOutputRunWriteError::Unavailable { reason }) => {
-                pass.source.release_idle_reader();
-                metrics::counter!("zinder_ingest_spent_output_recording_retries_total")
-                    .increment(1);
-                tracing::warn!(
-                    target: "zinder::ingest",
-                    event = "spent_output_recording_retry",
-                    reason = %reason,
-                    retry_interval_seconds = RETRY_INTERVAL.as_secs(),
-                    "spent-output recording stopped on a transient error and will retry"
-                );
-                RETRY_INTERVAL
-            }
-        };
-        if sleep_or_cancel(pause, cancel).await {
-            return;
+        }
+    }
+}
+
+enum NextPoll {
+    Stop,
+    Immediate,
+    Sleep(Duration),
+}
+
+/// Updates idle-reader state and `caught_up_fence` after one recording step.
+fn next_poll_after_outcome<Source: RunSource>(
+    outcome: Result<StepOutcome, SpentOutputRunWriteError>,
+    source: &mut Source,
+    caught_up_fence: &mut Option<(ChainEpochId, u64)>,
+    fence_before: Option<(ChainEpochId, u64)>,
+) -> NextPoll {
+    match outcome {
+        Ok(StepOutcome::Cancelled) => {
+            source.release_idle_reader();
+            NextPoll::Stop
+        }
+        Ok(StepOutcome::Recorded) => {
+            *caught_up_fence = None;
+            NextPoll::Immediate
+        }
+        Ok(StepOutcome::CaughtUp) => {
+            *caught_up_fence = fence_before;
+            source.release_idle_reader();
+            NextPoll::Sleep(CAUGHT_UP_POLL_INTERVAL)
+        }
+        Err(SpentOutputRunWriteError::Refused { reason }) => {
+            *caught_up_fence = None;
+            source.release_idle_reader();
+            metrics::counter!("zinder_ingest_spent_output_runs_refused_total").increment(1);
+            tracing::info!(
+                target: "zinder::ingest",
+                event = "spent_output_run_refused",
+                reason = %reason,
+                "the canonical writer refused a spent-output run, so the pass resolves it again"
+            );
+            NextPoll::Sleep(REFUSED_POLL_INTERVAL)
+        }
+        Err(SpentOutputRunWriteError::Unavailable { reason }) => {
+            *caught_up_fence = None;
+            source.release_idle_reader();
+            metrics::counter!("zinder_ingest_spent_output_recording_retries_total").increment(1);
+            tracing::warn!(
+                target: "zinder::ingest",
+                event = "spent_output_recording_retry",
+                reason = %reason,
+                retry_interval_seconds = RETRY_INTERVAL.as_secs(),
+                "spent-output recording stopped on a transient error and will retry"
+            );
+            NextPoll::Sleep(RETRY_INTERVAL)
         }
     }
 }
@@ -321,8 +380,8 @@ trait RunSource: Send + Sized + 'static {
         SpentOutputResolver::new(cache_max_outputs)
     }
 
-    /// Drops any idle secondary handle while caught up or waiting for work.
-    fn release_idle_reader(&mut self) {}
+    /// Drops any idle reader handle while caught up or waiting for work.
+    fn release_idle_reader(&mut self);
 
     /// Brings the view up to the store's visible chain and resolves the next
     /// run above the recorded heights, returning `None` when cancelled.
@@ -528,6 +587,10 @@ impl PostgresRuns {
 }
 
 impl RunSource for PostgresRuns {
+    fn release_idle_reader(&mut self) {
+        self.reader = None;
+    }
+
     async fn resolve_next_run(
         mut self,
         resolver: SpentOutputResolver,
@@ -670,10 +733,89 @@ async fn record_next_run<Source: RunSource>(
 
 #[cfg(test)]
 mod tests {
-    use metrics_exporter_prometheus::PrometheusBuilder;
-    use zinder_core::BlockHeight;
+    use std::{
+        future::Future,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
 
-    use super::set_recorded_height;
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use parking_lot::Mutex;
+    use tokio_util::sync::CancellationToken;
+    use zinder_core::{BlockHeight, ChainEpochId};
+    use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
+    use zinder_store::{SpentOutputCommit, SpentOutputResolver};
+
+    use super::{
+        CAUGHT_UP_POLL_INTERVAL, NextRun, RunSource, SpentOutputRunWriteError,
+        SpentOutputRunWriter, record_spent_outputs, set_recorded_height,
+    };
+    use crate::runtime_config::HistoricalWorkGate;
+
+    fn test_fence(sequence: u64) -> (ChainEpochId, u64) {
+        (ChainEpochId::new(sequence), sequence)
+    }
+
+    struct StubWriter {
+        fence: Arc<Mutex<Option<(ChainEpochId, u64)>>>,
+    }
+
+    impl SpentOutputRunWriter for StubWriter {
+        fn published_event_fence(&self) -> impl Future<Output = Option<(ChainEpochId, u64)>> {
+            std::future::ready(*self.fence.lock())
+        }
+
+        fn commit_spent_outputs(
+            &self,
+            _run: zinder_store::SpentOutputRun,
+        ) -> impl Future<Output = Result<Option<SpentOutputCommit>, SpentOutputRunWriteError>>
+        {
+            std::future::ready(Ok(None))
+        }
+    }
+
+    struct CountingSource {
+        reader_open: bool,
+        opens: Arc<AtomicUsize>,
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl RunSource for CountingSource {
+        fn release_idle_reader(&mut self) {
+            if self.reader_open {
+                self.reader_open = false;
+                self.releases.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        fn resolve_next_run(
+            mut self,
+            resolver: SpentOutputResolver,
+            _cancel: &CancellationToken,
+            _stop: &AtomicBool,
+        ) -> impl Future<
+            Output = Option<(
+                Self,
+                SpentOutputResolver,
+                Result<NextRun, SpentOutputRunWriteError>,
+            )>,
+        > {
+            if !self.reader_open {
+                self.reader_open = true;
+                self.opens.fetch_add(1, Ordering::AcqRel);
+            }
+            std::future::ready(Some((
+                self,
+                resolver,
+                Ok(NextRun {
+                    recorded_through: Some(BlockHeight::new(7)),
+                    run: None,
+                }),
+            )))
+        }
+    }
 
     #[test]
     fn the_recorded_height_reads_zero_once_no_record_remains() -> Result<(), String> {
@@ -692,5 +834,60 @@ mod tests {
         metrics::with_local_recorder(&recorder, || set_recorded_height(None));
         assert_eq!(sample()?, "0");
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caught_up_pass_releases_idle_reader_and_skips_reopen_until_fence_advances() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let fence = Arc::new(Mutex::new(Some(test_fence(1))));
+        let cancel = CancellationToken::new();
+        let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+        readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+        let gate = HistoricalWorkGate::new(readiness);
+
+        let source = CountingSource {
+            reader_open: false,
+            opens: Arc::clone(&opens),
+            releases: Arc::clone(&releases),
+        };
+        let writer = StubWriter {
+            fence: Arc::clone(&fence),
+        };
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                record_spent_outputs(source, &writer, (&gate, 16), &cancel).await;
+            }
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+
+        // Multiple caught-up intervals at the same fence do not reopen.
+        for _ in 0..3 {
+            tokio::time::advance(CAUGHT_UP_POLL_INTERVAL).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+
+        // Advancing the published fence reopens once and releases again when caught up.
+        *fence.lock() = Some(test_fence(2));
+        tokio::time::advance(CAUGHT_UP_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        assert_eq!(releases.load(Ordering::Acquire), 2);
+
+        // When the writer exposes no fence, polling reopens on each interval.
+        *fence.lock() = None;
+        tokio::time::advance(CAUGHT_UP_POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(opens.load(Ordering::Acquire), 3);
+        assert_eq!(releases.load(Ordering::Acquire), 3);
+
+        cancel.cancel();
+        let _ = task.await;
     }
 }

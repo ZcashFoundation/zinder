@@ -908,22 +908,38 @@ non-default families. The memtable budget applies to each open instance.
 [ADR-0005](../adrs/0005-bounded-process-memory.md#decision) describes primary
 flushes and secondary WAL replay.
 
-| Role | Block cache | WAL | Open files | Memtable budget |
-| --- | --- | --- | --- | --- |
-| Canonical writer | 512 MiB | 256 MiB | 512 | 256 MiB |
-| Canonical reader | 1/8 of the container memory limit, from 128 to 512 MiB (128 MiB without a limit) | 32 MiB | 1024 to 2048, scaled with the block cache (2048 without a limit) | 16 MiB |
-| Wallet writer | 256 MiB | 32 MiB | 512 | 512 MiB |
-| Wallet reader | 64 MiB | 16 MiB | 1024 | 16 MiB |
-| Materialized-view writer | 256 MiB | 256 MiB | 512 | 512 MiB |
-| Materialized-view reader | 64 MiB | 16 MiB | 64 | 16 MiB |
-| Read-only admission probe | 4 MiB (or caller's shared cache) | — | 32 (or caller's budget) | — |
+| Role | Block cache | WAL | Open files | Write buffer | Memtable budget |
+| --- | --- | --- | --- | --- | --- |
+| Canonical writer (construction) | 512 MiB | 256 MiB | 512 | 16 MiB | 256 MiB |
+| Canonical writer (live follow) | 64 MiB | 64 MiB | 512 | 8 MiB | 32 MiB |
+| Canonical reader | 1/8 of the container memory limit, from 128 to 512 MiB (128 MiB without a limit) | 32 MiB | 1024 to 2048, scaled with the block cache (2048 without a limit) | 8 MiB | 16 MiB |
+| Wallet writer | 256 MiB | 32 MiB | 512 | 16 MiB | 512 MiB |
+| Wallet reader | 64 MiB | 16 MiB | 1024 | 4 MiB | 16 MiB |
+| Materialized-view writer | 256 MiB | 256 MiB | 512 | 16 MiB | 512 MiB |
+| Materialized-view reader | 64 MiB | 16 MiB | 64 | 4 MiB | 16 MiB |
+| Read-only admission probe | 4 MiB (or caller's shared cache) | — | 32 (or caller's budget) | — | — |
+
+After fresh construction finishes, `zinder-ingest` reopens the canonical writer
+with the live-follow defaults (`64 MiB` block cache, `64 MiB` WAL, `8 MiB`
+write buffer, and `32 MiB` memtable budget) while holding the build lock. When
+reopening an existing ready store at startup, it uses the live-follow budget
+immediately. Explicit `[storage.canonical.rocksdb]` overrides for
+`block_cache_bytes`, `max_wal_bytes`, `write_buffer_bytes`, and
+`memtable_budget_bytes` take precedence and are never lowered by the
+live-follow defaults. Unset fields are capped at `min(base, live_follow_default)`,
+so smaller budgets are never raised.
 
 Ingest opens a separate canonical secondary for each active background
 pass that densifies checkpoints, verifies tree states, or records spent
-outputs. Each uses the writer's budget with its own block cache capped at
-64 MiB. The verifier bypasses that cache for checkpoint and block-header
-data. Cache capacities describe limits on cached data. Process memory also
-includes memtables, table readers, and each pass's working data.
+outputs. Each uses the writer's budget with its block cache capped at
+64 MiB, its write buffer capped at 8 MiB, and its memtable budget capped at
+16 MiB. The verifier bypasses that cache for checkpoint and block-header
+data. When caught up or waiting for historical work, the passes release their
+idle secondary handles and reopen them on demand (spent-output recording also
+releases idle PostgreSQL readers and skips reopening an idle RocksDB secondary
+while the writer's published event fence is unchanged). Cache capacities
+describe limits on cached data. Process memory also includes memtables, table
+readers, and each pass's working data.
 
 The wallet writer caps its live WAL at 32 MiB so primary flushes bound WAL
 replay memtables across retained serving secondary generations. Secondary and
