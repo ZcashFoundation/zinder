@@ -3,17 +3,22 @@
 <!-- description: Download and verify the protocol files for your server, generate a client, and check for breaking changes before an upgrade. -->
 
 Use the same Zinder release as your server. Record its tag and your generator versions in your build.
-Each release publishes `zinder-api-docs-<tag>.tar.gz`. Download the archive and
-its signed checksum manifest in an empty directory. This example uses a
-signed-in GitHub CLI, Cosign, and `sha256sum`. Set `tag` to the release you run.
+
+## Download the protocol files
+
+Each release publishes `zinder-api-docs-<tag>.tar.gz` and a signed checksum
+manifest. The commands below ask the public Testnet server for its release and
+download the matching files. For another server, change the address or set `tag`
+yourself. Run them with Bash in an empty directory. You need `grpcurl`, `jq`,
+`curl`, `sha256sum`, and [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
 
 ```bash
-read -r -p "Zinder release tag: " tag
+tag="v$(grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/ServerInfo | jq -r '.info.common.serviceVersion')"
 archive="zinder-api-docs-${tag}.tar.gz"
-gh release download "$tag" --repo ZcashFoundation/zinder \
-  --pattern "$archive" \
-  --pattern SHA256SUMS \
-  --pattern SHA256SUMS.sigstore.json
+release="https://github.com/ZcashFoundation/zinder/releases/download/${tag}"
+curl -fsSL --remote-name-all "$release/$archive" "$release/SHA256SUMS" \
+  "$release/SHA256SUMS.sigstore.json"
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${tag}" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -21,28 +26,78 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   awk -v asset="$archive" '$2 == asset' SHA256SUMS | sha256sum --check --strict
 ```
 
-After verification succeeds, extract the archive and run Buf from its root.
-The included generation template uses the `protoc` on your `PATH` to generate
-Python message bindings for all schemas. Zinder CI uses Buf 1.76.0 and
-protoc 37.1.
+After you see `Verified OK` and the archive name followed by `OK`, extract it.
 
 ```bash
 mkdir contract
 tar -xzf "$archive" -C contract
 cd contract
-buf build
-buf generate
 ```
 
-For Python, install your project’s pinned `grpcio-tools` in a virtual
-environment. Generate the `ChainIndex` and `WalletIndex` clients together.
+## Read blocks in Python
+
+Run these steps in the extracted `contract` directory with Python 3.10 or later.
+
+1. Generate the `ChainIndex` and `WalletIndex` clients. Pin the `grpcio-tools`
+   version in your own project.
+
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/pip install grpcio-tools
+   mkdir -p gen/grpc-python
+   .venv/bin/python -m grpc_tools.protoc -I proto \
+     --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
+     proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
+     proto/zinder/v1/wallet/wallet.proto
+   ```
+
+2. Save this program as `latest_blocks.py`. It reads the latest block, then the
+   last ten blocks from the same snapshot.
+
+   ```python
+   import grpc
+   from zinder.v1.chain import chain_pb2, chain_pb2_grpc
+
+   SERVER = "testnet.wallet.zfnd.org:443"
+
+   with grpc.secure_channel(SERVER, grpc.ssl_channel_credentials()) as channel:
+       chain = chain_pb2_grpc.ChainIndexStub(channel)
+
+       latest = chain.VisibleTipBlock(chain_pb2.VisibleTipBlockRequest(), timeout=10)
+       tip = latest.chain_view.chain_epoch.visible_tip
+       print("latest block", tip.height, tip.hash)
+
+       request = chain_pb2.CompactBlocksInRangeRequest(
+           start_height=tip.height - 9, end_height=tip.height, at_visible_tip=tip
+       )
+       for chunk in chain.CompactBlocksInRange(request, timeout=30):
+           if chunk.HasField("item"):
+               block = chunk.item
+               print(block.height, block.block_hash, len(block.transactions))
+   ```
+
+3. Run it.
+
+   ```bash
+   PYTHONPATH=gen/grpc-python .venv/bin/python latest_blocks.py
+   ```
+
+   It prints the latest block, then the height, hash, and transaction count of
+   ten blocks. The last of the ten matches the latest block.
+
+For address history and deposits, send the requests in
+[Look up a transparent address](integration-surfaces.md#look-up-a-transparent-address)
+through `wallet_pb2_grpc.WalletIndexStub`.
+
+## Generate clients for other languages
+
+Run Buf from the root of the extracted archive. The included generation
+template uses the `protoc` on your `PATH` to generate Python message bindings
+for all schemas. Zinder CI uses Buf 1.76.0 and protoc 37.1.
 
 ```bash
-mkdir -p gen/grpc-python
-python3 -m grpc_tools.protoc -I proto \
-  --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
-  proto/zinder/v1/wallet/wallet.proto
+buf build
+buf generate
 ```
 
 For other languages, pin the Protobuf and gRPC plugins in your own template
@@ -57,6 +112,12 @@ lightwalletd's `cash.z.wallet.sdk.rpc` package and imports its `service.proto`,
 so pass both compatibility include paths when generating Darkside bindings.
 Keep `LICENSE`, `UPSTREAM.md`, and `COMMIT` alongside any vendored schemas you
 redistribute, plus `VERSION` for lightwalletd and Zebra.
+
+The `openapi/` files in the archive list the methods and message fields for
+reference. You can’t call the API with them. The native servers accept gRPC and
+gRPC-Web, and they answer a JSON request to one of the listed paths with HTTP 415.
+
+## Check for breaking changes
 
 The archive includes `zinder.contract.descriptor.bin` for native and vendored
 schemas and `zinder.v1.descriptor.bin` for native-only tooling. For an upgrade,

@@ -78,7 +78,7 @@ If `grpcurl` cannot find `service.proto`, check your working directory. You can 
 
 ## Check the native API
 
-The native Testnet server supports gRPC reflection, so [grpcurl](https://github.com/fullstorydev/grpcurl#installation) can discover the API without local protocol files.
+The native servers support gRPC reflection v1. Tools that speak v1, such as [grpcurl](https://github.com/fullstorydev/grpcurl#installation), can discover the API without local protocol files. If your tool supports only v1alpha, give it the [protocol files](generating-bindings.md).
 
 ```sh
 grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
@@ -87,7 +87,18 @@ grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
 
 In `info.common`, look for `network` set to `zcash-testnet` and `serviceName` set to `query`. Check `capabilities` before relying on an optional feature. For example, `chain.events.resume_point_v1` lets an app [import deposits without missing new blocks](../architecture/chain-events.md#start-from-a-snapshot).
 
-Next, [fetch ten blocks](integration-surfaces.md#native-grpc-clients) or [read the tip in Rust](integration-surfaces.md#quickstart).
+### Check the server’s release
+
+Print the Zinder release a native server runs.
+
+```sh
+grpcurl -d '{}' testnet.wallet.zfnd.org:443 \
+  zinder.v1.chain.ChainIndex/ServerInfo | jq -r '.info.common.serviceVersion'
+```
+
+Add a `v` in front to get the release tag, then [generate bindings](generating-bindings.md) from that tag.
+
+Next, [read the last ten blocks](integration-surfaces.md#read-the-last-ten-blocks), [look up a transparent address](integration-surfaces.md#look-up-a-transparent-address), or build a client in [Rust](integration-surfaces.md#quickstart) or [Python](generating-bindings.md#read-blocks-in-python).
 
 <a id="transports"></a>
 
