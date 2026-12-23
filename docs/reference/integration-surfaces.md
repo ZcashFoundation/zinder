@@ -63,16 +63,129 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find out which transaction spent an output. The `wallet` preset serves both APIs on either storage engine. [Use RocksDB for production `WalletIndex` traffic](../features.md#deployment-profiles). On PostgreSQL, `light-wallet` serves only `ChainIndex` on the native port.
 
-[Check the Testnet server](public-endpoints.md#check-the-native-api), then request the first ten blocks after genesis.
+[Check the Testnet server](public-endpoints.md#check-the-native-api), then keep one shell open for the steps below. They need `grpcurl` and `jq`.
+
+### Read the last ten blocks
+
+Read the latest block first.
 
 ```bash
-grpcurl -d '{"start_height": 1, "end_height": 10}' testnet.wallet.zfnd.org:443 \
-  zinder.v1.chain.ChainIndex/CompactBlocksInRange
+server=testnet.wallet.zfnd.org:443
+chain=zinder.v1.chain.ChainIndex
+tip=$(grpcurl -d '{}' "$server" "$chain/VisibleTipBlock")
+printf '%s\n' "$tip" | jq '.visibleTipBlock'
 ```
 
-The first message is a header that identifies the snapshot. The next ten messages each contain one block, from height 1 through 10. A successful stream ends with gRPC status `OK`.
+The reply names the block’s `height` and `blockHash`. Its `chainView.chainEpoch.visibleTip` identifies the snapshot that answered. Send that value back as `at_visible_tip` to read the blocks from the same snapshot.
 
-To use a local Mainnet server with default settings, replace the host with `127.0.0.1:9102` and add `-plaintext` before `-d`. If the operator disables [gRPC reflection](configuration.md#public-status-and-reflection), supply the [protocol files](generating-bindings.md) yourself.
+```bash
+printf '%s\n' "$tip" |
+  jq '.chainView.chainEpoch.visibleTip as $tip |
+    {start_height: ($tip.height - 9), end_height: $tip.height, at_visible_tip: $tip}' |
+  grpcurl -d @ "$server" "$chain/CompactBlocksInRange" |
+  jq -c '.item // empty | {height, blockHash, transactions: (.transactions | length)}'
+```
+
+You get ten lines, and the last one matches the block you read first. The stream also starts with a `header` message that names the snapshot, which this command leaves out. If you wait too long between the two commands, the server can release the snapshot and return `CHAIN_EPOCH_PIN_UNAVAILABLE`. Run both again.
+
+To use a local Mainnet server with default settings, set `server=127.0.0.1:9102` and add `-plaintext` before each `-d`. If the operator disables [gRPC reflection](configuration.md#public-status-and-reflection), supply the [protocol files](generating-bindings.md) yourself.
+
+### Look up a transparent address
+
+`WalletIndex` finds the transactions that touch an address and the outputs it can still spend. The server learns which address you ask about. This example uses a public Testnet address.
+
+List its transactions, oldest first.
+
+```bash
+wallet=zinder.v1.wallet.WalletIndex
+address=t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp
+grpcurl -d '{"address": {"address": "'"$address"'"}, "start_height": 1, "end_height": 4773502}' \
+  "$server" "$wallet/TransparentAddressTxIdsInRange" | jq '.item // empty'
+```
+
+You get three transactions. The first one is:
+
+```json
+{
+  "transactionId": "7c263d32436702a7715e7996335ce797124500cf856efac6f1e5a1db8206014f",
+  "blockHeight": 4773463,
+  "txIndexInBlock": 1,
+  "blockHash": "0000126cd9b181fbb3efd58a255769d85138cb0b56d594467945235f2718d129"
+}
+```
+
+Now list the outputs that nobody has spent.
+
+```bash
+grpcurl -emit-defaults -d '{"address": {"address": "'"$address"'"}}' \
+  "$server" "$wallet/TransparentAddressUnspentOutputs" | jq '.item // empty'
+```
+
+As of block 4775973, the address had one unspent output, worth 5,227,500 zatoshis (0.05227500 TAZ). Your result changes if someone uses the address again.
+
+```json
+{
+  "lockHash": "QSEWqDFjzzekwBuxV2jJqk93KM0EecQO2viQktLkbkk=",
+  "scriptPubKey": "qRRDxxQaYN+W0FjspSh+jsniCa+q2oc=",
+  "outpoint": {
+    "transactionId": "e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2",
+    "outputIndex": 0
+  },
+  "valueZat": "5227500",
+  "blockHeight": 4773502,
+  "blockHash": "000005110d0ced13525e23ca1939a1f74b5e35b391b443ab93ed075afc2b1d16",
+  "txIndexInBlock": 1
+}
+```
+
+- **Amounts.** Unspent outputs and `TransparentAddressBalances` return zatoshis. History returns no amounts, and it does not say whether a transaction paid the address or spent from it. For the value of an output that is already spent, read the block with `CompactBlock` and look in `transparentOutputs`.
+- **Transaction IDs.** `WalletIndex` returns the same hex string that block explorers show. Compact blocks return the 32 raw bytes in the opposite order, and `grpcurl` prints them as base64. Reverse the bytes before you compare the two.
+- **Zero values.** `grpcurl` leaves out fields that are zero, so output index 0 disappears. Add `-emit-defaults` to show them.
+- **Long histories.** A page holds up to 1,000 transactions. If the last one has a `cursor`, send it as `from_cursor` to [read the next page](../architecture/wallet-data-plane.md#transaction-history).
+
+### Follow new deposits
+
+Start with a snapshot and the resume point that belongs to it. Then a block that arrives while you read is not missed.
+
+1. Save the resume point, and list the deposits in that snapshot.
+
+   ```bash
+   position=$(grpcurl -d '{}' "$server" "$chain/ChainEventsResumePoint")
+   printf '%s\n' "$position" |
+     jq --arg address "$address" '{address: {address: $address},
+       at_visible_tip: .chainView.chainEpoch.visibleTip}' |
+     grpcurl -emit-defaults -d @ "$server" "$wallet/TransparentAddressUnspentOutputs" |
+     jq -c '.item // empty | {outpoint, valueZat, blockHeight}'
+   printf '%s\n' "$position" | jq -r '.resumeCursor' > cursor.txt
+   ```
+
+2. Follow the address from the saved point. Each event names the blocks that changed, so read the address again from the first of them. Save the event’s cursor only after that read succeeds.
+
+   ```bash
+   jq -n --arg cursor "$(cat cursor.txt)" --arg address "$address" \
+     '{start: {after_cursor: $cursor}, addresses: [{address: $address}]}' |
+     grpcurl -d @ "$server" "$wallet/TransparentAddressChainEvents" |
+     jq --unbuffered -c '{cursor, from: (.chainCommitted // .chainReorged).committed.startHeight}' |
+     while read -r event; do
+       printf '%s\n' "$event" |
+         jq --arg address "$address" '{address: {address: $address}, start_height: .from}' |
+         grpcurl -emit-defaults -d @ "$server" "$wallet/TransparentAddressUnspentOutputs" \
+         > outputs.json || break
+       jq -c '.item // empty | {outpoint, valueZat, blockHeight}' outputs.json
+       printf '%s\n' "$event" | jq -r '.cursor' > cursor.txt
+     done
+   ```
+
+The second command waits for the next transaction that touches the address. Press Ctrl+C to stop it, and run it again to continue from `cursor.txt`.
+
+Before you credit customers from this stream, handle these cases:
+
+- **Repeats.** The same deposit can appear more than once. Use its `outpoint` as the unique key.
+- **Forks.** On a `chainReorged` event, undo the deposits you recorded at or above `reverted.startHeight`, then apply the new read.
+- **Deposits that are spent quickly.** They leave the unspent list. Read the address history for the same blocks to find them.
+- **An expired cursor.** On `CHAIN_EVENT_CURSOR_EXPIRED` or `STORE_REPLACED`, start again from step 1.
+
+[Chain events](../architecture/chain-events.md) explains cursors, forks, and confirmations in full.
 
 ## Rust applications
 
@@ -147,6 +260,99 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
    visible tip height <visible-tip>
    settled tip height <settled-tip>
    ```
+
+### Read an address in Rust
+
+This program reads the history and unspent outputs from [the walkthrough above](#look-up-a-transparent-address), both from one snapshot.
+
+1. Create a project.
+
+   ```bash
+   cargo new zinder-address
+   cd zinder-address
+   cargo add zinder-client tokio-stream
+   cargo add tokio --features macros,rt-multi-thread
+   ```
+
+2. Replace `src/main.rs` with this program.
+
+   ```rust
+   use std::error::Error;
+
+   use tokio_stream::StreamExt as _;
+   use zinder_client::{
+       BlockHeight, ChainIndex, Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
+       TransparentAddressTxIdsQuery, TransparentLockHash,
+   };
+
+   const ADDRESS: &str = "t2CjBjd9K4grZfCzBusLyjsvPs1pGgSVvNp";
+
+   /// Block explorers show transaction IDs in the reverse of the stored byte order.
+   fn display_id(id: TransactionId) -> String {
+       id.as_bytes()
+           .iter()
+           .rev()
+           .map(|byte| format!("{byte:02x}"))
+           .collect()
+   }
+
+   #[tokio::main]
+   async fn main() -> Result<(), Box<dyn Error>> {
+       let network = Network::ZcashTestnet;
+       let index = RemoteChainIndex::connect(RemoteOpenOptions {
+           endpoint: "https://testnet.wallet.zfnd.org".to_owned(),
+           network,
+       })?;
+       let lock_hash = TransparentLockHash::of_address(ADDRESS, network)?;
+
+       // Both reads below answer from this one point in the chain.
+       let snapshot = index.snapshot().await?;
+
+       let mut history = snapshot
+           .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
+               lock_hash,
+               start_height: BlockHeight::new(1),
+               end_height: BlockHeight::new(4_773_502),
+               max_entries: None,
+               from_cursor: None,
+               at_epoch: None,
+           })
+           .await?;
+       while let Some(entry) = history.next().await {
+           let entry = entry?.artifact;
+           println!(
+               "transaction {} in block {}",
+               display_id(entry.transaction_id),
+               entry.block_height.value()
+           );
+       }
+
+       let mut unspent = snapshot
+           .transparent_address_unspent_outputs(lock_hash, BlockHeight::new(1))
+           .await?;
+       while let Some(entry) = unspent.next().await {
+           let output = entry?.output;
+           println!(
+               "unspent {}:{} holds {} zatoshis",
+               display_id(output.outpoint.transaction_id),
+               output.outpoint.output_index,
+               output.value_zat
+           );
+       }
+       Ok(())
+   }
+   ```
+
+3. Run it with `cargo run`.
+
+   ```text
+   transaction 7c263d32436702a7715e7996335ce797124500cf856efac6f1e5a1db8206014f in block 4773463
+   transaction 32d1776ce97ce9fedd812172b2b5c93b897a4b078df73286045d3a20f1dac5e2 in block 4773500
+   transaction e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2 in block 4773502
+   unspent e43aa9ee698b97d044bd6e551caff7d8a36c57b1223810499741031009847fd2:0 holds 5227500 zatoshis
+   ```
+
+To [follow new deposits](#follow-new-deposits), take the snapshot from `chain_events_resume_point` instead, then call `chain_events_with_filter` with its `resume_cursor`.
 
 ### Endpoint and network
 

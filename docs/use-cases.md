@@ -44,7 +44,7 @@ If the cursor [expires](architecture/chain-events.md#resume-with-a-cursor) or th
 
 If the node reports an [earlier tip](reference/readiness.md#when-the-node-rewinds) without replacement blocks, pause confirmation updates. Retry with backoff until Zinder can confirm the chain again.
 
-For transparent deposits, [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
+For transparent deposits, [try the Testnet walkthrough](reference/integration-surfaces.md#follow-new-deposits). You can also [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
 
 ## Faucets and transaction senders
 
