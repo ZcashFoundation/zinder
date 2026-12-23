@@ -17,7 +17,7 @@ use zally_core::{AccountId, BlockHeight, IdempotencyKey, Memo, Network, PaymentR
 use zally_keys::{AgeFileSealing, AgeFileSealingOptions};
 use zally_storage::{Sqlite, SqliteOptions};
 use zally_wallet::{SendPaymentPlan, SyncDriver, SyncDriverOptions, Wallet, WalletOptions};
-use zcash_protocol::consensus::BlockHeight as ConsensusBlockHeight;
+use zcash_protocol::consensus::{BlockHeight as ConsensusBlockHeight, NetworkUpgrade};
 use zcash_protocol::local_consensus::LocalNetwork as ZallyLocalNetwork;
 
 #[derive(Debug)]
@@ -85,25 +85,26 @@ fn network_from_node(node: &str) -> Result<(Network, u32)> {
         let height = u32::try_from(height)?;
         heights.push((name.to_owned(), height));
     }
-    let activation = |wanted: &str| {
-        heights
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, height)| ConsensusBlockHeight::from_u32(*height))
-    };
-    let local = ZallyLocalNetwork {
-        overwinter: activation("Overwinter"),
-        sapling: activation("Sapling"),
-        blossom: activation("Blossom"),
-        heartwood: activation("Heartwood"),
-        canopy: activation("Canopy"),
-        nu5: activation("NU5"),
-        nu6: activation("NU6"),
-        nu6_1: activation("NU6.1"),
-        nu6_2: activation("NU6.2"),
-        nu6_3: activation("NU6.3"),
-        nu7: activation("NU7"),
-    };
+    let mut steps = Vec::new();
+    for (name, upgrade) in [
+        ("Overwinter", NetworkUpgrade::Overwinter),
+        ("Sapling", NetworkUpgrade::Sapling),
+        ("Blossom", NetworkUpgrade::Blossom),
+        ("Heartwood", NetworkUpgrade::Heartwood),
+        ("Canopy", NetworkUpgrade::Canopy),
+        ("NU5", NetworkUpgrade::Nu5),
+        ("NU6", NetworkUpgrade::Nu6),
+        ("NU6.1", NetworkUpgrade::Nu6_1),
+        ("NU6.2", NetworkUpgrade::Nu6_2),
+        ("NU6.3", NetworkUpgrade::Nu6_3),
+        ("NU7", NetworkUpgrade::Nu7),
+        ("NU8", NetworkUpgrade::Nu8),
+    ] {
+        if let Some((_, height)) = heights.iter().find(|(found, _)| found.eq_ignore_ascii_case(name)) {
+            steps.push((upgrade, ConsensusBlockHeight::from_u32(*height)));
+        }
+    }
+    let local = ZallyLocalNetwork::new(&steps)?;
     let tip = info["blocks"]
         .as_u64()
         .ok_or_else(|| Box::new(HarnessError::Message("missing tip".into())) as Box<dyn std::error::Error>)?;
