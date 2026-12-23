@@ -21,9 +21,9 @@ If you run the server, [enable proofs before indexing from genesis](../runbooks/
 
 ## Which blocks can you verify?
 
-When a block has shielded activity, Zinder needs [proof data for every transaction](../architecture/wallet-data-plane.md#compact-witness-encoding) in that block. It can produce this data for transaction versions 4, 5, and 6.
+When a block has shielded activity, Zinder needs [proof data for every transaction](../architecture/wallet-data-plane.md#compact-witness-encoding) in that block. It can produce this data for transaction versions 4, 5, 6, and 7. Blocks without shielded activity need no transaction proofs.
 
-After the NU8 upgrade, **a block with both shielded activity and a version 7 transaction stops the scan**, even if that transaction is entirely transparent. Blocks without shielded activity need no transaction proofs.
+Later upgrades can add new kinds of bundle to version 7. Zinder [stops indexing](readiness.md#upgrade-not-decodable) below the first block with a bundle it does not decode. Upgrade Zinder to scan past that block.
 
 ## Verify a range in Rust
 

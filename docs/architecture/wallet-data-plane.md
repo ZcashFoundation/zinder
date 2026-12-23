@@ -283,6 +283,7 @@ transaction format use consensus little-endian encoding.
 | --- | --- |
 | 4 | Byte `04`, CompactSize byte length, and the serialized transaction. |
 | 5 or 6 | First 20 header bytes of the transaction, 32-byte transparent digest, then the complementary fields of the nonempty shielded bundles in pool order. The header includes the version and branch ID. |
+| 7 | First 16 header bytes of the transaction, 32-byte value pool deltas digest, one byte that names the unscanned bundles, a 32-byte effects digest for each of them, then the complementary fields of the shielded bundles in pool order. |
 
 A nonempty Sapling bundle adds its eight-byte balance, the 32-byte
 noncompact spend digest if it has spends, and the memo and noncompact
@@ -290,15 +291,26 @@ output digests if it has outputs. Each action bundle adds its memo and
 noncompact digests, one flags byte, and its eight-byte balance. A version
 5 Orchard bundle also adds its 32-byte anchor. Version 6 permits Ironwood.
 
-If a block has shielded activity, even a transparent version 7 transaction
-requires an opening. Zinder cannot produce that opening, so
+In version 7, bit 0 of the unscanned byte marks a transparent bundle and bit
+1 a coinbase bundle. Their digests follow in that order, and the wallet
+rejects any other bit. A Sapling bundle adds the noncompact spend digest if
+it has spends, and the memo and noncompact output digests if it has outputs.
+Each action bundle adds its memo and noncompact digests and one flags byte.
+[ZIP 248](https://zips.z.cash/zip-0248) commits to balances in the value pool
+deltas and leaves anchors out of the transaction ID, so neither appears here.
+
+ZIP 248 can add bundle types and variants without a new transaction version.
+Indexing [stops below a block](../reference/readiness.md#upgrade-not-decodable)
+with an effect bundle that Zinder does not decode, so a scan does not reach
+it. If a reader finds such a bundle in a stored block with shielded activity,
 `CompactBlockWitnesses` returns `FAILED_PRECONDITION` with the reason
-[`ENDPOINT_CAPABILITY_UNAVAILABLE`](../reference/error-vocabulary.md#failed_precondition).
-This can happen even when the server advertises
-`chain.read.compact_block_witnesses_v1`. Any range that includes the same
-block will fail. This limit affects authenticated scans only. Wallets can
-still request [post-quantum compact data](../reference/post-quantum.md#scan-without-sending-an-address)
-over lightwalletd.
+[`ENDPOINT_CAPABILITY_UNAVAILABLE`](../reference/error-vocabulary.md#failed_precondition),
+even when the server advertises `chain.read.compact_block_witnesses_v1`. Any
+range that includes the same block will fail.
+
+Authenticated scans cover shielded data only. Wallets request
+[post-quantum compact data](../reference/post-quantum.md#scan-without-sending-an-address)
+separately.
 
 ### Range limits and recovery
 

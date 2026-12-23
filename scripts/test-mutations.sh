@@ -69,7 +69,7 @@ exec cargo mutants --workspace --all-features --cap-lints true "$@" \
   --re 'light_client_proofs(/plan)?\.rs:.*\b(encode_proof_row|check_epoch|decode_prefix|assemble_from_prefixes)\b' \
   --re 'consensus_header\.rs:.*\bverify_consensus_header_prefix\b' \
   --re 'history/(writer/block|verification|verification/node)\.rs:.*\b(auth_data_root|block_commitment|verify_history|combine)\b' \
-  --re 'history/verification/scan(/legacy|/transaction)?\.rs:.*\b(verify_compact_scan|scan_leaf|check_cover|check_v4|effects_id|merkle_root|check)\b' \
+  --re 'history/verification/scan(/legacy|/transaction)?\.rs:.*\b(verify_compact_scan|scan_leaf|check_cover|check_v4|effects_id|v7_id|sapling_children|compact_actions|merkle_root|check)\b' \
   --re 'decode/compact_openings\.rs:.*\b(compact_transaction_openings|put_transaction)\b' \
   --re 'zinder-client/src/history/scan\.rs:.*\b(check_sizes|scan_boundaries)\b' \
   --re 'zinder-client/src/history\.rs:.*\b(bind|check_pool)\b' \

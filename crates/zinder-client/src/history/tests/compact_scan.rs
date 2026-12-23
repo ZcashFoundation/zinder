@@ -154,3 +154,38 @@ fn mixed_v4_and_v5_sapling_spends_and_the_first_sapling_to_orchard_transfer() ->
     assert_eq!(orchard.final_roots.len(), 64);
     Ok(())
 }
+
+#[test]
+fn a_v7_coinbase_that_pays_ironwood() -> eyre::Result<()> {
+    let anchor = mainnet_anchor(
+        3_705_061,
+        "a6b6a2d402a635ec21dfe9bffb1211181b82709064fa463234dbee0000000000",
+    )?;
+    let bytes = include_bytes!("../../../tests/fixtures/history-proof/mainnet-nu8-scan.bin");
+    let mut proof = decode_history_proof(HistoryProofResponse::decode(&bytes[..])?.epochs)?;
+    // The proof opens all three leaves. The scan proves only the page's ends.
+    let empty = proof.epochs[0].paths.remove(1);
+    let shielded = proof.epochs[0].paths[1].leaf.clone();
+    assert_eq!(empty.height, BlockHeight::new(3_705_058));
+    let raw = include_bytes!("../../../tests/fixtures/history-proof/mainnet-3705059.dat");
+    let [unopened, opened] = scan(
+        &anchor,
+        &proof,
+        BlockHeight::new(3_705_057),
+        include_bytes!("../../../tests/fixtures/history-proof/mainnet-3705057.json"),
+        [
+            (
+                include_bytes!("../../../tests/fixtures/history-proof/mainnet-3705058.dat"),
+                &empty.leaf,
+            ),
+            (raw, &shielded),
+        ],
+    )?;
+    assert_eq!(unopened.transactions, [] as [u8; 0]);
+    let coinbase = &opened.transactions[1488..];
+    assert!(coinbase.starts_with(b"\x07\x00\x00\x80\x20\xa3\x87\x87"));
+    assert!(coinbase.starts_with(&raw[1488..1504]));
+    // The coinbase has a coinbase bundle and no transparent bundle.
+    assert_eq!(coinbase[48], 2);
+    Ok(())
+}
