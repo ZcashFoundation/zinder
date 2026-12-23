@@ -162,7 +162,7 @@ For [Mainnet](docs/runbooks/testing.md#mainnet), use the live test command with 
 
 Tests that did not opt in via `require_live_for(&[Network::ZcashMainnet])` still skip on mainnet; opt-in is per-test, not per-invocation.
 
-`ZINDER_TEST_*` is stripped from the production environment by `ConfigLoader::with_zinder_env` in `zinder-runtime`, so test-only knobs never leak into production config. There is no `ZINDER_Z3_*` namespace; tests use the production schema directly.
+`ConfigLoader::with_zinder_env` in `zinder-runtime` strips `ZINDER_TEST_*`, so test-only knobs never leak into production config. There is no `ZINDER_Z3_*` namespace; tests use the production schema directly.
 
 Test functions under `tests/live/` use plain `snake_case_describing_behavior` names. Do not include `live`, `regtest`, `testnet`, `mainnet`, or `z3` in the function name; the directory and runtime parameterization handle that.
 

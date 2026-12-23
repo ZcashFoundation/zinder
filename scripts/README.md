@@ -72,7 +72,7 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | File | Purpose |
 | --- | --- |
 | [check-docs-nav.sh](check-docs-nav.sh) | Checks that the book lists every tracked chapter. mdBook reads the contents and the 404 page separately. |
-| [check-docs-names.sh](check-docs-names.sh) | Checks that every capability string and `Service.Method` named in Markdown exists in `capabilities.rs` or the protobuf schemas |
+| [check-docs-names.sh](check-docs-names.sh) | Checks that each capability and `Service.Method` named in Markdown exists in the source. Skips changelogs and release notes. |
 | [build-docs-site.sh](build-docs-site.sh) | Builds the landing page and mdBook in a temporary directory, then checks the output paths |
 | [stage-docs-site.py](stage-docs-site.py) | Copies public, tracked sources and resolves links to repository files |
 | [docs-site-cards/index.mjs](docs-site-cards/index.mjs) | Builds a share image, description, and social tags for each public page |
