@@ -110,7 +110,7 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
    EOF
    ```
 
-5. **Start both services.** Both networks use ports `9067` and `9108`, so stop one before starting the other.
+5. **Start both services.** Both networks use ports `9067` and `9108`, so only one can run at a time. If the other is running, let it finish its first sync before you stop it.
 
    ```bash
    docker compose up -d
