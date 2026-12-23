@@ -1,0 +1,7 @@
+kind: added
+body: '`zinder-client` now tells an outdated wallet apart from bad server data. When the wallet''s trusted block follows a network upgrade that the client lacks, or has at another height, verified reads and authenticated scans return `IndexerError::UpgradeScheduleMismatch` with the new `RetryPolicy::ClientActionRequired`: ask the user to update the app. A proof in a format the client cannot read returns `IndexerError::UnsupportedProofFormat`. A server can cause that error, so do not show it as an update prompt. In 1.0.0-beta.0 and 1.0.0-beta.1, both cases return `HistoryVerificationFailed` or `MalformedResponse`.'
+time: 2026-12-23T18:52:41Z
+custom:
+    Bump: minor
+    PR: "1581"
+    Upgrade: compatible

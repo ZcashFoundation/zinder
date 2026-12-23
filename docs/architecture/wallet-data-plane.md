@@ -438,6 +438,12 @@ block at that tip. If a fresh view no longer contains the named anchor,
 and the server's sync progress. Never switch to a server-supplied replacement
 hash automatically. A proof failure never returns an unchecked tree state.
 
+An anchor proven to follow an upgrade missing from the client's schedule fails
+before the client reads the blocks or tree states; see
+[If verification fails](../reference/verified-scans.md#if-verification-fails).
+A new upgrade, history encoding, or transaction opening keeps the existing proof
+capability names, so an older client can still receive that proof.
+
 The request accepts one to eight distinct heights from Heartwood through
 the anchor's parent. The response has at most 16 committing headers, 512
 encoded nodes including repeated siblings, and 256 KiB. The server combines

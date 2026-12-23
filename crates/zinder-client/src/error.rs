@@ -111,6 +111,12 @@ pub enum RetryPolicy {
     /// Discard the state derived from the follow stream, rebuild it from a
     /// fresh snapshot, and follow again from the snapshot's position.
     Resnapshot,
+    /// The client's own rules or checkpoint must change before the request can
+    /// succeed. Update the client, or correct its activation schedule or
+    /// checkpoint. Retrying or changing servers does not help.
+    /// Nothing a server sends can produce this policy without proof from the
+    /// checkpoint the client already trusts.
+    ClientActionRequired,
 }
 
 /// Recovery position for an expired chain-event cursor.
@@ -372,7 +378,41 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// The server's proof uses a format this release does not read, so the
+    /// client cannot check it.
+    ///
+    /// The format is the server's unauthenticated claim, and any server can
+    /// cause this error. Do not show it as an update prompt: only
+    /// `UpgradeScheduleMismatch` proves that the client must change.
+    #[error(
+        "cannot verify the server's proof: {reason}. The server may have sent invalid data, or \
+         a newer client release may be needed"
+    )]
+    UnsupportedProofFormat {
+        /// The part of the proof this release does not read.
+        reason: String,
+    },
+
+    /// The trusted anchor follows a network upgrade that the client's
+    /// activation schedule lacks or places at another height.
+    ///
+    /// The anchor's own header proves this, so another server cannot help.
+    /// Update the client. If it is current, check the schedule and the anchor.
+    #[cfg(feature = "history-proofs")]
+    #[error(transparent)]
+    UpgradeScheduleMismatch {
+        /// [`UnscheduledUpgrade`](crate::HistoryVerificationError::UnscheduledUpgrade)
+        /// when the client lacks the upgrade, or
+        /// [`ScheduleMismatch`](crate::HistoryVerificationError::ScheduleMismatch)
+        /// when it expects another upgrade or height.
+        source: crate::HistoryVerificationError,
+    },
+
     /// Proof evidence failed verification against the caller's trusted anchor.
+    ///
+    /// Do not use the evidence. The server may have sent invalid data, or the
+    /// client's activation schedule may differ from the chain in a way the
+    /// proof cannot show.
     #[cfg(feature = "history-proofs")]
     #[error("history proof verification failed: {source}")]
     HistoryVerificationFailed {
@@ -561,9 +601,9 @@ impl IndexerError {
             }
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             #[cfg(feature = "history-proofs")]
-            Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
-                None
-            }
+            Self::UpgradeScheduleMismatch { .. }
+            | Self::HistoryVerificationFailed { .. }
+            | Self::TreeStateVerificationFailed { .. } => None,
             Self::NoVisibleChainEpoch
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
@@ -577,6 +617,7 @@ impl IndexerError {
             | Self::BlockingTaskFailed { .. }
             | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
+            | Self::UnsupportedProofFormat { .. }
             | Self::NetworkMismatch { .. } => None,
         }
     }
@@ -600,6 +641,7 @@ impl IndexerError {
                 | RetryPolicy::RefreshMempoolSnapshot
                 | RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
+                | RetryPolicy::ClientActionRequired
                 | RetryPolicy::Resnapshot) => policy,
             },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
@@ -617,6 +659,8 @@ impl IndexerError {
                 | CoverageError::BelowFirstHeight { .. } => RetryPolicy::OperatorActionRequired,
             },
             #[cfg(feature = "history-proofs")]
+            Self::UpgradeScheduleMismatch { .. } => RetryPolicy::ClientActionRequired,
+            #[cfg(feature = "history-proofs")]
             Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
                 RetryPolicy::OperatorActionRequired
             }
@@ -626,6 +670,7 @@ impl IndexerError {
             | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
+            | Self::UnsupportedProofFormat { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
             Self::ResnapshotRequired { .. } | Self::StoreReplaced { .. } => RetryPolicy::Resnapshot,
             Self::AuthenticatedScanTooLarge
@@ -713,12 +758,13 @@ impl IndexerError {
             | Self::BlockingTaskFailed { .. }
             | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
+            | Self::UnsupportedProofFormat { .. }
             | Self::NetworkMismatch { .. }
             | Self::RemoteFailure { .. } => None,
             #[cfg(feature = "history-proofs")]
-            Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
-                None
-            }
+            Self::UpgradeScheduleMismatch { .. }
+            | Self::HistoryVerificationFailed { .. }
+            | Self::TreeStateVerificationFailed { .. } => None,
         }
     }
 

@@ -19,6 +19,7 @@ use tonic::{
 };
 use tonic_types::{ErrorDetails, StatusExt as _};
 use tracing::warn;
+use zinder_core::history::HistoryError;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_merkle_root_hex, decode_rpc_transaction_id_hex,
     decode_zinder_native_chain_name, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
@@ -1105,7 +1106,7 @@ impl RemoteChainIndex {
         }
         zinder_proto::wire::decode_history_proof(response.epochs)
             .map(|proof| (epoch, proof))
-            .map_err(|error| IndexerError::malformed("history_proof", error.to_string()))
+            .map_err(undecodable_history_proof)
     }
 
     #[cfg(feature = "history-proofs")]
@@ -4633,6 +4634,15 @@ fn mempool_eviction_reason_from_message(
     }
 }
 
+fn undecodable_history_proof(error: HistoryError) -> IndexerError {
+    if error == HistoryError::UnsupportedEncoding {
+        return IndexerError::UnsupportedProofFormat {
+            reason: error.to_string(),
+        };
+    }
+    IndexerError::malformed("history_proof", error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use zinder_core::ChainEpochId;
@@ -4654,6 +4664,24 @@ mod tests {
             network: Network::ZcashRegtest,
         })
         .expect("connect_lazy never errors for a syntactically valid URI")
+    }
+
+    #[test]
+    fn a_newer_history_node_version_is_not_blamed_on_the_client() {
+        let newer = undecodable_history_proof(HistoryError::UnsupportedEncoding);
+        assert!(matches!(newer, IndexerError::UnsupportedProofFormat { .. }));
+        assert_eq!(newer.retry_policy(), RetryPolicy::OperatorActionRequired);
+        assert_eq!(newer.reason(), None);
+        assert_eq!(
+            newer.to_string(),
+            "cannot verify the server's proof: the history encoding is newer than this \
+             release supports. The server may have sent invalid data, or a newer client release \
+             may be needed"
+        );
+
+        let malformed = undecodable_history_proof(HistoryError::InvalidProof);
+        assert!(matches!(malformed, IndexerError::MalformedResponse { .. }));
+        assert_eq!(malformed.retry_policy(), RetryPolicy::ClientError);
     }
 
     #[test]

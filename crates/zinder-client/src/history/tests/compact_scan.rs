@@ -38,6 +38,41 @@ fn compact_block(
     Ok(zinder_proto::wire::compact_block_from_message(wire)?)
 }
 
+/// A version or bundle this release cannot read is not reported as wrong data.
+fn refuse_newer_formats(
+    witness: &CompactBlockWitness,
+    check: impl Fn(CompactBlockWitness) -> Option<HistoryVerificationError>,
+) -> eyre::Result<()> {
+    let first = &witness.transactions[1488..];
+    let mut newer = vec![(1488, 8)];
+    if first.starts_with(b"\x07") {
+        newer.push((1488 + 48, first[48] | 0b10_0000));
+    } else if first.starts_with(b"\x04") {
+        // V4 openings carry the raw transaction after a marker byte.
+        return Ok(());
+    }
+    for (offset, byte) in newer {
+        let mut altered = witness.clone();
+        altered.transactions[offset] = byte;
+        let error = check(altered).ok_or_else(|| eyre::eyre!("accepted byte {offset}"))?;
+        assert_eq!(
+            error,
+            HistoryVerificationError::UnsupportedTransactionFormat {
+                height: witness.height
+            }
+        );
+        let error = invalid_proof(error);
+        assert!(matches!(error, IndexerError::UnsupportedProofFormat { .. }));
+        assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
+        assert!(
+            error
+                .to_string()
+                .contains(&witness.height.value().to_string())
+        );
+    }
+    Ok(())
+}
+
 fn scan(
     anchor: &HistoryAnchor,
     proof: &HistoryProof,
@@ -82,6 +117,11 @@ fn scan(
             assert!(check(&altered).is_err());
         }
     }
+    refuse_newer_formats(&witnesses[1], |witness| {
+        let mut page = witnesses.clone();
+        page[1] = witness;
+        check(&page).err()
+    })?;
     let [first, second] = witnesses
         .try_into()
         .map_err(|_| eyre::eyre!("expected two witnesses"))?;

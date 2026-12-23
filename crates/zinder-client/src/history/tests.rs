@@ -264,3 +264,5 @@ fn the_next_testnet_header_commits_to_the_first_heartwood_and_canopy_leaves() ->
 }
 
 mod compact_scan;
+#[cfg(feature = "remote")]
+mod outdated_schedule;

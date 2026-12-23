@@ -107,6 +107,7 @@ async fn run(endpoint: String, network: Network, address: String) -> Result<(), 
                 | RetryPolicy::RefreshMempoolSnapshot => {}
                 RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
+                | RetryPolicy::ClientActionRequired
                 | RetryPolicy::Resnapshot => {
                     return Err(error);
                 }

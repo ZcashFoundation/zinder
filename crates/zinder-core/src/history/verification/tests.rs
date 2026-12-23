@@ -21,15 +21,15 @@ use crate::{
 const MAINNET_FIXTURE: &str =
     include_str!("../../../tests/fixtures/history-proof/mainnet-nu7-crossing.json");
 
-const ANCHOR: u32 = 3_593_347;
-const NU7_ACTIVATION: u32 = 3_543_405;
-const NU63_LEAF: u32 = 3_543_404;
-const NU7_LEAF: u32 = 3_593_346;
+pub(super) const ANCHOR: u32 = 3_593_347;
+pub(super) const NU7_ACTIVATION: u32 = 3_543_405;
+pub(super) const NU63_LEAF: u32 = 3_543_404;
+pub(super) const NU7_LEAF: u32 = 3_593_346;
 
-struct Fixture {
-    schedule: NetworkUpgradeActivations,
-    anchor: BlockId,
-    proof: HistoryProof,
+pub(super) struct Fixture {
+    pub(super) schedule: NetworkUpgradeActivations,
+    pub(super) anchor: BlockId,
+    pub(super) proof: HistoryProof,
     expected: Vec<ExpectedBlock>,
 }
 
@@ -79,7 +79,7 @@ fn height(json: &Value, key: &str) -> Result<BlockHeight> {
     number(json, key).map(BlockHeight::new)
 }
 
-fn load_fixture() -> Result<Fixture> {
+pub(super) fn load_fixture() -> Result<Fixture> {
     let json: Value = serde_json::from_str(MAINNET_FIXTURE)?;
     let activations = list(&json, "activations")?
         .iter()
@@ -154,11 +154,11 @@ fn load_epoch(epoch: &Value) -> Result<HistoryEpochProof> {
     })
 }
 
-fn heights(values: &[u32]) -> Vec<BlockHeight> {
+pub(super) fn heights(values: &[u32]) -> Vec<BlockHeight> {
     values.iter().copied().map(BlockHeight::new).collect()
 }
 
-fn sha256d(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn sha256d(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(Sha256::digest(bytes)).into()
 }
 
@@ -172,7 +172,7 @@ fn verify(fixture: &Fixture, requested: &[u32]) -> Result<Vec<super::VerifiedHis
 }
 
 /// Verifies `proof` and returns the refusal, failing if it verifies.
-fn refusal(
+pub(super) fn refusal(
     fixture: &Fixture,
     anchor: BlockId,
     requested: &[u32],
@@ -183,7 +183,7 @@ fn refusal(
         .ok_or_else(|| eyre!("altered proof verified"))
 }
 
-fn edited(fixture: &Fixture, edit: impl FnOnce(&mut HistoryProof)) -> HistoryProof {
+pub(super) fn edited(fixture: &Fixture, edit: impl FnOnce(&mut HistoryProof)) -> HistoryProof {
     let mut proof = fixture.proof.clone();
     edit(&mut proof);
     proof
@@ -339,7 +339,7 @@ const fn edit(name: &'static str, apply: ProofEdit, refusal: HistoryVerification
     }
 }
 
-fn flip(bytes: &mut [u8], index: usize) {
+pub(super) fn flip(bytes: &mut [u8], index: usize) {
     if let Some(byte) = bytes.get_mut(index) {
         *byte ^= 1;
     }

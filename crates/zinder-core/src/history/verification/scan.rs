@@ -165,9 +165,11 @@ pub fn verify_compact_scan(
     check_cover(proof, &leaves)?;
     for (block, witness) in blocks.iter().zip(witnesses) {
         if !block.transactions().is_empty() {
-            transaction::check(schedule, block, witness).map_err(|_| {
-                Error::InvalidCompactBlock {
-                    height: block.height(),
+            let height = block.height();
+            transaction::check(schedule, block, witness).map_err(|refusal| match refusal {
+                transaction::Refusal::Malformed(_) => Error::InvalidCompactBlock { height },
+                transaction::Refusal::UnsupportedFormat => {
+                    Error::UnsupportedTransactionFormat { height }
                 }
             })?;
         }

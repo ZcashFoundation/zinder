@@ -85,6 +85,8 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
   zinder.v1.chain.ChainIndex/NetworkUpgradeActivations
 ```
 
+A wallet built on a `zinder-client` release that lacks the upgrade fails proof verification once its trusted block is above the activation height, even when the server is healthy. Repeat the read with a current client before you investigate the store. See [If verification fails](../reference/verified-scans.md#if-verification-fails).
+
 ## With fallback nodes
 
 Ingest admits a new table only at startup and fails over only to nodes advertising the exact admitted table (names included):
