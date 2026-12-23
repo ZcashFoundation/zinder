@@ -116,30 +116,10 @@ where
         wallet_service,
         zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
     );
-    // Pure native HTTP/2 listeners (no gRPC-Web and no HTTP/1.1 `/status`)
-    // skip `BrowserTransportService`, `UnsupportedBrowserCall`, and HTTP/1.1
-    // protocol detection altogether.
-    if !listener.grpc_web && listener.public_status.is_none() {
-        let router = runtime.public_grpc_router_with_transport(
-            service_tuple,
-            listener.client_address,
-            readiness,
-            |server| {
-                server
-                    .with_tls(listener.tls.cloned())
-                    .with_proxy_protocol(listener.proxy_protocol.clone())
-                    .with_reflection(listener.reflection)
-                    .layer(native_wallet_layers(
-                        listener.range_admission.clone(),
-                        listener.client_address,
-                    ))
-            },
-        )?;
-        return Ok(Box::pin(router.serve_with_incoming_shutdown(
-            incoming,
-            runtime.grpc_server_shutdown(),
-        )));
-    }
+    // Native-only listeners (`grpc_web = false`) keep `BrowserMode::Disabled`
+    // so HTTP/2 `application/grpc-web` requests still receive HTTP 415 while
+    // skipping `UnsupportedBrowserCall` and leaving HTTP/1.1 off when
+    // `public_status` is absent.
     if !listener.grpc_web {
         let router = runtime.public_grpc_router_with_transport(
             service_tuple,

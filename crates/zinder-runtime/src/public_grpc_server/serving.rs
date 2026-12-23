@@ -381,7 +381,9 @@ where
             .server
             .tls
             .map(|settings| ListenerTls::start(settings, accept_http1, drain.clone()));
-        let attach_plain_connect_info = self.server.proxy_protocol.is_enabled();
+        // Preserve tonic's `request.remote_addr()` contract for services that
+        // read `TcpConnectInfo` directly from request extensions.
+        let attach_plain_connect_info = true;
         let connections = Connections {
             builder: connection_builder(
                 accept_http1 || tls.is_some(),
