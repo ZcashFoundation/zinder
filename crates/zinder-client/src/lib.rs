@@ -49,10 +49,10 @@ pub use history::{AuthenticatedScan, HistoryAnchor, VerifiedTreeState};
 #[cfg(feature = "remote")]
 pub use remote::{
     ChainEventsResumePoint, ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo,
-    ExplorerSnapshot, MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions,
-    RemoteOpenOptions, StoreLineageId, explorer_messages,
+    ExplorerSnapshot, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, StoreLineageId,
+    explorer_messages,
 };
-pub use server_info::{NodeServerInfo, ServerInfo};
+pub use server_info::{MIN_SUPPORTED_CONTRACT_REVISION, NodeServerInfo, ServerInfo};
 #[cfg(feature = "remote")]
 pub use tip_confirmation::{CurrentTip, TipConfirmation, WithholdReason};
 pub use zinder_core::history::HistoryProof;

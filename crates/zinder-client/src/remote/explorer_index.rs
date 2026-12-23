@@ -747,7 +747,11 @@ fn explorer_server_info_from_message(
         .common
         .ok_or_else(|| IndexerError::malformed("info.common", "field is missing"))?;
     ensure_network_name(expected_network, &common.network)?;
-    ensure_supported_contract_revision(common.contract_revision)?;
+    ensure_supported_contract_revision(
+        common.contract_revision,
+        &common.service_version,
+        expected_network,
+    )?;
     Ok(ExplorerServerInfo {
         network: expected_network,
         service_name: common.service_name,
