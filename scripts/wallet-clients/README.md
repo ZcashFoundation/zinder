@@ -133,3 +133,17 @@ PYTHONPATH="$python_proto" "$client_venv/bin/python" -B scripts/wallet-clients/i
   --restart-command docker compose -p "$fixture_project" restart zinder-query \
   --output "$new_output"
 ```
+
+## Operator endpoint comparison
+
+To compare two controlled loopback lightwalletd endpoints at a trusted positive-height network anchor and a different common historical target height, run `compare-lightwalletd-endpoints.py`. Because Testnet and Regtest share the BIP70 wire chain name `test`, supply each endpoint's independent fixture network identity and full expected 40-character Zinder build revision. Inspect the structured JSON `outcome` (`match`, `wrong_network`, `conflict`, or `inconclusive`) and `reason` fields rather than inferring agreement from exit status or equal tip heights.
+
+```bash
+"$client_venv/bin/python" -B scripts/wallet-clients/compare-lightwalletd-endpoints.py \
+  --proto-dir "$python_proto" \
+  --endpoint-a "http://127.0.0.1:$port_a" --revision-a "$revision_a" --fixture-network-a zcash-regtest \
+  --endpoint-b "http://127.0.0.1:$port_b" --revision-b "$revision_b" --fixture-network-b zcash-regtest \
+  --expected-network zcash-regtest \
+  --anchor-height "$anchor_height" --anchor-hash "$anchor_hash" \
+  --target-height "$target_height"
+```
