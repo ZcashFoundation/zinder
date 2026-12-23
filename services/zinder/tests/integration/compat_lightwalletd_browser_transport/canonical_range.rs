@@ -449,7 +449,7 @@ async fn browser_wallet_streams_canonical_ranges_and_nullifiers_across_sealed_bo
     let http = Client::builder().http1_only().build()?;
     let mut native = endpoint.native_client().await?;
 
-    // Multi-frame crossing (>8 KiB opening batch) across 4096 -> 4097.
+    // Multi-frame crossing (>16 KiB opening batch) across 4096 -> 4097.
     let wide = range_request(3_950, 4_105, &[]);
     let wide_blocks =
         assert_web_parity(target, &http, &mut native, RangeRpc::BlockRange, &wide).await?;
