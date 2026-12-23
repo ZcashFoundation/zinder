@@ -709,7 +709,9 @@ For example, set `query.public_status = true` to let clients check the native AP
 
 The status route also works with `grpc_web = false`. Other HTTP/1.1 requests then receive HTTP 415.
 
-Reflection works with tools that use v1 or v1alpha of the protocol. It also describes the standard `google.rpc` error details, so `grpcurl` shows the [error reason](error-vocabulary.md) when a native call fails. Set `query.grpc_reflection = false` or `lightwalletd.grpc_reflection = false` to make reflection requests to that listener return `UNIMPLEMENTED`. Clients with [compiled bindings](generating-bindings.md) can still call the API.
+Tools can use gRPC reflection v1 or v1alpha. Reflection also lets `grpcurl` show the [error reason](error-vocabulary.md) as text when a failed call includes one.
+
+To turn reflection off, set `query.grpc_reflection = false` or `lightwalletd.grpc_reflection = false`. Reflection requests to that listener then return `UNIMPLEMENTED`. Clients with [compiled bindings](generating-bindings.md) can still call the API.
 
 ### Response compression
 
