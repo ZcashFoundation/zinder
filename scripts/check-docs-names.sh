@@ -19,17 +19,25 @@ methods="$(find crates/zinder-proto/proto -name '*.proto' -exec cat {} + | awk '
 }
 services="$(cut -d. -f1 <<< "$methods" | sort -u | paste -sd '|')"
 
-status=0
 # A wallet or chain capability has three parts. Two parts name a PostgreSQL
 # table, such as wallet.store_header_v1.
+names="$(git grep -nowE \
+  "((chain|wallet)\.[a-z_]+|explorer|ingest)\.[a-z_.]+_v[0-9]+|($services)[./][A-Z][A-Za-z]+" \
+  -- '*.md' ':!CHANGELOG.md' ':!.changes' ':!.github/release-notes' ':!docs/investigations')" || {
+  # Status 1 means no match. A higher status means the search itself failed.
+  [[ $? -eq 1 ]] || {
+    echo >&2 "check-docs-names: the search of the Markdown pages failed"
+    exit 2
+  }
+}
+
+status=0
 while IFS=: read -r page line name; do
   [[ -n "$name" ]] || continue
   if ! grep -Fxq -- "${name/\//.}" <<< "$capabilities"$'\n'"$methods"; then
     echo >&2 "check-docs-names: $page:$line: $name does not exist in the source"
     status=1
   fi
-done < <(git grep -nowE \
-  "((chain|wallet)\.[a-z_]+|explorer|ingest)\.[a-z_.]+_v[0-9]+|($services)[./][A-Z][A-Za-z]+" \
-  -- '*.md' ':!CHANGELOG.md' ':!.changes' ':!.github/release-notes' ':!docs/investigations')
+done <<< "$names"
 
 exit "$status"
