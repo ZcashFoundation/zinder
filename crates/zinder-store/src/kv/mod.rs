@@ -1,4 +1,5 @@
 mod rocksdb;
+mod snapshot;
 
 pub use rocksdb::{
     BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
@@ -11,4 +12,8 @@ pub use rocksdb::{
 };
 pub(crate) use rocksdb::{
     build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory,
+};
+pub(crate) use snapshot::SnapshotReadContext;
+pub use snapshot::{
+    BoundedIoExecutor, BoundedReadSnapshot, DEFAULT_MAX_READ_SNAPSHOT_LIFETIME, ReadSnapshotTracker,
 };

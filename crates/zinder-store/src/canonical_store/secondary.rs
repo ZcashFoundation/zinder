@@ -343,6 +343,7 @@ impl RocksDbCanonicalSecondary {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
             sealed_raw_block_segments: Some(&sealed_raw_block_segments),
+            snapshot: None,
         };
         let replay_tail = validate_ready_publication(
             ctx,
@@ -828,6 +829,7 @@ impl RocksDbCanonicalSecondary {
             segment_cache: Some(&self.read_caches.settled),
             sealed_segments: Some(entries),
             sealed_raw_block_segments: Some(raw_entries),
+            snapshot: None,
         };
         follow_ready_replay_tail(
             ctx,
@@ -1216,6 +1218,7 @@ impl RocksDbCanonicalSecondary {
             segment_cache: Some(&self.read_caches.settled),
             sealed_segments: Some(&self.sealed_segments),
             sealed_raw_block_segments: Some(&self.sealed_raw_block_segments),
+            snapshot: None,
         }
     }
 

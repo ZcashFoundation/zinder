@@ -439,7 +439,7 @@ fn scan_tree_state_strides(
     Ok(scan)
 }
 
-fn stride_ending_at_satisfied(
+pub(super) fn stride_ending_at_satisfied(
     store: &impl CanonicalServingRead,
     end: BlockHeight,
     selection: TreeStateCheckpointSelection,
@@ -476,7 +476,7 @@ fn stride_ending_at_satisfied(
     }
 }
 
-fn next_tree_state_stride(
+pub(super) fn next_tree_state_stride(
     store: &impl CanonicalServingRead,
     from: BlockHeight,
     selection: TreeStateCheckpointSelection,
@@ -572,16 +572,18 @@ fn stored_heights_through_end(
         return Ok(Vec::new());
     };
     let start = encode_block_position(start);
-    let mut read_options = super::uncached_read_options();
+    let mut read_options = store.serving_read_options(super::uncached_read_options());
     if let Some(above_end) = stride.end_height.next() {
         read_options.set_iterate_upper_bound(encode_block_position(above_end));
     }
     let mut heights = Vec::new();
+    let ctx = store.serving_context();
     for row in db.iterator_cf_opt(
         &family,
         read_options,
         IteratorMode::From(&start, Direction::Forward),
     ) {
+        ctx.check_snapshot_expired()?;
         let (key, _) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "tree-state densification scan",
             source,
@@ -620,7 +622,7 @@ fn stored_tree_sizes(
     Ok(recorded_tree_sizes(&compact_block))
 }
 
-fn densify_tree_state_stride(
+pub(super) fn densify_tree_state_stride(
     store: &impl CanonicalServingRead,
     stride: TreeStateStride,
     selection: TreeStateCheckpointSelection,
@@ -726,17 +728,19 @@ impl StoredStrideRows {
         let db = &store.serving_open().db;
         let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
         let start = encode_block_position(stride.seed_height);
-        let mut read_options = super::uncached_read_options();
+        let mut read_options = store.serving_read_options(super::uncached_read_options());
         if let Some(above_end) = stride.end_height.next() {
             read_options.set_iterate_upper_bound(encode_block_position(above_end));
         }
         let mut seed_row = None;
         let mut rows = BTreeMap::new();
+        let ctx = store.serving_context();
         for row in db.iterator_cf_opt(
             &family,
             read_options,
             IteratorMode::From(&start, Direction::Forward),
         ) {
+            ctx.check_snapshot_expired()?;
             let (key, row) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
                 operation: "tree-state densification stride read",
                 source,

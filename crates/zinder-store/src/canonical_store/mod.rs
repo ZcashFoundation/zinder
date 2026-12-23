@@ -38,6 +38,7 @@ mod mempool_lifecycle;
 mod mempool_lifecycle_tests;
 #[cfg(test)]
 mod note_commitment_trees_tests;
+mod primary_reader;
 mod publication;
 mod reader;
 #[cfg(zinder_migration_rehearsal)]
@@ -142,6 +143,10 @@ pub use live_replacement::{CanonicalLiveReplacement, CanonicalReplacementBlock};
 pub use mempool_lifecycle::{
     CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart, MempoolEventHeadSubscription,
     MempoolEventReadCounts,
+};
+pub use primary_reader::{
+    CanonicalPrimaryPublication, CanonicalPrimaryShare, CanonicalPublishedEpoch,
+    RocksDbCanonicalPrimarySnapshot,
 };
 pub use publication::{
     CanonicalBaselinePublication, PreparedCanonicalBaselinePublication,
@@ -1353,6 +1358,23 @@ pub enum CanonicalStoreError {
     /// A projection-build lease was used after its durable expiry.
     #[error("projection build lease has expired")]
     ProjectionBuildLeaseExpired,
+
+    /// An in-process primary read handle was invalidated by a concurrent epoch
+    /// write or replacement before its snapshot could be acquired.
+    #[error("canonical primary reader invalidated: {reason}")]
+    ReaderInvalidated {
+        /// Reason the reader must re-capture the published epoch.
+        reason: String,
+    },
+
+    /// A bounded `RocksDB` read snapshot exceeded its maximum allowed lifetime.
+    #[error("canonical read snapshot exceeded max lifetime ({elapsed:?} >= {max_lifetime:?})")]
+    SnapshotExpired {
+        /// Configured snapshot lifetime ceiling.
+        max_lifetime: std::time::Duration,
+        /// Elapsed duration held by the snapshot.
+        elapsed: std::time::Duration,
+    },
 
     /// A settled-segment or live-tail storage contract failed.
     #[error("canonical settled-segment operation failed: {reason}")]

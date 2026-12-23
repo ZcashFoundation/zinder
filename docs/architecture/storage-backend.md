@@ -781,6 +781,91 @@ If the reopen fails, the projector logs `stalled_secondary_reopen_failed` and
 keeps following on the current secondary. PostgreSQL following has no secondary:
 it reads a new snapshot on every step.
 
+### In-process primary readers
+
+`zinder-store` and `zinder-wallet-rocksdb` also provide opt-in, in-process
+primary publication handles (`CanonicalPrimaryShare` and `WalletPrimaryShare`)
+so a single-process runtime can serve readers directly from the primary
+`RocksDB` handle without opening secondary instances.
+
+Both handles coordinate publication with an even/odd `epoch_gen` seqlock, a
+monotonic `reorg_gen` counter that advances only on reorgs or rollbacks, and a
+fail-closed `poisoned` flag. Any dropped unfinished write guard leaves
+`epoch_gen` odd and sets `poisoned`, so both subsequent writes and reads fail
+closed with `ReaderInvalidated`.
+
+Both publications measure epoch retention strictly from `superseded_at` (the
+instant an append replaces the epoch), never from initial publication time.
+The current epoch never expires. A superseded handle stays valid only while it
+remains inside the bounded retained ring (so ring eviction also invalidates
+existing handles) and within the retention window.
+
+- **Canonical primary snapshot binding:** Every serving read executed through
+  `RocksDbCanonicalPrimarySnapshot` acquires a short-lived
+  `BoundedReadSnapshot` (60 seconds default lifetime) paired with the exact
+  published `storage_epoch` matching that snapshot's physical layout.
+  `SnapshotBoundCanonicalRead` keeps `logical_epoch` (the handle's captured
+  `ready_evidence`, `chain_epoch`, `visible_tip`, `visible_event_sequence`,
+  activation schedule, and reorg policy) separate from `storage_epoch` (used
+  for settled-vs-live tier routing). Blocks at or below `logical_epoch`'s
+  visible tip that are sealed and deleted from the live tail after the handle
+  was captured are read seamlessly from `storage_epoch`'s newly sealed
+  segments, while every point and range read clamps logical visibility to
+  `logical_epoch`. `SegmentStoreContext` binds every `ReadOptions` instance
+  (including `settled_prefix_checkpoint`, spent-output rows, script chunks,
+  recorded-height iterators, displaced-archive scans, event-lifecycle queries,
+  wallet chain-event reads, and resident range reads) to that snapshot and
+  checks `check_expired()` at batch and segment boundaries inside long loops
+  (including encoded compact ranges, bounded settled compact reads, grouped raw
+  transaction reads, replay scans, and tree-state verification).
+  `CanonicalPrimaryShare::snapshot_at` and `WalletPrimaryShare::snapshot_at`
+  enforce exact `Arc::ptr_eq` identity against their own publication's current
+  epoch or retained ring and return `None` for foreign, evicted, displaced, or
+  poisoned epochs. `CanonicalPrimaryPublication` retains only epoch metadata in
+  a bounded ring (64 entries, 60 seconds default retention) with zero idle
+  `RocksDB` snapshots. Primary-backed `densify_tree_state_stride` reads
+  checkpoints and headers via the shared snapshot with `set_fill_cache(false)`
+  for checkpoint scans and standard serving reads for replay blocks.
+  Primary-backed `resolve_spent_output_run` binds replay, row, and script-chunk
+  reads to the acquired snapshot using the store's serving read options rather
+  than a separate uncached secondary. Primary-backed tree-state verification
+  (`verify_tree_state_checkpoints` and `verify_tree_state_checkpoint_at`)
+  clamps reads to the logical epoch's visible tip (returning `Absent` above it
+  in `verify_tree_state_checkpoint_at`) and uses `set_verify_checksums(true)`
+  and `set_fill_cache(false)`: blocks already resident in the shared primary
+  block cache are checked semantically, while uncached SST blocks recheck
+  checksums from disk.
+- **Wallet primary hybrid retained snapshots:** Query shares can only be
+  enabled on an admitted `RocksDbWalletStore` (not on
+  `RocksDbWalletFollowingStore`). `RocksDbWalletPrimarySnapshot` executes
+  current-epoch reads in parallel with per-call `BoundedReadSnapshot` handles
+  (60 seconds default lifetime, checked mid-scan with `check_expired()`).
+  Odd-generation reads fail closed with `ReaderInvalidated` instead of falling
+  back to retained snapshots, and unfinished write guards poison the
+  publication and immediately trigger ring invalidation so uncommitted captures
+  are dropped. When an ordinary append supersedes an epoch,
+  `WalletPrimaryPublication` captures the pre-append `RocksDB` snapshot on a
+  dedicated owner thread (`zinder-wallet-snap-owner`) with zero `unsafe` code,
+  storing `superseded_at` and `expires_at` on the outer ring slot so
+  `MarkSuperseded` always records the deadline even while worker threads hold
+  `Arc` clones. Control commands (`Capture`, `MarkSuperseded`, `InvalidateAll`,
+  `ActiveCount`, and `Shutdown`) execute immediately on the owner thread
+  without stalling behind slow retained reads, while read closures run on a
+  bounded queue served by up to four lazily spawned scoped worker threads
+  (`zinder-wallet-snap-worker`). Worker panics are caught, logged, and returned
+  as `ReaderInvalidated`. Retained reads enforce the stricter of the epoch's
+  replacement-based retention deadline and the per-call
+  `max_snapshot_lifetime`, including a final expiry check before returning
+  results. Retained snapshots are bounded by entry count (16 default) and
+  retention TTL (60 seconds default), swept once per second, and dropped from
+  the ring immediately when a reorg or rollback advances `reorg_gen`; each
+  underlying `RocksDB` snapshot drops physically once both ring eviction or
+  expiry and any in-flight worker `Arc` clones complete. Reads against a
+  displaced, evicted, poisoned, unmarked, or expired epoch return
+  `ReaderInvalidated`. When the last clone of `WalletPrimaryPublication` drops
+  (including all shares, snapshots, and the store), the owner thread receives
+  `Shutdown` and joins all spawned worker threads cleanly.
+
 ## Read interfaces
 
 `zinder-query` and `zinder-lightwalletd` read stored data only through

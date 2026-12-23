@@ -315,8 +315,13 @@ impl Iterator for CanonicalReplaySliceScan<'_> {
         if self.finished {
             return None;
         }
+        if let Err(err) = self.ctx.check_snapshot_expired() {
+            self.finished = true;
+            return Some(Err(err));
+        }
         let next_block = next_buffered_replay(
             self.ctx,
+            None,
             &mut self.remaining_range,
             &mut self.buffered,
             MAX_SETTLED_REPLAY_BATCH_BLOCKS,
@@ -385,6 +390,7 @@ fn expected_visible_block_count(
 /// row so an incremental projection never accepts a gap or detached suffix.
 pub struct CanonicalReplayRangeScan<'a> {
     ctx: SegmentStoreContext<'a>,
+    snapshot: Option<&'a rust_rocksdb::SnapshotWithThreadMode<'a, DB>>,
     remaining_range: Option<BlockHeightRange>,
     buffered: VecDeque<(BlockHeight, ValidatedCanonicalBlockReplay)>,
     settled_batch_blocks: u32,
@@ -398,6 +404,15 @@ impl<'a> CanonicalReplayRangeScan<'a> {
         ctx: SegmentStoreContext<'a>,
         ready_evidence: &CanonicalStoreReadyEvidence,
         range: BlockHeightRange,
+    ) -> Result<Self, CanonicalStoreError> {
+        Self::new_with_snapshot(ctx, ready_evidence, range, None)
+    }
+
+    pub(super) fn new_with_snapshot(
+        ctx: SegmentStoreContext<'a>,
+        ready_evidence: &CanonicalStoreReadyEvidence,
+        range: BlockHeightRange,
+        snapshot: Option<&'a rust_rocksdb::SnapshotWithThreadMode<'a, DB>>,
     ) -> Result<Self, CanonicalStoreError> {
         validate_incremental_replay_range_bound(range)?;
         if range.start <= range.end
@@ -417,7 +432,7 @@ impl<'a> CanonicalReplayRangeScan<'a> {
         {
             let predecessor_height = BlockHeight::new(range.start.value() - 1);
             Some(
-                read_persisted_replay(ctx, predecessor_height)?
+                store_access::read_replay_step_split(ctx, predecessor_height)?
                     .replay
                     .facts()
                     .block_header
@@ -428,6 +443,7 @@ impl<'a> CanonicalReplayRangeScan<'a> {
         };
         Ok(Self {
             ctx,
+            snapshot,
             remaining_range: (range.start <= range.end).then_some(range),
             buffered: VecDeque::new(),
             settled_batch_blocks: MAX_SETTLED_REPLAY_BATCH_BLOCKS,
@@ -473,8 +489,13 @@ impl Iterator for CanonicalReplayRangeScan<'_> {
         if self.finished {
             return None;
         }
+        if let Err(err) = self.ctx.check_snapshot_expired() {
+            self.finished = true;
+            return Some(Err(err));
+        }
         let (height, replay) = match next_buffered_replay(
             self.ctx,
+            self.snapshot,
             &mut self.remaining_range,
             &mut self.buffered,
             self.settled_batch_blocks,
@@ -601,8 +622,13 @@ impl Iterator for CanonicalReplayScan<'_> {
         if self.finished {
             return None;
         }
+        if let Err(err) = self.ctx.check_snapshot_expired() {
+            self.finished = true;
+            return Some(Err(err));
+        }
         let (height, replay) = match next_buffered_replay(
             self.ctx,
+            None,
             &mut self.remaining_range,
             &mut self.buffered,
             MAX_SETTLED_REPLAY_BATCH_BLOCKS,
@@ -653,6 +679,7 @@ impl Iterator for CanonicalReplayScan<'_> {
 
 fn next_buffered_replay(
     ctx: SegmentStoreContext<'_>,
+    snapshot: Option<&rust_rocksdb::SnapshotWithThreadMode<'_, DB>>,
     remaining_range: &mut Option<BlockHeightRange>,
     buffered: &mut VecDeque<(BlockHeight, ValidatedCanonicalBlockReplay)>,
     settled_batch_blocks: u32,
@@ -663,9 +690,7 @@ fn next_buffered_replay(
     let Some(range) = *remaining_range else {
         return Ok(None);
     };
-    if let Some(entry) =
-        store_access::resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, range.start)?
-    {
+    if let Some(entry) = ctx.resolve_settled_segment_for_height(range.start)? {
         let batch_limit = BlockHeight::new(
             range
                 .start
@@ -675,7 +700,7 @@ fn next_buffered_replay(
         let batch_end = range.end.min(entry.end_block.height).min(batch_limit);
         let supplement = store_access::open_replay_supplement_reader(ctx, &entry)?;
         let rows = store_access::reconstruct_replay_range_from_segment(
-            ctx.db,
+            ctx,
             &supplement,
             BlockHeightRange::inclusive(range.start, batch_end),
         )?;
@@ -686,14 +711,15 @@ fn next_buffered_replay(
         buffered.extend(rows);
         return Ok(buffered.pop_front());
     }
-    let encoded = store_access::read_live_tail_raw_bytes_with_options(
-        ctx.db,
-        range.start,
-        &store_access::uncached_read_options(),
-    )?
-    .ok_or(CanonicalStoreError::MissingLiveTailReplay {
-        height: range.start,
-    })?;
+    let mut read_options = store_access::uncached_read_options();
+    if let Some(snap) = snapshot {
+        read_options.set_snapshot(snap);
+    }
+    let encoded =
+        store_access::read_live_tail_raw_bytes_with_options(ctx.db, range.start, &read_options)?
+            .ok_or(CanonicalStoreError::MissingLiveTailReplay {
+                height: range.start,
+            })?;
     let step = store_access::replay_step_from_live_tail_bytes(range.start, &encoded)?;
     *remaining_range = range
         .start
@@ -904,7 +930,7 @@ fn validate_single_settled_segment_replay(
         );
         let chunk_end = entry.end_block.height.min(limit);
         let rows = store_access::reconstruct_replay_range_from_segment(
-            ctx.db,
+            ctx,
             &supplement,
             BlockHeightRange::inclusive(chunk_start, chunk_end),
         )?;
@@ -1041,7 +1067,9 @@ pub(super) fn read_replay_facts_at_with_cache(
         return Ok(None);
     }
     Ok(Some(
-        read_persisted_replay(ctx, height)?.replay.into_facts(),
+        store_access::read_replay_step_split(ctx, height)?
+            .replay
+            .into_facts(),
     ))
 }
 
@@ -1071,14 +1099,13 @@ where
         }
     }
     retained.sort_unstable();
-    let uncached = store_access::uncached_read_options();
+    let uncached = ctx.uncached_read_options();
     let mut live_batch = Vec::with_capacity(REPLAY_FACTS_BATCH_ROWS);
     let mut cursor = 0;
     while cursor < retained.len() {
+        ctx.check_snapshot_expired()?;
         let (height, _) = retained[cursor];
-        if let Some(entry) =
-            store_access::resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)?
-        {
+        if let Some(entry) = ctx.resolve_settled_segment_for_height(height)? {
             if !live_batch.is_empty() {
                 visit_live_tail_facts_batch(ctx.db, &live_batch, &uncached, &mut visit)?;
                 live_batch.clear();

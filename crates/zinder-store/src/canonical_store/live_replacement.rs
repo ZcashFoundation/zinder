@@ -164,6 +164,11 @@ impl RocksDbCanonicalStore {
         write_options.disable_wal(false);
         write_options.set_sync(true);
         super::crash_point("canonical.live_replacement.before_atomic_write");
+        let epoch_write_guard = self
+            .primary_publication
+            .as_ref()
+            .map(super::CanonicalPrimaryPublication::begin_epoch_write)
+            .transpose()?;
         self.bounded_open
             .db
             .write_opt(&batch, &write_options)
@@ -185,6 +190,17 @@ impl RocksDbCanonicalStore {
             .history_tree
             .map(|tree| (self.ready_evidence.visible_tip, tree));
         self.announce_canonical_event_head();
+        if let (Some(publication), Some(guard)) =
+            (self.primary_publication.clone(), epoch_write_guard)
+        {
+            let next_epoch = self.build_published_epoch(0).map_err(|source| {
+                CanonicalStoreError::LiveCommitCompletedButUnverified {
+                    path: self.bounded_open.db.path().to_path_buf(),
+                    reason: format!("canonical primary epoch publication failed: {source}"),
+                }
+            })?;
+            publication.finish_epoch_reorg(guard, next_epoch);
+        }
         Ok((self, prepared.outcome))
     }
 }
@@ -463,6 +479,7 @@ impl PreparedLiveReplacement {
             segment_cache: Some(&store.segment_cache),
             sealed_segments: Some(&store.sealed_segments),
             sealed_raw_block_segments: Some(&store.sealed_raw_block_segments),
+            snapshot: None,
         };
         advance_ready_replay_tail(
             ctx,

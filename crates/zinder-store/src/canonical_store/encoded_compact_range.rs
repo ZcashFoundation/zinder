@@ -42,10 +42,9 @@ use super::{
     settled_segments::{
         layout::{SettledSegmentIndexEntry, SettledSegmentKind},
         store_access::{
-            SegmentStoreContext, cached_read_options, fetch_live_tail_batch_pinned,
-            map_settled_segments_read_error, map_shielded_read_error, map_supplement_read_error,
-            open_shielded_segment_reader, open_supplement_segment_reader, read_sealed_tip,
-            resolve_settled_segment_for_height,
+            SegmentStoreContext, fetch_live_tail_batch_pinned, map_settled_segments_read_error,
+            map_shielded_read_error, map_supplement_read_error, open_shielded_segment_reader,
+            open_supplement_segment_reader,
         },
     },
 };
@@ -146,7 +145,7 @@ pub(in crate::canonical_store) fn encoded_compact_block_at_for_context(
     height: BlockHeight,
     selection: CompactBlockSpliceSelection,
 ) -> Result<EncodedBlock, CanonicalStoreError> {
-    if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
+    if let Some(entry) = ctx.resolve_settled_segment_for_height(height)? {
         return read_settled_unary_compact_block(ctx, &entry, height, selection);
     }
     // As in `stream_ascending`, a height the sealed segments cover has no
@@ -158,7 +157,7 @@ pub(in crate::canonical_store) fn encoded_compact_block_at_for_context(
         crate::canonical_store::settled_segments::store_access::read_live_tail_raw_bytes_with_options(
             ctx.db,
             height,
-            &cached_read_options(),
+            &ctx.cached_read_options(),
         )?
         .ok_or(CanonicalStoreError::ArtifactUnavailable {
             family: ArtifactFamily::CompactBlock,
@@ -447,10 +446,9 @@ fn stream_ascending(
     let sealed_tip = sealed_tip(ctx)?;
     let mut cursor = request.range.start;
     while cursor <= request.range.end && !acc.is_budget_spent() {
+        ctx.check_snapshot_expired()?;
         check_cancelled(cancel)?;
-        if let Some(entry) =
-            resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, cursor)?
-        {
+        if let Some(entry) = ctx.resolve_settled_segment_for_height(cursor)? {
             let seg_end = request.range.end.min(entry.end_block.height);
             let sub_range = BlockHeightRange::inclusive(cursor, seg_end);
             match read_settled_segment_step(
@@ -513,9 +511,9 @@ fn stream_descending(
     while let Some(high) = cursor
         && !acc.is_budget_spent()
     {
+        ctx.check_snapshot_expired()?;
         check_cancelled(cancel)?;
-        let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, high)?
-        else {
+        let Some(entry) = ctx.resolve_settled_segment_for_height(high)? else {
             return Err(missing_compact_block_row(high));
         };
         let sub_start = request.range.start.max(entry.start_height);
@@ -545,7 +543,7 @@ fn sealed_tip(
     ctx: SegmentStoreContext<'_>,
 ) -> Result<Option<zinder_core::BlockId>, CanonicalStoreError> {
     ctx.sealed_segments.map_or_else(
-        || read_sealed_tip(ctx.db),
+        || super::settled_segments::store_access::read_sealed_tip_opt(ctx.db, ctx.snapshot),
         |entries| Ok(entries.last().map(|entry| entry.end_block)),
     )
 }
@@ -896,14 +894,16 @@ fn read_live_tail_span(
             .filter_map(|(&height, hit)| hit.is_none().then_some(height))
             .collect::<Vec<_>>();
         let multiple_misses = misses.len() > 1;
+        let live_read_options = ctx.cached_read_options();
         let mut rows = if misses.is_empty() {
             Vec::new()
         } else {
-            fetch_live_tail_batch_pinned(ctx.db, &misses, &cached_read_options())?
+            fetch_live_tail_batch_pinned(ctx.db, &misses, &live_read_options)?
         }
         .into_iter();
         for (height, hit) in heights.into_iter().zip(cached) {
             check_cancelled(cancel)?;
+            ctx.check_snapshot_expired()?;
             let appended = if let Some(entry) = hit {
                 append_live_tail_row(
                     &entry.wire(),
@@ -917,7 +917,7 @@ fn read_live_tail_span(
                 // MultiGet. Retry each height only when its row is needed.
                 let row = match rows.next().transpose() {
                     Err(error) if multiple_misses && error.is_missing_table_file() => {
-                        fetch_live_tail_batch_pinned(ctx.db, &[height], &cached_read_options())?
+                        fetch_live_tail_batch_pinned(ctx.db, &[height], &live_read_options)?
                             .into_iter()
                             .next()
                             .transpose()
@@ -1731,6 +1731,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
         let served = encoded_compact_block_range_for_context(
@@ -1762,6 +1763,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let tip = BlockHeight::new(5);
         let tip_range = BlockHeightRange::inclusive(tip, tip);
@@ -1807,6 +1809,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let height = BlockHeight::new(4);
         let served = encoded_compact_block_range_for_context(
@@ -1935,6 +1938,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(8));
 
@@ -2066,6 +2070,7 @@ mod tests {
                 segment_cache: Some(&cache),
                 sealed_segments,
                 sealed_raw_block_segments: None,
+                snapshot: None,
             };
             for (order, missing, kept_height) in [
                 (HeightOrder::Ascending, 3, 1),
@@ -2141,6 +2146,7 @@ mod tests {
                 segment_cache: Some(&cache),
                 sealed_segments,
                 sealed_raw_block_segments: None,
+                snapshot: None,
             };
             for selection in [
                 CompactBlockSpliceSelection::DEFAULT_SHIELDED,
@@ -2184,6 +2190,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(8));
 
@@ -2272,6 +2279,7 @@ mod tests {
                 segment_cache: Some(&cache),
                 sealed_segments: Some(&entries),
                 sealed_raw_block_segments: None,
+                snapshot: None,
             };
             let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(BLOCKS));
             let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
@@ -2325,6 +2333,7 @@ mod tests {
             segment_cache: Some(&s_cache),
             sealed_segments: Some(&s_entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let settled_req = EncodedCompactBlockRangeRequest {
             range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(4)),
@@ -2362,6 +2371,7 @@ mod tests {
             segment_cache: Some(&l_cache),
             sealed_segments: Some(&l_entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         assert!(matches!(
             encoded_compact_block_range_for_context(l_ctx, settled_req, None),
@@ -2451,6 +2461,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let req = EncodedCompactBlockRangeRequest {
             range: BlockHeightRange::inclusive(BlockHeight::new(4), BlockHeight::new(5)),
@@ -2569,6 +2580,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: Some(&[]),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(6));
 
@@ -2743,6 +2755,7 @@ mod tests {
                 segment_cache: None,
                 sealed_segments: Some(&[]),
                 sealed_raw_block_segments: None,
+                snapshot: None,
             };
             let prefix = encoded_compact_block_range_for_context(
                 ctx,
@@ -3255,6 +3268,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let selections = [
             ShieldedProjectionSelection::new(false, false, false, false),
@@ -3388,6 +3402,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let err = encoded_compact_block_range_for_context(
             wide_ctx,
@@ -3449,6 +3464,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         assert_unary_parity_at(ctx, BlockHeight::new(16), &artifacts[15])?;
         assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 1);
@@ -3489,6 +3505,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
 
         let _ = encoded_compact_block_at_for_context(
@@ -3534,6 +3551,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: Some(&[]),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         for selection in [
             CompactBlockSpliceSelection::FULL_BLOCK,
@@ -3631,6 +3649,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: Some(&[]),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let request = EncodedCompactBlockRangeRequest {
             range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(BLOCK_COUNT)),
@@ -3681,6 +3700,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(std::slice::from_ref(&entry)),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
 
         // Height 1 is shielded-only (no transparent or PQ supplement rows).
@@ -3731,6 +3751,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(std::slice::from_ref(&entry)),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
         let shielded_request = EncodedCompactBlockRangeRequest {
             range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(10)),
@@ -3873,6 +3894,7 @@ mod tests {
             segment_cache: Some(&cache),
             sealed_segments: Some(std::slice::from_ref(&entry)),
             sealed_raw_block_segments: None,
+            snapshot: None,
         };
 
         let _ = cache.get_or_open_shielded(&entry)?;

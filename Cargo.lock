@@ -7211,6 +7211,7 @@ dependencies = [
 name = "zinder-wallet-rocksdb"
 version = "1.0.0-beta.1"
 dependencies = [
+ "arc-swap",
  "hex",
  "lru",
  "metrics",
@@ -7221,6 +7222,8 @@ dependencies = [
  "rust-rocksdb",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "zinder-canonical-facts",
  "zinder-core",
  "zinder-proto",

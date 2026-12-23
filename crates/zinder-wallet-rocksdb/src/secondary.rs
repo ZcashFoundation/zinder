@@ -155,14 +155,16 @@ impl RocksDbWalletSecondary {
         let block_hash_cache = super::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(Self {
             store: RocksDbWalletStore {
-                bounded_open,
+                io_mode: bounded_open.io_mode,
+                bounded_open: std::sync::Arc::new(bounded_open),
                 control,
                 ready_evidence,
-                block_hash_cache,
+                block_hash_cache: std::sync::Arc::new(block_hash_cache),
                 verified_undo_suffix_generation: None,
                 transition_sync_pending: false,
                 last_transition_footprint: None,
                 admitted_schema,
+                primary_publication: None,
             },
             primary_path,
             expected_network,

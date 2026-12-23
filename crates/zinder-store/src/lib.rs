@@ -54,6 +54,7 @@ pub use canonical_store::{
     CanonicalEventRetentionStepOutcome, CanonicalEventRetentionStepStop, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence,
+    CanonicalPrimaryPublication, CanonicalPrimaryShare, CanonicalPublishedEpoch,
     CanonicalReadyStoreSummary, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalReplayRangeScan, CanonicalReplayScan, CanonicalReplaySliceScan,
     CanonicalReplaySliceSource, CanonicalRetainedEvent, CanonicalSecondaryCatchupOutcome,
@@ -74,16 +75,16 @@ pub use canonical_store::{
     MAX_TREE_STATE_STRIDE_SCAN_READS, MempoolEventHeadSubscription, MempoolEventReadCounts,
     ObservedCanonicalReplaySequence, PreparedCanonicalBaselinePublication, ProjectionBuildAnchor,
     ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalBuilder,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbTreeStateVerifier,
-    SPENT_OUTPUT_READ_BATCH_BLOCKS, SchemaUpgrade, ServedTreeState, SpentOutputBlockVisitor,
-    SpentOutputCommit, SpentOutputRecordRow, SpentOutputResolutionCounts, SpentOutputResolver,
-    SpentOutputRun, SpentOutputSource, StoredCheckpointFrontier, StoredTreeStateCheckpoint,
-    TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
-    TreeStateCheckpointRowVerification, TreeStateCheckpointSelection,
-    TreeStateCheckpointVerification, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
-    TreeStateStride, TreeStateStrideCommit, TreeStateStrideScan, TreeStateVerificationError,
-    ValidatedRocksDbCanonicalBuild, next_spent_output_run_range, spent_output_run_start,
-    verify_stored_tree_state_checkpoint,
+    RocksDbCanonicalPrimarySnapshot, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
+    RocksDbTreeStateVerifier, SPENT_OUTPUT_READ_BATCH_BLOCKS, SchemaUpgrade, ServedTreeState,
+    SpentOutputBlockVisitor, SpentOutputCommit, SpentOutputRecordRow, SpentOutputResolutionCounts,
+    SpentOutputResolver, SpentOutputRun, SpentOutputSource, StoredCheckpointFrontier,
+    StoredTreeStateCheckpoint, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch,
+    TreeStateCheckpointMismatchKind, TreeStateCheckpointRowVerification,
+    TreeStateCheckpointSelection, TreeStateCheckpointVerification, TreeStateLookup,
+    TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateStrideCommit,
+    TreeStateStrideScan, TreeStateVerificationError, ValidatedRocksDbCanonicalBuild,
+    next_spent_output_run_range, spent_output_run_start, verify_stored_tree_state_checkpoint,
 };
 pub use cgroup_memory::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
@@ -109,7 +110,8 @@ pub use format::{
     encode_mempool_event_envelope,
 };
 pub use kv::{
-    BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
+    BoundedIoExecutor, BoundedReadSnapshot, BoundedRocksDbOpen, DEFAULT_MAX_READ_SNAPSHOT_LIFETIME,
+    ReadSnapshotTracker, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceGaugeInputs, SharedBlockCache,
     SharedSecondaryResources, StoreRole, build_block_based_table_factory,
     build_point_lookup_block_based_table_factory, is_missing_table_file_error,
@@ -153,3 +155,9 @@ pub use settled_supplement_segment::{
 };
 pub use store_error::ArtifactFamily;
 pub(crate) use store_error::StoreError;
+
+/// Returns cached point-read `RocksDB` options for serving and primary readers.
+#[must_use]
+pub fn cached_point_read_options() -> rust_rocksdb::ReadOptions {
+    canonical_store::settled_segments::store_access::cached_read_options()
+}

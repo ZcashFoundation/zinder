@@ -4378,6 +4378,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         })
         .err()
         .ok_or("a miskeyed replay must be rejected")?;
@@ -4419,6 +4420,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         })
         .err()
         .ok_or("a malformed replay key must be rejected")?;
@@ -4466,6 +4468,7 @@ mod tests {
             segment_cache: None,
             sealed_segments: None,
             sealed_raw_block_segments: None,
+            snapshot: None,
         })
         .err()
         .ok_or("a non-version-one replay must be rejected")?;

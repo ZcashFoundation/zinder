@@ -506,6 +506,12 @@ pub struct DisplacedFinalRootPage {
 trait DisplacedArchiveRead {
     fn archive_db(&self) -> &DB;
     fn archive_reorg_window_blocks(&self) -> u32;
+    fn archive_read_options(&self, options: ReadOptions) -> ReadOptions {
+        options
+    }
+    fn archive_check_snapshot_expired(&self) -> Result<(), CanonicalStoreError> {
+        Ok(())
+    }
 }
 
 impl DisplacedArchiveRead for RocksDbCanonicalStore {
@@ -530,9 +536,12 @@ impl DisplacedArchiveRead for RocksDbCanonicalSecondary {
 
 macro_rules! impl_displaced_archive_reads {
     ($store_type:ty) => {
+        impl_displaced_archive_reads!(pub, $store_type);
+    };
+    ($vis:vis, $store_type:ty) => {
         impl $store_type {
             /// Reads a bounded newest-first summary page without copying retained raw block bytes.
-            pub fn displaced_block_summary_page(
+            $vis fn displaced_block_summary_page(
                 &self,
                 after: Option<&DisplacedBlockCursor>,
                 limit: NonZeroU32,
@@ -541,7 +550,7 @@ macro_rules! impl_displaced_archive_reads {
             }
 
             /// Reads the newest archived occurrence of one stable block hash.
-            pub fn displaced_block_by_hash(
+            $vis fn displaced_block_by_hash(
                 &self,
                 block_hash: BlockHash,
             ) -> Result<Option<DisplacedBlock>, CanonicalStoreError> {
@@ -549,19 +558,19 @@ macro_rules! impl_displaced_archive_reads {
             }
 
             /// Returns the persisted number of archived displaced blocks.
-            pub fn displaced_block_count(&self) -> Result<u64, CanonicalStoreError> {
+            $vis fn displaced_block_count(&self) -> Result<u64, CanonicalStoreError> {
                 Ok(read_archive_state(self)?.map_or(0, |state| state.block_count))
             }
 
             /// Returns the event from which replacement archive coverage is guaranteed.
-            pub fn displaced_block_archive_coverage(
+            $vis fn displaced_block_archive_coverage(
                 &self,
             ) -> Result<Option<DisplacedBlockArchiveCoverage>, CanonicalStoreError> {
                 Ok(read_archive_state(self)?.map(|state| state.coverage))
             }
 
             /// Reads one bounded newest-first page of displaced blocks matching `root`.
-            pub fn search_displaced_final_note_commitment_roots_page(
+            $vis fn search_displaced_final_note_commitment_roots_page(
                 &self,
                 root: FinalNoteCommitmentRoot,
                 after: Option<&DisplacedRootCursor>,
@@ -573,8 +582,27 @@ macro_rules! impl_displaced_archive_reads {
     };
 }
 
+impl DisplacedArchiveRead for super::primary_reader::SnapshotBoundCanonicalRead<'_> {
+    fn archive_db(&self) -> &DB {
+        self.archive_db_ref()
+    }
+
+    fn archive_reorg_window_blocks(&self) -> u32 {
+        self.reorg_policy_blocks()
+    }
+
+    fn archive_read_options(&self, options: ReadOptions) -> ReadOptions {
+        super::reader::CanonicalServingRead::serving_read_options(self, options)
+    }
+
+    fn archive_check_snapshot_expired(&self) -> Result<(), CanonicalStoreError> {
+        super::reader::CanonicalServingRead::serving_context(self).check_snapshot_expired()
+    }
+}
+
 impl_displaced_archive_reads!(RocksDbCanonicalStore);
 impl_displaced_archive_reads!(RocksDbCanonicalSecondary);
+impl_displaced_archive_reads!(pub(super), super::primary_reader::SnapshotBoundCanonicalRead<'_>);
 
 struct ValidatedArchiveRecord<'a> {
     position: ArchivePosition,
@@ -629,6 +657,7 @@ fn read_displaced_page_entries<Entry>(
     let family = archive_family(store)?;
     let mut options = ReadOptions::default();
     options.fill_cache(false);
+    let options = store.archive_read_options(options);
     let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
     let mut context_cache = None;
     seek_displaced_page_start(store, after, &mut rows, &mut context_cache)?;
@@ -638,6 +667,7 @@ fn read_displaced_page_entries<Entry>(
     })?;
     let mut entries = Vec::with_capacity(requested_with_lookahead);
     while rows.valid() && entries.len() < requested_with_lookahead {
+        store.archive_check_snapshot_expired()?;
         let Some((key, encoded_record)) = rows.item() else {
             break;
         };
@@ -783,6 +813,7 @@ fn search_displaced_roots(
     let family = archive_family(store)?;
     let mut options = ReadOptions::default();
     options.fill_cache(false);
+    let options = store.archive_read_options(options);
     let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
     seek_root_index_start(&mut rows, query.root, query.after);
 
@@ -790,6 +821,7 @@ fn search_displaced_roots(
     let mut matches = Vec::with_capacity(lookahead.min(64));
     let mut rows_scanned = 0_usize;
     while rows.valid() && matches.len() < lookahead {
+        store.archive_check_snapshot_expired()?;
         let Some((key, encoded_val)) = rows.item() else {
             break;
         };
@@ -1419,22 +1451,36 @@ fn read_event_context_optional(
 /// block that was visible at the requested event. Later replacements may
 /// displace that replacement again, so choosing the newest archive row would
 /// reconstruct the wrong historical branch.
-pub(super) fn first_displaced_block_hash_after_event(
+pub(super) fn first_displaced_block_hash_after_event_opt(
     db: &rust_rocksdb::DB,
     event_sequence: u64,
     height: BlockHeight,
+    snapshot: Option<&dyn crate::kv::SnapshotReadContext>,
+    visible_event_sequence_limit: Option<u64>,
 ) -> Result<Option<BlockHash>, CanonicalStoreError> {
     let Some(first_later_sequence) = event_sequence.checked_add(1) else {
         return Ok(None);
     };
+    if visible_event_sequence_limit.is_some_and(|limit| first_later_sequence > limit) {
+        return Ok(None);
+    }
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(false);
+    let mut options = super::uncached_read_options();
+    if let Some(snap) = snapshot {
+        options = snap.bind_read_options(options);
+    }
     let mut contexts = db.raw_iterator_cf_opt(&family, options);
     contexts.seek(encode_event_context_key(first_later_sequence));
     while contexts.valid() {
+        if let Some(snap) = snapshot {
+            snap.check_expired()
+                .map_err(|elapsed| CanonicalStoreError::SnapshotExpired {
+                    max_lifetime: snap.max_lifetime(),
+                    elapsed,
+                })?;
+        }
         let Some((key, encoded)) = contexts.item() else {
             break;
         };
@@ -1447,14 +1493,19 @@ pub(super) fn first_displaced_block_hash_after_event(
             ));
         }
         let context_sequence = u64::from_be_bytes(read_array(key, 1)?);
+        if visible_event_sequence_limit.is_some_and(|limit| context_sequence > limit) {
+            break;
+        }
         let context = decode_event_context(encoded, context_sequence)?;
         if context.reverted_range.start <= height && height <= context.reverted_range.end {
             let mut first_position = [0; ORDER_KEY_LENGTH];
             first_position[0] = ORDER_KEY_TAG;
             first_position[1..9].copy_from_slice(&context_sequence.to_be_bytes());
             first_position[9..13].copy_from_slice(&height.value().to_be_bytes());
-            let mut row_options = ReadOptions::default();
-            row_options.fill_cache(false);
+            let mut row_options = super::uncached_read_options();
+            if let Some(snap) = snapshot {
+                row_options = snap.bind_read_options(row_options);
+            }
             let mut rows = db.raw_iterator_cf_opt(&family, row_options);
             rows.seek(first_position);
             let Some(key) = rows.key() else {
@@ -1535,6 +1586,7 @@ fn read_archive_state(
         let family = archive_family(store)?;
         let mut options = ReadOptions::default();
         options.fill_cache(false);
+        let options = store.archive_read_options(options);
         let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
         rows.seek_to_first();
         if rows.valid() {
@@ -1760,6 +1812,7 @@ fn read_exact_row(
     let family = archive_family(store)?;
     let mut options = ReadOptions::default();
     options.fill_cache(false);
+    let options = store.archive_read_options(options);
     store
         .archive_db()
         .get_cf_opt(&family, key, &options)

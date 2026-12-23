@@ -503,6 +503,22 @@ impl zinder_wallet_projection::WalletTransitionStore for SeamWalletTransitionSto
         let mut write_options = WriteOptions::default();
         write_options.set_sync(true);
         self.0.verified_undo_suffix_generation = None;
+        let old_tip = self.0.ready_evidence.source_position.tip;
+        let is_append = ready_evidence.source_position.tip.height > old_tip.height
+            && !rows
+                .block_hashes
+                .keys()
+                .any(|&height| height <= old_tip.height)
+            && !rows.reorg_undo.iter().any(|(&height, value)| {
+                height <= old_tip.height
+                    && (value.is_some() || height > ready_evidence.settled_tip.height)
+            });
+        let epoch_write_guard = self
+            .0
+            .primary_publication
+            .as_ref()
+            .map(|publication| publication.begin_epoch_write_with_retention(is_append))
+            .transpose()?;
         self.0
             .bounded_open
             .db
@@ -521,12 +537,21 @@ impl zinder_wallet_projection::WalletTransitionStore for SeamWalletTransitionSto
                 reason: "READY control differs after atomic wallet transition",
             });
         }
+        if let (Some(publication), Some(guard)) =
+            (self.0.primary_publication.clone(), epoch_write_guard)
+        {
+            if is_append {
+                publication.finish_epoch_append(guard, self.0.ready_evidence.clone());
+            } else {
+                publication.finish_epoch_reorg(guard, self.0.ready_evidence.clone());
+            }
+        }
         Ok(())
     }
 }
 
 impl RocksDbWalletStore {
-    const fn transition_store_view(&self) -> RocksDbTransitionStoreView<'_> {
+    fn transition_store_view(&self) -> RocksDbTransitionStoreView<'_> {
         RocksDbTransitionStoreView {
             bounded_open: &self.bounded_open,
         }
@@ -682,6 +707,7 @@ impl RocksDbWalletStore {
         );
         self.publish_planned_transition(
             transition,
+            rollback_range.is_none(),
             PlanningTime {
                 started: planning_started,
                 replay_read: replay_elapsed.get(),
@@ -849,6 +875,7 @@ impl RocksDbWalletStore {
         );
         self.publish_planned_transition(
             transition,
+            rollback_range.is_none(),
             PlanningTime {
                 started: planning_started,
                 replay_read: replay_elapsed.get(),
@@ -857,9 +884,14 @@ impl RocksDbWalletStore {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "atomic wallet transition commit keeps admission, seqlock publication, readback verification, and footprint accounting together"
+    )]
     fn publish_planned_transition<Cancel>(
         &mut self,
         planned: PlannedWalletTransition,
+        is_append: bool,
         planning: PlanningTime,
         cancelled_before_write: Cancel,
     ) -> Result<(), RocksDbWalletError>
@@ -910,6 +942,11 @@ impl RocksDbWalletStore {
         // transition reads the whole suffix again.
         self.verified_undo_suffix_generation = None;
         crash_point("wallet_projection.transition.before_atomic_write");
+        let epoch_write_guard = self
+            .primary_publication
+            .as_ref()
+            .map(|publication| publication.begin_epoch_write_with_retention(is_append))
+            .transpose()?;
         let write_started = Instant::now();
         self.bounded_open
             .db
@@ -932,6 +969,15 @@ impl RocksDbWalletStore {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "READY control differs after atomic wallet transition",
             });
+        }
+        if let (Some(publication), Some(guard)) =
+            (self.primary_publication.clone(), epoch_write_guard)
+        {
+            if is_append {
+                publication.finish_epoch_append(guard, self.ready_evidence.clone());
+            } else {
+                publication.finish_epoch_reorg(guard, self.ready_evidence.clone());
+            }
         }
         self.verified_undo_suffix_generation = Some(self.control.writer_generation);
         self.last_transition_footprint = Some(WalletTransitionFootprint {
@@ -3892,9 +3938,11 @@ mod tests {
         let block_hash_cache = crate::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(RocksDbWalletStore {
             ready_evidence: ready_evidence.clone(),
-            bounded_open,
+            io_mode: bounded_open.io_mode,
+            bounded_open: std::sync::Arc::new(bounded_open),
             control,
-            block_hash_cache,
+            block_hash_cache: std::sync::Arc::new(block_hash_cache),
+            primary_publication: None,
             verified_undo_suffix_generation: None,
             transition_sync_pending: false,
             last_transition_footprint: None,
@@ -5981,6 +6029,908 @@ mod tests {
         assert_eq!(
             cold.store.ready_evidence().utxo_summary,
             seam_wallet.ready_evidence().utxo_summary
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end retained wallet snapshot test covers append retention, deeper-fork reorg invalidation, and owner shutdown"
+    )]
+    fn wallet_primary_share_retains_pre_append_snapshot_and_clears_on_deeper_reorg()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(60),
+                16,
+            )?;
+        let epoch_0 = share.current_epoch();
+        let snap_0 = share.snapshot_at(epoch_0).ok_or("epoch_0 must resolve")?;
+
+        let lock_hash_1 = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        let lock_hash_2 = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x02]);
+        assert_eq!(snap_0.address_balance(lock_hash_1)?, 0);
+        assert_eq!(snap_0.address_balance(lock_hash_2)?, 0);
+
+        let mut accumulator_101 = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let tx_101 = TransactionId::from_bytes([0x41; 32]);
+        let block_101 = checkpointed_append_block(
+            &mut accumulator_101,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_output_transaction(
+                tx_101,
+                vec![
+                    TransparentOutputFact::script(0, 500, [0x76, 0x01]),
+                    TransparentOutputFact::script(1, 700, [0x76, 0x02]),
+                ],
+            )],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block_101,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            harness.checkpoint_tip,
+        )?;
+
+        assert_eq!(share.active_retained_snapshots(), 1);
+        assert_eq!(snap_0.address_balance(lock_hash_1)?, 0);
+        assert_eq!(
+            snap_0.find_unspent_output(TransparentOutPoint::new(tx_101, 0))?,
+            None
+        );
+        assert_eq!(share.current_snapshot().address_balance(lock_hash_1)?, 500);
+        assert_eq!(share.current_snapshot().address_balance(lock_hash_2)?, 700);
+        assert!(
+            share
+                .current_snapshot()
+                .find_unspent_output(TransparentOutPoint::new(tx_101, 0))?
+                .is_some()
+        );
+
+        // Append block 102 advancing settled_tip to 101 so the 2-block reorg
+        // suffix (102' + 103') fits within supported_reorg_depth = 2 while
+        // ending at a strictly higher tip height than block 102.
+        let tip_101 = BlockId::new(BlockHeight::new(101), BlockHash::from_bytes([0xa1; 32]));
+        let mut accumulator_102 = accumulator_101.clone();
+        let block_102 = checkpointed_append_block(
+            &mut accumulator_102,
+            102,
+            [0xa1; 32],
+            [0xa2; 32],
+            vec![coinbase_without_transparent_outputs([0xc2; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block_102,
+                Vec::new(),
+                tip_101,
+                UnixTimestampMillis::new(1_750_000_600_102),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            tip_101,
+        )?;
+        assert_eq!(share.active_retained_snapshots(), 2);
+
+        let mut accumulator_reorg = accumulator_101;
+        let block_102_reorg = checkpointed_append_block(
+            &mut accumulator_reorg,
+            102,
+            [0xa1; 32],
+            [0xb2; 32],
+            vec![coinbase_without_transparent_outputs([0xd2; 32])],
+        )?;
+        let block_103_reorg = checkpointed_append_block(
+            &mut accumulator_reorg,
+            103,
+            [0xb2; 32],
+            [0xb3; 32],
+            vec![coinbase_without_transparent_outputs([0xd3; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) =
+            harness.canonical_store.commit_live_replacement(
+                CanonicalLiveReplacement::new(
+                    harness.fence,
+                    vec![
+                        zinder_store::CanonicalReplacementBlock::new(block_102_reorg, Vec::new()),
+                        zinder_store::CanonicalReplacementBlock::new(block_103_reorg, Vec::new()),
+                    ],
+                    UnixTimestampMillis::new(1_750_000_600_103),
+                ),
+                &harness.activations,
+            )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            tip_101,
+        )?;
+
+        assert_eq!(share.active_retained_snapshots(), 0);
+        let Err(err) = snap_0.address_balance(lock_hash_1) else {
+            return Err("reorg must invalidate retained wallet snapshot".into());
+        };
+        assert!(matches!(err, RocksDbWalletError::ReaderInvalidated { .. }));
+        drop(snap_0);
+        drop(share);
+        drop(harness);
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_primary_share_expires_retained_snapshot_and_reports_mid_scan_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_nanos(1),
+                std::time::Duration::from_millis(20),
+                16,
+            )?;
+        let lock_hash_1 = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        let page_size = std::num::NonZeroU16::new(8).ok_or("nonzero")?;
+        let current = share.current_snapshot();
+
+        let Err(utxo_err) = current.address_unspent_outputs_page(lock_hash_1, None, page_size)
+        else {
+            return Err("zero-lifetime snapshot must expire".into());
+        };
+        assert!(matches!(
+            utxo_err,
+            RocksDbWalletError::SnapshotExpired { .. }
+        ));
+        let Err(tx_err) = current.address_transaction_history_page(lock_hash_1, None, page_size)
+        else {
+            return Err("zero-lifetime snapshot must expire".into());
+        };
+        assert!(matches!(tx_err, RocksDbWalletError::SnapshotExpired { .. }));
+        let Err(bal_err) = current.address_balances(&[lock_hash_1]) else {
+            return Err("zero-lifetime snapshot must expire".into());
+        };
+        assert!(matches!(
+            bal_err,
+            RocksDbWalletError::SnapshotExpired { .. }
+        ));
+
+        let epoch_0 = share.current_epoch();
+        let snap_0 = share.snapshot_at(epoch_0).ok_or("epoch_0 must resolve")?;
+        let mut accumulator_101 = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let tx_101 = TransactionId::from_bytes([0x41; 32]);
+        let block_101 = checkpointed_append_block(
+            &mut accumulator_101,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_output_transaction(
+                tx_101,
+                vec![TransparentOutputFact::script(0, 500, [0x76, 0x01])],
+            )],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block_101,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            harness.checkpoint_tip,
+        )?;
+
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        assert_eq!(share.active_retained_snapshots(), 0);
+        let Err(ttl_err) = snap_0.address_balance(lock_hash_1) else {
+            return Err("expired retained wallet snapshot must fail closed".into());
+        };
+        assert!(matches!(
+            ttl_err,
+            RocksDbWalletError::ReaderInvalidated { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_wallet_read_does_not_stall_concurrent_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication(std::time::Duration::from_secs(30))?;
+        let snap_0 = share.current_snapshot();
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let mut parent = [0xa0; 32];
+        let mut slow_handle = None;
+        for (n, h) in [(101_u32, 0xa1_u8), (102, 0xa2)] {
+            let block = checkpointed_append_block(
+                &mut acc,
+                n,
+                parent,
+                [h; 32],
+                vec![coinbase_without_transparent_outputs([h + 0x20; 32])],
+            )?;
+            parent = [h; 32];
+            (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+                CanonicalLiveAppend::new(
+                    harness.fence,
+                    block,
+                    Vec::new(),
+                    harness.checkpoint_tip,
+                    UnixTimestampMillis::new(1_750_000_600_000 + u64::from(n)),
+                ),
+                &harness.activations,
+            )?;
+            let started = std::time::Instant::now();
+            apply_both_and_assert_identical(
+                &mut harness.rocksdb_wallet,
+                &mut harness.seam_wallet,
+                &mut harness.secondary,
+                harness.checkpoint_tip,
+            )?;
+            if n == 102 {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_millis(800),
+                    "append 102 must not stall behind slow retained read (took {:?})",
+                    started.elapsed()
+                );
+            }
+            if n == 101 {
+                let snap = snap_0.clone();
+                let entered_w = std::sync::Arc::clone(&entered);
+                let release_w = std::sync::Arc::clone(&release);
+                slow_handle = Some(std::thread::spawn(move || {
+                    snap.with_bounded_snapshot(move |_, _| {
+                        entered_w.wait();
+                        release_w.wait();
+                        Ok(())
+                    })
+                }));
+                entered.wait();
+            }
+        }
+        release.wait();
+        let outcome = slow_handle
+            .ok_or("slow handle")?
+            .join()
+            .map_err(|_| "slow thread panicked")?;
+        assert!(
+            outcome.is_ok(),
+            "slow retained read should complete cleanly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_overlapping_read_still_records_superseded_deadline_and_releases_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(120),
+                16,
+            )?;
+        let snap_0 = share.current_snapshot();
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let mut parent = [0xa0; 32];
+        let mut settled_tip = harness.checkpoint_tip;
+        let mut worker_handle = None;
+        for (idx, h) in (101_u32..=104).enumerate() {
+            let tag = u8::try_from(0xa1 + idx)?;
+            let block = checkpointed_append_block(
+                &mut acc,
+                h,
+                parent,
+                [tag; 32],
+                vec![coinbase_without_transparent_outputs([tag + 0x20; 32])],
+            )?;
+            if idx > 0 {
+                settled_tip = BlockId::new(BlockHeight::new(h - 1), BlockHash::from_bytes(parent));
+            }
+            parent = [tag; 32];
+            (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+                CanonicalLiveAppend::new(
+                    harness.fence,
+                    block,
+                    Vec::new(),
+                    settled_tip,
+                    UnixTimestampMillis::new(1_750_000_600_000 + u64::from(h)),
+                ),
+                &harness.activations,
+            )?;
+            apply_both_and_assert_identical(
+                &mut harness.rocksdb_wallet,
+                &mut harness.seam_wallet,
+                &mut harness.secondary,
+                settled_tip,
+            )?;
+            if idx == 0 {
+                let entered_w = std::sync::Arc::clone(&entered);
+                let release_w = std::sync::Arc::clone(&release);
+                let snap = snap_0.clone();
+                worker_handle = Some(std::thread::spawn(move || {
+                    snap.with_bounded_snapshot(move |_, _| {
+                        entered_w.wait();
+                        release_w.wait();
+                        Ok(())
+                    })
+                }));
+                entered.wait();
+            }
+        }
+        // Release overlapping read while MarkSuperseded already ran on outer ring slots.
+        release.wait();
+        let _ = worker_handle
+            .ok_or("worker handle")?
+            .join()
+            .map_err(|_| "worker panicked")?;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(share.active_retained_snapshots(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_abandoned_write_releases_uncommitted_capture_and_rejects_foreign_epoch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(60),
+                16,
+            )?;
+        let mut other = start_seam_equivalence_harness()?;
+        let other_share = other
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(60),
+                16,
+            )?;
+        assert!(share.snapshot_at(other_share.current_epoch()).is_none());
+        assert!(
+            harness
+                .rocksdb_wallet
+                .enable_primary_publication_with_retention(
+                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(60),
+                    16,
+                )
+                .is_err()
+        );
+
+        let publication = harness
+            .rocksdb_wallet
+            .primary_publication()
+            .ok_or("wallet primary publication enabled")?
+            .clone();
+        let guard = publication.begin_epoch_write_with_retention(true)?;
+        // While the write guard is active (odd epoch_gen), reads fail closed immediately.
+        let lock_hash = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        assert!(matches!(
+            share.current_snapshot().address_balance(lock_hash),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        // Dropping the unfinished guard poisons and drops the uncommitted capture.
+        drop(guard);
+        assert!(publication.is_poisoned());
+        assert_eq!(share.active_retained_snapshots(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies both unmarked capture rejection and 64-slot queue saturation with barrier-held workers"
+    )]
+    fn wallet_unmarked_capture_and_queue_saturation_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication(std::time::Duration::from_secs(30))?;
+        let publication = harness
+            .rocksdb_wallet
+            .primary_publication()
+            .ok_or("publication")?
+            .clone();
+
+        // Unmarked capture (superseded_at == None) must refuse WithSnapshot.
+        publication.test_capture_without_supersede(42)?;
+        assert!(matches!(
+            publication.test_with_snapshot_cmd(42),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+
+        // Supersede epoch 0 so we can saturate all 4 workers + 64 queued jobs.
+        let snap_0 = share.current_snapshot();
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let block = checkpointed_append_block(
+            &mut acc,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_without_transparent_outputs([0xc1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            harness.checkpoint_tip,
+        )?;
+
+        let workers_entered = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let release_workers = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let snap = snap_0.clone();
+            let entered = std::sync::Arc::clone(&workers_entered);
+            let release = std::sync::Arc::clone(&release_workers);
+            handles.push(std::thread::spawn(move || {
+                snap.with_bounded_snapshot(move |_, _| {
+                    entered.wait();
+                    release.wait();
+                    Ok(())
+                })
+            }));
+        }
+        workers_entered.wait();
+
+        // Fill the 64-slot queue + overflow while all 4 workers are blocked at the barrier.
+        let rejected = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut queued = Vec::with_capacity(68);
+        for _ in 0..68 {
+            let snap = snap_0.clone();
+            let rejected = std::sync::Arc::clone(&rejected);
+            queued.push(std::thread::spawn(move || {
+                let res = snap.with_bounded_snapshot(|_, _| Ok(()));
+                if matches!(res, Err(RocksDbWalletError::ReaderInvalidated { .. })) {
+                    rejected.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rejected.load(std::sync::atomic::Ordering::Acquire) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let saw_saturated = rejected.load(std::sync::atomic::Ordering::Acquire) > 0;
+        release_workers.wait();
+        for h in handles {
+            let _ = h.join().map_err(|_| "worker panicked")?;
+        }
+        for h in queued {
+            h.join().map_err(|_| "queued job panicked")?;
+        }
+        assert!(
+            saw_saturated,
+            "queue saturation must return ReaderInvalidated"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_retained_worker_panic_recovers_and_owner_shuts_down_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication(std::time::Duration::from_secs(30))?;
+        let snap_0 = share.current_snapshot();
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let block = checkpointed_append_block(
+            &mut acc,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_without_transparent_outputs([0xc1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            harness.checkpoint_tip,
+        )?;
+        let err = snap_0.with_bounded_snapshot::<()>(|_, _| {
+            #[expect(clippy::panic, reason = "intentionally verifies worker panic recovery")]
+            {
+                panic!("synthetic retained worker panic");
+            }
+        });
+        assert!(matches!(
+            err,
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        let lock_hash = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        assert_eq!(snap_0.address_balance(lock_hash)?, 0);
+        drop(snap_0);
+        drop(share);
+        drop(harness);
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_from_canonical_primary_survives_append_and_tip_reorg()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .canonical_store
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(100),
+                64,
+            )?;
+        // Advance past retention window with an append before building.
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let mut acc_reorg = acc.clone();
+        let block_101 = checkpointed_append_block(
+            &mut acc,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_without_transparent_outputs([0xc1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block_101,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Now perform a tip reorg above settled_tip before calling primary build.
+        let block_101_reorg = checkpointed_append_block(
+            &mut acc_reorg,
+            101,
+            [0xa0; 32],
+            [0xb1; 32],
+            vec![coinbase_without_transparent_outputs([0xd1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) =
+            harness.canonical_store.commit_live_replacement(
+                CanonicalLiveReplacement::new(
+                    harness.fence,
+                    vec![zinder_store::CanonicalReplacementBlock::new(
+                        block_101_reorg,
+                        Vec::new(),
+                    )],
+                    UnixTimestampMillis::new(1_750_000_600_102),
+                ),
+                &harness.activations,
+            )?;
+        let dir = TempDir::new()?;
+        let outcome = crate::build_wallet_from_canonical_primary(
+            &share,
+            dir.path().join("wallet-primary-reorg"),
+            crate::RocksDbWalletBuildOptions::for_local_tests(),
+            || false,
+        )?;
+        assert_eq!(
+            outcome.store.ready_evidence().source_position.tip.hash,
+            BlockHash::from_bytes([0xb1; 32])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_from_canonical_primary_survives_mid_build_append_and_reorg()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .canonical_store
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(100),
+                64,
+            )?;
+        let initial_ready = share.current_snapshot().ready_evidence();
+        let initial = crate::build::PrimaryShareReplaySource {
+            share: &share,
+            checkpoint: initial_ready.sequence_checkpoint,
+            ready: initial_ready,
+        };
+        let dir = TempDir::new()?;
+        let build = crate::build::prepare_settled_build(
+            &initial,
+            &dir.path().join("wallet-mid-build"),
+            crate::RocksDbWalletBuildOptions::for_local_tests(),
+            &|| false,
+        )?;
+
+        // Mid-build append followed by sleeping past the 100ms retention window.
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let mut acc_reorg = acc.clone();
+        let block_101 = checkpointed_append_block(
+            &mut acc,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_without_transparent_outputs([0xc1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block_101,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Mid-build tip reorg above settled_tip (replaces block 101).
+        let block_101_reorg = checkpointed_append_block(
+            &mut acc_reorg,
+            101,
+            [0xa0; 32],
+            [0xb1; 32],
+            vec![coinbase_without_transparent_outputs([0xd1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) =
+            harness.canonical_store.commit_live_replacement(
+                CanonicalLiveReplacement::new(
+                    harness.fence,
+                    vec![zinder_store::CanonicalReplacementBlock::new(
+                        block_101_reorg,
+                        Vec::new(),
+                    )],
+                    UnixTimestampMillis::new(1_750_000_600_102),
+                ),
+                &harness.activations,
+            )?;
+
+        let refreshed_snap = crate::projection_load::verify_primary_settled_checkpoint_with_retry(
+            &share,
+            build.checkpoint,
+        )?;
+        let refreshed = crate::build::PrimaryShareReplaySource {
+            share: &share,
+            checkpoint: build.checkpoint,
+            ready: refreshed_snap.ready_evidence(),
+        };
+        let outcome = build.publish(&refreshed, &|| false)?;
+        assert_eq!(
+            outcome.store.ready_evidence().source_position.tip.hash,
+            BlockHash::from_bytes([0xb1; 32])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_abandoned_write_guard_poisons_reads_and_subsequent_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication(std::time::Duration::from_secs(30))?;
+        let publication = harness
+            .rocksdb_wallet
+            .primary_publication()
+            .ok_or("wallet primary publication enabled")?
+            .clone();
+        let guard = publication.begin_epoch_write_with_retention(true)?;
+        drop(guard);
+        assert!(publication.is_poisoned());
+        let lock_hash = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        assert!(matches!(
+            share.current_snapshot().address_balance(lock_hash),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        assert!(matches!(
+            publication.begin_epoch_write_with_retention(true),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        assert!(matches!(
+            publication.begin_epoch_write_with_retention(false),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers both replacement-clock TTL and 16-entry ring overflow eviction"
+    )]
+    fn wallet_replacement_clock_and_ring_overflow_eviction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_millis(250),
+                16,
+            )?;
+        let lock_hash = zinder_core::TransparentLockHash::of_script_pub_key(&[0x76, 0x01]);
+        let snap_0 = share.current_snapshot();
+        // Current epoch stays alive past epoch_retention.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(snap_0.address_balance(lock_hash)?, 0);
+
+        // Append starts replacement clock.
+        let mut acc = checkpoint_accumulator(&harness.activations, harness.fence)?;
+        let block = checkpointed_append_block(
+            &mut acc,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_without_transparent_outputs([0xc1; 32])],
+        )?;
+        (harness.canonical_store, harness.fence) = harness.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                harness.fence,
+                block,
+                Vec::new(),
+                harness.checkpoint_tip,
+                UnixTimestampMillis::new(1_750_000_600_101),
+            ),
+            &harness.activations,
+        )?;
+        apply_both_and_assert_identical(
+            &mut harness.rocksdb_wallet,
+            &mut harness.seam_wallet,
+            &mut harness.secondary,
+            harness.checkpoint_tip,
+        )?;
+        assert_eq!(snap_0.address_balance(lock_hash)?, 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(matches!(
+            snap_0.address_balance(lock_hash),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+
+        // Ring overflow eviction (16 retained epochs -> 17 appends evict oldest).
+        let mut ring_harness = start_seam_equivalence_harness()?;
+        let ring_share = ring_harness
+            .rocksdb_wallet
+            .enable_primary_publication_with_retention(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(60),
+                16,
+            )?;
+        let oldest = ring_share.current_snapshot();
+        let mut ring_acc = checkpoint_accumulator(&ring_harness.activations, ring_harness.fence)?;
+        let mut parent = [0xa0; 32];
+        let mut settled_tip = ring_harness.checkpoint_tip;
+        for i in 0_u32..17 {
+            let n = 101 + i;
+            let tag = u8::try_from(0xa1 + i)?;
+            let block_hash = [tag; 32];
+            let block = checkpointed_append_block(
+                &mut ring_acc,
+                n,
+                parent,
+                block_hash,
+                vec![coinbase_without_transparent_outputs(
+                    [tag.wrapping_add(0x20); 32],
+                )],
+            )?;
+            if i > 0 {
+                settled_tip = BlockId::new(BlockHeight::new(n - 1), BlockHash::from_bytes(parent));
+            }
+            parent = block_hash;
+            (ring_harness.canonical_store, ring_harness.fence) =
+                ring_harness.canonical_store.commit_live_append(
+                    CanonicalLiveAppend::new(
+                        ring_harness.fence,
+                        block,
+                        Vec::new(),
+                        settled_tip,
+                        UnixTimestampMillis::new(1_750_000_600_100 + u64::from(n)),
+                    ),
+                    &ring_harness.activations,
+                )?;
+            apply_both_and_assert_identical(
+                &mut ring_harness.rocksdb_wallet,
+                &mut ring_harness.seam_wallet,
+                &mut ring_harness.secondary,
+                settled_tip,
+            )?;
+        }
+        assert!(ring_share.active_retained_snapshots() <= 16);
+        assert!(matches!(
+            oldest.address_balance(lock_hash),
+            Err(RocksDbWalletError::ReaderInvalidated { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_from_canonical_primary_matches_secondary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut harness = start_seam_equivalence_harness()?;
+        let share = harness
+            .canonical_store
+            .enable_primary_publication(std::time::Duration::from_secs(30))?;
+        let dir = TempDir::new()?;
+        let options = crate::RocksDbWalletBuildOptions::for_local_tests();
+        let from_primary = crate::build_wallet_from_canonical_primary(
+            &share,
+            dir.path().join("wallet-primary"),
+            options,
+            || false,
+        )?;
+        let from_secondary = crate::build_wallet_from_canonical_secondary(
+            &mut harness.secondary,
+            dir.path().join("wallet-secondary"),
+            options,
+            || false,
+        )?;
+        assert_eq!(
+            from_primary.store.ready_evidence().projection_digest,
+            from_secondary.store.ready_evidence().projection_digest
+        );
+        assert_eq!(
+            from_primary.store.ready_evidence().source_sequence_digest,
+            from_secondary.store.ready_evidence().source_sequence_digest
+        );
+        assert_eq!(
+            from_primary.store.ready_evidence().row_counts,
+            from_secondary.store.ready_evidence().row_counts
+        );
+        assert_eq!(
+            from_primary.store.ready_evidence().utxo_summary,
+            from_secondary.store.ready_evidence().utxo_summary
         );
         Ok(())
     }
