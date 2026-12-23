@@ -1372,7 +1372,7 @@ impl SettledShieldedSegmentIndex {
     }
 
     /// Verifies and streams one sans-I/O [`ShieldedReadStep`] into `batcher`
-    /// (`8 KiB` opening / `32 KiB` subsequent batches, zero-copy for ascending
+    /// (`16 KiB` opening / `32 KiB` subsequent batches, zero-copy for ascending
     /// passthrough slabs and isolated large passthrough blocks).
     ///
     /// # Errors
@@ -2576,7 +2576,7 @@ mod tests {
     #[test]
     fn descending_and_opening_passthrough_rows_preserve_framing_and_zero_copy()
     -> Result<(), SettledShieldedSegmentError> {
-        let single = framed_payload(12_000, 0xC3);
+        let single = framed_payload(18_000, 0xC3);
         let (single_index, single_slab, single_alloc) =
             test_segment_index(std::slice::from_ref(&single));
         let single_ptr = single_slab.as_ptr();
@@ -2593,7 +2593,7 @@ mod tests {
         let selection = ShieldedProjectionSelection::new(true, true, true, false);
         let mut scratch = ShieldedReadScratch::default();
 
-        // Opening descending 12 KiB row passes through zero-copy.
+        // Opening descending 18 KiB row passes through zero-copy.
         let mut opening = EncodedBlockBatcher::new(true);
         single_index.verify_and_decode_shared_slab_into_batcher(
             ShieldedSlabDecodeRequest {
@@ -2613,7 +2613,7 @@ mod tests {
         assert_eq!(opening_frames.len(), 1);
         assert_eq!(opening_frames[0].as_bytes().as_ptr(), single_ptr);
 
-        // Steady-state descending 12 KiB row stays staged until 32 KiB rather
+        // Steady-state descending 18 KiB row stays staged until 32 KiB rather
         // than flushing early.
         let mut steady = EncodedBlockBatcher::new(false);
         single_index.verify_and_decode_shared_slab_into_batcher(
