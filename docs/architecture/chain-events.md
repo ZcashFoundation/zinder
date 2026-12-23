@@ -78,6 +78,8 @@ For a Settled stream, check for `zinder-chain-event-family: settled` in the init
 
 A payment service can miss a deposit if it finishes a scan and then subscribes to new events. A block might arrive between those two steps. Use `ChainIndex.ChainEventsResumePoint` to get the snapshot and the cursor together.
 
+A cursor works only with the store that issued it. If a load balancer sends you to servers with separate stores, keep the import, the subscription, and reconnects on one of them.
+
 1. Choose the [event family](#start-a-stream) you will follow. Look for `chain.events.resume_point_v1` in the server’s capabilities. In Rust, call `RemoteChainIndex::chain_events_resume_point`.
 2. Import through `through_block`, the visible or settled tip for that family. Pin the reads that accept a pin to `chain_view.chain_epoch`. For transparent addresses, [set these bounds](#read-addresses-at-a-resume-point). Save the result, `store_lineage_id`, and `resume_cursor` together.
 3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
@@ -124,10 +126,13 @@ If a pinned read fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, get a new resume poin
 and read every address again. A newer tip alone won't match your cursor.
 
 History requests don't accept a pin, so a server on another fork could answer.
-[Read every page](wallet-data-plane.md#transaction-history), then call
-`BlockIdBySelector` at the height of `through_block`, pinned to the visible tip
-in the page's header. If the hash differs from `through_block`, get a new resume
-point and start again.
+[Read every page](wallet-data-plane.md#transaction-history) and check its header:
+
+- If the visible tip is below `through_block`, read again from the first page. If
+  it stays below, get a new resume point and start again.
+- Otherwise, call `BlockIdBySelector` at the height of `through_block`, with
+  `at_visible_tip` set to that visible tip. If the hash differs from
+  `through_block`, get a new resume point and start again.
 
 ## Resume with a cursor
 
