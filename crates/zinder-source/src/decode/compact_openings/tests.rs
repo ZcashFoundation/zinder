@@ -148,3 +148,24 @@ fn an_uninterpreted_v7_bundle_is_refused() -> eyre::Result<()> {
     assert_eq!(open(&tx), Err(HistoryError::UnsupportedUpgrade));
     Ok(())
 }
+
+#[test]
+fn an_unknown_variant_of_a_known_v7_bundle_is_refused() -> eyre::Result<()> {
+    let tx = all_pools()?;
+    let missing = || eyre::eyre!("expected version 7");
+    let variant = BundleVariant::new(1).ok_or_else(missing)?;
+    let body = V7TransactionBodyBytes::from_parts(
+        Vec::new(),
+        vec![V7EffectBundleBytes::Opaque(
+            OpaqueEffectBundleBytes::from_parts(
+                BundleId::new(BundleType::IRONWOOD, variant),
+                vec![1, 2, 3],
+            )?,
+        )],
+        Vec::new(),
+    )?;
+    let branch = tx.raw_consensus_branch_id().ok_or_else(missing)?;
+    let tx = TransactionBytes::from_v7_parts(branch, tx.expiry_height(), body)?;
+    assert_eq!(open(&tx), Err(HistoryError::UnsupportedUpgrade));
+    Ok(())
+}
