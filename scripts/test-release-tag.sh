@@ -39,10 +39,40 @@ validation_output="$(bash "$validator" "v${workspace_version}")"
 grep -Fqx "version=${workspace_version}" <<< "$validation_output" \
   || fail "validator did not emit the workspace version"
 
-expected_stable=true
-[[ "$workspace_version" != *-* ]] || expected_stable=false
-grep -Fqx "stable=${expected_stable}" <<< "$validation_output" \
-  || fail "validator emitted the wrong stable-release classification"
+stub_directory="$(mktemp -d)"
+trap 'rm -rf "$stub_directory"' EXIT
+cat > "$stub_directory/cargo" <<'EOF'
+#!/usr/bin/env bash
+cat "${0%/*}/metadata.json"
+EOF
+chmod +x "$stub_directory/cargo"
+while read -r candidate expected; do
+  printf '%s\n' "${workspace_metadata//"$workspace_version"/"$candidate"}" \
+    > "$stub_directory/metadata.json"
+  candidate_output="$(PATH="$stub_directory:$PATH" bash "$validator" "v${candidate}")" \
+    || fail "validator rejected v${candidate}"
+  grep -Fqx "recommended=${expected}" <<< "$candidate_output" \
+    || fail "v${candidate} must have recommended=${expected}"
+done <<'EOF'
+0.45.0 false
+0.45.0-rc.1 false
+1.0.0-beta.1 true
+1.0.0 true
+1.0.1-rc.1 false
+1.1.0-beta.1 false
+1.1.0 true
+2.0.0-beta.1 false
+EOF
+
+mapfile -t version_pins < <(
+  grep -HoE 'zinder:v[0-9][^[:space:]]*|DEPLOY_VERSION=v[^[:space:]]*' \
+    "$repository_root"/deploy/kubernetes/*.yaml "$repository_root"/deploy/profiles/*/deploy.env
+)
+[[ ${#version_pins[@]} -gt 0 ]] || fail "deployment examples pin no Zinder version"
+for version_pin in "${version_pins[@]}"; do
+  [[ "${version_pin##*[:=]}" == "v${workspace_version}" ]] \
+    || fail "${version_pin#"$repository_root"/} must use v${workspace_version}"
+done
 
 base_version="${workspace_version%%-*}"
 IFS=. read -r major minor patch <<< "$base_version"
@@ -122,6 +152,6 @@ crate_publication_job="$(
 )"
 [[ -n "$crate_publication_job" ]] \
   || fail "release workflow has no SDK publication job"
-if grep -Fq 'needs.validate.outputs.stable' <<< "$crate_publication_job"; then
-  fail "SDK publication is incorrectly restricted to stable tags"
+if grep -Fq 'needs.validate.outputs.recommended' <<< "$crate_publication_job"; then
+  fail "SDK publication is incorrectly restricted to recommended releases"
 fi

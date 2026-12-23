@@ -80,8 +80,11 @@ the release claiming precision it does not have for native libraries.
    bundle. Verification binds each signature to the repository, the release
    workflow, the tag, and the commit.
 8. **Published releases are immutable.** The workflow fails if the published
-   GitHub Release is not immutable. The stable `latest` and `latest-portable`
-   tags move only after every artifact passes verification.
+   GitHub Release is not immutable. The `latest` and `latest-portable` tags
+   move only after every artifact passes verification. They follow stable
+   releases from 1.0.0 onward. Until 1.0.0 ships, they follow the `1.0.0`
+   prereleases, because 0.x releases were alpha builds whose indexes cannot
+   be upgraded. GitHub's latest release follows the same rule.
 9. **The release image holds only `bin/zinder`.**
    `ghcr.io/zcashfoundation/zinder` runs on a digest-pinned
    `gcr.io/distroless/cc-debian12:nonroot` base (`USER 10001:10001`,

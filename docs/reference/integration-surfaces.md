@@ -87,11 +87,9 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add zinder-client@1.0.0-beta.0
+   cargo add zinder-client@1.0.0-beta.1
    cargo add tokio --features macros,rt-multi-thread
    ```
-
-   Keep the version in the command. Without it, Cargo skips pre-releases and installs 0.44.0, which can't connect to the public servers.
 
 2. Replace `src/main.rs` with this program.
 

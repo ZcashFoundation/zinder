@@ -22,7 +22,7 @@ Every first-party crate and service shares one product version, the root
 | GitHub Release | All of the above files, `SHA256SUMS`, and its signature `SHA256SUMS.sigstore.json` |
 
 The tag must be `v` followed by the workspace version. A prerelease adds a
-SemVer suffix, such as `v0.28.0-rc.1`. Build metadata (`+...`) is rejected,
+SemVer suffix, such as `v1.0.0-beta.1`. Build metadata (`+...`) is rejected,
 because an OCI image tag cannot carry it. The workflow reserves a trailing
 `-portable` for OCI tags. For example, the Git tag `v1.2.3-rc.1` produces
 image tags `v1.2.3-rc.1` and `v1.2.3-rc.1-portable`. A Git tag such as
@@ -171,7 +171,7 @@ package or dependency graph runs the full packaging, node, and Darkside checks.
 
    For a prerelease, set `next_version` to the chosen tag, including the
    suffix. When continuing a series or publishing its stable version, set
-   it explicitly. After `v1.0.0-beta.0`, for example, use `v1.0.0-beta.1`
+   it explicitly. After `v1.0.0-beta.1`, for example, use `v1.0.0-beta.2`
    for the next beta or `v1.0.0` for the stable release. On a candidate,
    `changie next auto` counts the retained changes again. The
    preparation script checks the stable version against all changes since
@@ -180,6 +180,8 @@ package or dependency graph runs the full packaging, node, and Darkside checks.
 2. Set `[workspace.package].version` in `Cargo.toml` to that version without
    the `v`. Update every versioned first-party path dependency in the root,
    `zinder-proto`, and `zinder-client` manifests, including `zinder-segments`.
+   Use the new tag in `deploy/kubernetes/` and `deploy/profiles/` too.
+   `scripts/test-release-tag.sh` fails if these versions differ.
 
 3. Batch the fragments into `CHANGELOG.md` and check the result:
 
@@ -217,7 +219,7 @@ package or dependency graph runs the full packaging, node, and Darkside checks.
 ### Write the operator notes
 
 Start with what someone can do after upgrading or the failure they will
-stop seeing. The [first 1.0 beta](https://github.com/ZcashFoundation/zinder/releases/tag/v1.0.0-beta.0)
+stop seeing. The [1.0.0-beta.1 release](https://github.com/ZcashFoundation/zinder/releases/tag/v1.0.0-beta.1)
 shows the format for a large release. Use only the sections that help a
 reader decide what to do.
 
@@ -225,9 +227,10 @@ reader decide what to do.
   and upgrade guide with the last release. For a series of candidates, cover
   the path from the previous stable release and call out what changed since
   the last candidate. Resolve conflicting instructions from earlier PRs.
-  For a prerelease, give the exact image tag and explain that `latest` stays
-  on the stable version. Link to documentation at the release tag. Only
-  include deadlines, node versions, or resource estimates you can verify.
+  For a prerelease, give the exact image tag and say whether
+  [`latest` moves](#tag-and-approve). Link to documentation at the release
+  tag. Only include deadlines, node versions, or resource estimates you can
+  verify.
 - **Answer the restart question.** If the same advice applies to everyone,
   one paragraph starting with `**Upgrade**` can be enough. Verify storage,
   configuration, node versions, and clients before recommending a restart.
@@ -339,7 +342,7 @@ usable while their artifacts are available.
    git fetch origin main
    release_commit="$(git rev-parse origin/main)"
    git log -1 --oneline "$release_commit"
-   tag=v0.28.0
+   tag=vX.Y.Z
    git tag -a "$tag" -m "$tag" "$release_commit"
    git push origin "$tag"
    ```
@@ -401,7 +404,9 @@ usable while their artifacts are available.
    All four checks must pass before signing `SHA256SUMS`. After publication,
    the workflow verifies the immutable release and then each asset in
    turn. Only then can it move `latest` and `latest-portable`
-   to the corresponding verified indexes for a stable release.
+   to the corresponding verified indexes. Stable releases from 1.0.0 onward
+   and `1.0.0` prereleases move these tags and become GitHub's latest release.
+   Other prereleases leave both unchanged.
 
 The workflow publishes one tag at a time and has no manual trigger. For a
 build-only smoke test that publishes nothing, run the `build-images` workflow
@@ -464,14 +469,14 @@ The distroless `zinder` image has no shell, so `docker run ... sh` fails. Inspec
 the image from outside, and invoke `zinder` commands directly:
 
 ```console
-image=ghcr.io/zcashfoundation/zinder:v0.28.0
+image=ghcr.io/zcashfoundation/zinder:v1.0.0-beta.1
 docker pull "$image"
 docker image inspect "$image" --format '{{.Config.User}}'
 docker image inspect "$image" --format '{{json .Config.Labels}}' | jq
 docker run --rm "$image" --version
 ```
 
-The image runs as `10001:10001`, and `--version` prints `zinder 0.28.0`.
+The image runs as `10001:10001`, and `--version` prints `zinder 1.0.0-beta.1`.
 
 Every image carries these OCI labels:
 
@@ -508,7 +513,7 @@ tags from the same commit.
 | Exact and commit image tags do not converge in GHCR | Inspect both tags in GHCR before you retry. Do not bypass the topology check. |
 | Image SBOM evidence reports an unexpected runtime package | Regenerate the SBOM from the exact child digest and compare it with `deploy/release-images.json`. The distroless image must report only `bin/zinder` copied from the archive. Do not widen the allowed package set. |
 | A prerelease published crates or images but no GitHub Release | Leave the tag and artifacts as they are. Merge the fix and publish the next release candidate. |
-| Only `promote stable image tags` failed | Rerun that job. It checks the verified manifests before moving `latest` and `latest-portable`. |
+| Only `promote latest image tags` failed | Rerun that job. It checks the verified manifests before moving `latest` and `latest-portable`. |
 
 Never move a release tag or rebuild it from another commit. A published
 GitHub Release is immutable, and the workflow refuses to change it.

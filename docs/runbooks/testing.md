@@ -1133,17 +1133,8 @@ python3 scripts/test-check-formats.py
 python3 scripts/check-formats.py --base origin/main
 ```
 
-While the workspace version is `0.x` on both base and head with no `v1*` Git
-tag (before `1.0.0-beta.0`), `v1` baselines may be finalized in place without
-bumping to `v2`: changing `canonical`, `postgres`, `store-headers`,
-`state-bundle`, `recovery-archive`, or `edge-snapshot` requires a
-`canonical-rebuild` release fragment, and changing `wallet`, `postgres-wallet`,
-`views`, or `view:*` requires a `projection-rebuild` fragment naming the
-projection.
-
-Once `1.x` preparation begins or any `v1*` tag exists, the `v1` baseline
-freezes permanently. Any change to a pinned vector then fails until its format
-version increments by 1 alongside the preserved previous version, plus a
+The `v1` baseline is frozen. Any change to a pinned vector fails until its
+format version increments by 1 alongside the preserved previous version, plus a
 forward migration step (for `canonical` and `postgres`), a `projection-rebuild`
 release fragment naming the projection (for `wallet`, `postgres-wallet`,
 `views`, and `view:*`), or `"upgrade": "rebuild"` in `formats.lock` (for
