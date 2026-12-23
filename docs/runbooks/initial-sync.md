@@ -16,7 +16,7 @@ Zinder first builds its chain index, then any additional stores your preset need
 
 ## Before you start
 
-- [Check your archive node](deploying.md#check-your-node) and wait for it to sync.
+- [Check your archive node](deploying.md#check-your-node) and wait for it to sync. If you [start Zebra and Zinder together](deploying.md#personal-node-compose), Zinder follows Zebra as it syncs.
 - For a new RocksDB index, [size the host](deploying.md#what-you-need) and choose unused paths for `storage.path` and `wallet.path`. Let Zinder create the directories. The projector treats even an empty directory as an existing wallet store.
 - On PostgreSQL, [prepare the bucket, initialize the schema, and grant access](shared-index.md#prepare-the-stores) before starting the writer.
 - [Choose your preset](deploying.md#choose-a-profile), full block retention, and [wallet verification settings](deploying.md#wallet-verification) before starting.

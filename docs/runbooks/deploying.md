@@ -45,13 +45,71 @@ Check [how far your node can follow Mainnet](upgrading-the-node.md#check-mainnet
 
 ## Run a personal wallet server
 
-Both options use `light-wallet` on Mainnet. Allow at least [45 GB for Zinder](#mainnet-disk) in addition to the space for an archive node.
+Both options use the `light-wallet` preset. On Mainnet, allow at least [45 GB for Zinder](#mainnet-disk) in addition to the space for an archive node.
 
 ### Start Zebra and Zinder together
 
-The personal Compose file starts an archive Zebra node and a wallet server on the same machine. For existing volumes, [back up the node](upgrading-the-node.md#before-you-start) and [check the Zinder store](upgrading-zinder.md) before upgrading.
+Each release includes a Compose file that starts an archive Zebra node and a wallet server on the same machine. It pins both images by digest, so you don’t need a checkout or a build. You need Docker Compose, `curl`, and OpenSSL. Zebra can use up to 4 GiB of memory and Zinder up to 8 GiB.
 
-For a new installation, run these commands from the repository root with Docker Compose and OpenSSL installed. Generate the RPC password once and keep it outside the checkout. Compose mounts the password as a secret in Zebra and gives Zinder the same password for HTTP Basic authentication.
+If you already have volumes from this setup, [back up the node](upgrading-the-node.md#before-you-start) and [check the Zinder store](upgrading-zinder.md) before upgrading.
+
+1. **Download the file and check it.** The last command must print `zinder-personal-compose.yaml: OK`. On macOS, use `shasum -a 256` in place of `sha256sum`.
+
+   ```bash
+   mkdir -p "$HOME/zinder-personal"
+   cd "$HOME/zinder-personal"
+   release=https://github.com/ZcashFoundation/zinder/releases/download/v1.0.0-beta.1
+   curl -fsSL -O "$release/zinder-personal-compose.yaml" -O "$release/SHA256SUMS"
+   sha256sum --check --ignore-missing SHA256SUMS
+   ```
+
+   To confirm that the release workflow signed `SHA256SUMS`, [verify it with Cosign](deploying-on-a-vm.md#run-the-release-binary-without-docker).
+
+   On x86-64 CPUs without the [optimized CPU features](#private-or-standard-mainnet-vm), use `zinder-personal-compose-portable.yaml` instead, here and in every command below.
+
+2. **Set the RPC password.** Zebra and Zinder share this value, the only required setting. Compose reads it from `.env` each time you run a command in this directory.
+
+   ```bash
+   [ -e .env ] || (umask 077 && echo "ZINDER_NODE__AUTH__PASSWORD=$(openssl rand -hex 32)" > .env)
+   ```
+
+3. **Start both services.** For Testnet, [choose the network](#run-the-personal-server-on-testnet) first.
+
+   ```bash
+   docker compose -f zinder-personal-compose.yaml up -d
+   ```
+
+4. **Check that it is syncing.** Both services should show `healthy` within about a minute.
+
+   ```bash
+   docker compose -f zinder-personal-compose.yaml ps
+   curl -i http://127.0.0.1:9108/readyz
+   ```
+
+   `/readyz` usually returns HTTP 503 during the first sync. Run it again and look for a higher `current_height`.
+
+   HTTP 200 alone isn’t enough here. Zinder can report `ready` when it catches up with Zebra, even if Zebra is still syncing. Connect a wallet once `/readyz` returns HTTP 200 and `current_height` is close to `served_visible_tip_height` on the public [Mainnet](https://lwd.zfnd.org/status) or [Testnet](https://testnet.lwd.zfnd.org/status) server.
+
+To follow the logs, run `docker compose -f zinder-personal-compose.yaml logs -f`. To stop both services and keep their data, run `docker compose -f zinder-personal-compose.yaml down`. To change the password, edit `.env` and run `docker compose -f zinder-personal-compose.yaml up -d --force-recreate`.
+
+<a id="run-the-personal-server-on-testnet"></a>
+
+#### Run it on Testnet
+
+Repeat steps 1 and 2 in a new directory, such as `$HOME/zinder-personal-testnet`. Before you start the services, add both network settings to `.env`.
+
+```bash
+cat >> .env <<'EOF'
+ZEBRA_NETWORK__NETWORK=Testnet
+ZINDER_NETWORK__NAME=zcash-testnet
+EOF
+```
+
+Then continue with step 3. `/readyz` should report `"network":"zcash-testnet"`. Testnet gets its own containers and volumes, but this file uses ports `9067` and `9108` on either network. Stop one network before starting the other.
+
+#### Build it from a checkout
+
+To run unreleased code, use the Compose file in the repository. Run these commands from the repository root. They use the same volumes as the release file, so stop that one first.
 
 ```bash
 mkdir -p "$HOME/.config/zinder"
@@ -66,7 +124,7 @@ docker build -f deploy/Dockerfile --target zinder -t "$DEPLOY_IMAGE" .
 docker compose -f deploy/personal/compose.yaml up -d
 ```
 
-On the first start, Zebra also needs to sync the chain. Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [check readiness](#check-when-wallets-can-connect). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down`.
+Follow both services with `docker compose -f deploy/personal/compose.yaml logs -f`, then [check readiness](#check-when-wallets-can-connect). To stop both services and keep their data, run `docker compose -f deploy/personal/compose.yaml down`.
 
 In a new shell, load the same password and image settings before running Compose commands. Ordinary container restarts reuse the configured credentials. To rotate the password, update the file, reload the variable, and recreate both containers with `up -d --force-recreate`.
 
@@ -95,7 +153,7 @@ curl -i http://127.0.0.1:9108/readyz
 ```
 
 - **HTTP 503** is expected during [initial sync](initial-sync.md). Leave the writer running so it keeps the unfinished build. If progress stops, check the [startup phase and role status](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index) and compare the reported heights with the node’s tip.
-- **HTTP 200** with `status` set to `ready` means you can [check the network](../reference/integration-surfaces.md#lightwalletd-clients) and connect a local wallet to `127.0.0.1:9067` without TLS.
+- **HTTP 200** with `status` set to `ready`, from a node that has finished syncing, means you can [check the network](../reference/integration-surfaces.md#lightwalletd-clients) and connect a local wallet to `127.0.0.1:9067` without TLS.
 
 Both ports listen on this computer only. To serve another device, [set up TLS](exposing-over-tls.md) on the wallet port. Keep the operations port private.
 
@@ -111,7 +169,7 @@ Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, includin
 
 | You want to | Start here |
 | --- | --- |
-| Run a wallet server on the same computer as your node | [Personal wallet server](#personal-node-compose) |
+| Run a wallet server and its node on one computer | [Personal wallet server](#personal-node-compose) |
 | Use an existing Zebra or Zakura node | [Testnet with Docker Compose](#quickstart-with-docker-compose) or [a Linux VM with systemd](deploying-on-a-vm.md) |
 | Run one container with a persistent disk | [Single-volume container](deploying-single-volume.md) or [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
 | Run on Linux or Apple Silicon without Docker | [Standalone binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
@@ -224,7 +282,7 @@ Compose also exposes these internal/observability ports:
 
 ## Testnet Docker Compose quickstart
 
-Use this path to connect Zinder to an **existing, synced Testnet node**. You need Docker Engine with Compose v2, Git, `curl`, and `grpcurl`. To try the API alone, [query the public server](../reference/public-endpoints.md#read-the-latest-block-on-testnet).
+Use this path to connect Zinder to an **existing, synced Testnet node**. If you don’t have one, [start Zebra and Zinder together on Testnet](#run-the-personal-server-on-testnet). You need Docker Engine with Compose v2, Git, `curl`, and `grpcurl`. To try the API alone, [query the public server](../reference/public-endpoints.md#read-the-latest-block-on-testnet).
 
 1. **Check the node and network.** Verify that the node follows [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8) and that your Zinder release can decode its blocks. A node can report a tip on the wrong fork.
 
