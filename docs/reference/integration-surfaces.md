@@ -87,7 +87,7 @@ Read the chain tip on public Testnet with Rust 1.100 or later.
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add zinder-client@1.0.0-beta.1
+   cargo add zinder-client
    cargo add tokio --features macros,rt-multi-thread
    ```
 
