@@ -78,7 +78,7 @@ zally-storage = {{ path = "{source}/crates/zally-storage" }}
 tokio = {{ version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }}
 tokio-stream = "0.1"
 serde_json = "1.0"
-zcash_protocol = {{ version = "=0.11.0", features = ["local-consensus"] }}
+zcash_protocol = {{ version = "0.12", features = ["local-consensus"] }}
 """)
     copy_harness(harness, build_dir / "src/main.rs")
     lockfile = build_dir / "Cargo.lock"
