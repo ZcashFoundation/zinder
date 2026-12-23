@@ -56,9 +56,9 @@ use crate::block_range::{
     BlockRangeStreamLimit, BlockRangeStreamSlot, CHUNK_YIELD_EVERY,
     DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, EncodedRangeReadPermit, FirstChunkHold,
     LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES, LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
-    LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES, LOCAL_RESIDENT_STEADY_QUANTUM_BYTES, LocalReadLane,
-    MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING, RangeBlock, RangeReadBackend, StreamItemEndsStream,
-    classify_local_read_lane,
+    LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES, LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES,
+    LOCAL_RESIDENT_YIELD_QUANTUM_BYTES, LocalReadLane, MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING,
+    RangeBlock, RangeReadBackend, StreamItemEndsStream, classify_local_read_lane,
 };
 use crate::compact_block_messages::{CompactBlockShape, ironwood_active_at_or_below};
 use crate::encoded_range::{EncodedFrameRangeRead, EncodedRangeRead};
@@ -1312,6 +1312,7 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     } else {
         None
     };
+    let opened_resident = cached.is_some();
     let (first_messages, later_chunks) =
         if let Some((first_chunk, (read_at, blocks, read_duration))) = cached {
             let mut timings = ChunkTimings {
@@ -1352,7 +1353,7 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             conversion,
             (later_chunks, continuity, lane),
             first_messages,
-            (limit, stream_slot.clone()),
+            (limit, stream_slot.clone(), opened_resident),
         );
         return Ok(stream_slot.hold_for_stream(Box::pin(pull_stream)));
     }
@@ -1931,12 +1932,12 @@ type ColdReadFuture<Message> =
 
 /// Pull-driven stateful stream for local canonical encoded block ranges.
 ///
-/// Serves resident `RWF_NOWAIT` chunks inline at a `32 KiB` steady quantum
-/// without spawning a producer task or allocating an `mpsc` channel. Falls
-/// back lazily to at most one spawned cold blocking read sized for sequential
-/// disk I/O (`512 KiB` to `1 MiB`), decoupled from the `32 KiB` per-poll
-/// transport yield budget. Caps consecutive inline resident chunks when cold
-/// blocking reads are waiting so warm bursts cannot starve cold streams.
+/// Serves resident `RWF_NOWAIT` chunks inline up to `256 KiB` without spawning
+/// a producer task or allocating an `mpsc` channel, while yielding every
+/// `32 KiB` emitted for reactor fairness. Falls back lazily to at most one
+/// spawned cold blocking read sized for sequential disk I/O (`512 KiB` to
+/// `1 MiB`). Caps consecutive inline resident chunks when cold blocking reads
+/// are waiting so warm bursts cannot starve cold streams.
 struct PullRangeStream<Reads: CompactBlockReads, Source: RangeSource<Reads>>
 where
     Result<Source::Message, Status>: StreamItemEndsStream,
@@ -1967,7 +1968,7 @@ where
         conversion: Source,
         (chunks, continuity, lane): (BlockRangeChunks, BlockRangeContinuity, LocalReadLane),
         first_messages: ChunkMessages<Source::Message>,
-        (limit, slot): (BlockRangeStreamLimit, BlockRangeStreamSlot),
+        (limit, slot, opened_resident): (BlockRangeStreamLimit, BlockRangeStreamSlot, bool),
     ) -> Self {
         Self {
             reads,
@@ -1981,7 +1982,7 @@ where
             cancel_notify: Arc::new(Notify::new()),
             limit,
             slot: Some(slot),
-            consecutive_resident_chunks: 1,
+            consecutive_resident_chunks: usize::from(opened_resident),
             polled_since_yield: 0,
             emitted_bytes_since_yield: 0,
             done: false,
@@ -1990,7 +1991,7 @@ where
 
     fn poll_budget_exhausted(&self) -> bool {
         self.polled_since_yield > 0
-            && (self.emitted_bytes_since_yield >= LOCAL_RESIDENT_STEADY_QUANTUM_BYTES
+            && (self.emitted_bytes_since_yield >= LOCAL_RESIDENT_YIELD_QUANTUM_BYTES
                 || self.polled_since_yield >= CHUNK_YIELD_EVERY)
     }
 
@@ -2210,7 +2211,7 @@ where
                     &this.reads,
                     &this.conversion,
                     (chunk, this.chunks, this.continuity),
-                    LOCAL_RESIDENT_STEADY_QUANTUM_BYTES,
+                    LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES,
                 )
             {
                 match hit {
@@ -4314,7 +4315,7 @@ mod tests {
 
             let mut stream = super::stream_range(
                 &reads,
-                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(12)),
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(20)),
                 false,
                 limit.open().await?,
                 source,
@@ -4336,15 +4337,19 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(heights, (1..=12).collect::<Vec<_>>());
+            assert_eq!(heights, (1..=20).collect::<Vec<_>>());
             assert_eq!(reads.cold_calls.load(Ordering::Acquire), 0);
-            assert!(yields > 0, "stream must yield between 32 KiB quanta");
+            assert!(
+                yields >= 8,
+                "stream must yield between 32 KiB per-poll budgets, got {yields}"
+            );
+            assert_eq!(reads.resident_calls.load(Ordering::Acquire), 2);
             assert!(
                 reads
                     .resident_budgets
                     .lock()
                     .iter()
-                    .all(|&budget| budget == super::LOCAL_RESIDENT_STEADY_QUANTUM_BYTES)
+                    .all(|&budget| budget == super::LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES)
             );
             assert!(!limit.has_no_free_slots());
 
@@ -4374,13 +4379,14 @@ mod tests {
         )
         .await?;
 
-        // Opening resident chunk serves heights 1 and 2; height 3 misses into
-        // one cold read with the decoupled 512 KiB-1 MiB physical budget.
+        // Opening resident chunk (`256 KiB`) serves heights 1 through 16;
+        // height 17 misses into one cold read with the decoupled 512 KiB-1 MiB
+        // physical budget.
         let started = reads.cold_started.notified();
         tokio::pin!(started);
         started.as_mut().enable();
         let mut opening = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..40 {
             match std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await {
                 Poll::Ready(Some(Ok((h, _)))) => opening.push(h),
                 Poll::Ready(Some(Err(status))) => return Err(status),
@@ -4392,7 +4398,7 @@ mod tests {
                 Poll::Ready(None) => break,
             }
         }
-        assert_eq!(opening, vec![1, 2]);
+        assert_eq!(opening, (1..=16).collect::<Vec<_>>());
         tokio::time::timeout(Duration::from_secs(1), started)
             .await
             .map_err(|_| Status::deadline_exceeded("cold read did not start"))?;
@@ -4434,11 +4440,37 @@ mod tests {
         let source = PullStreamTestSource {
             limit: limit.clone(),
         };
-        let _cold_guard = limit.enter_cold_read();
+        let uncontended_yields = {
+            let reads = test_pull_reads(12);
+            let source = PullStreamTestSource {
+                limit: limit.clone(),
+            };
+            let mut stream = super::stream_range(
+                &reads,
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(48)),
+                false,
+                limit.open().await?,
+                source,
+            )
+            .await?;
+            let mut yields = 0_usize;
+            let mut count = 0_usize;
+            while count < 48 {
+                match std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await {
+                    Poll::Ready(Some(Ok(_))) => count += 1,
+                    Poll::Ready(Some(Err(status))) => return Err(status),
+                    Poll::Pending => yields += 1,
+                    Poll::Ready(None) => break,
+                }
+            }
+            assert_eq!(count, 48);
+            yields
+        };
 
+        let _cold_guard = limit.enter_cold_read();
         let mut stream = super::stream_range(
             &reads,
-            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(20)),
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(48)),
             false,
             limit.open().await?,
             source,
@@ -4449,7 +4481,7 @@ mod tests {
         // many explicit fairness yields PullRangeStream triggers.
         let mut yields = 0_usize;
         let mut count = 0_usize;
-        while count < 20 {
+        while count < 48 {
             match std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await {
                 Poll::Ready(Some(Ok(_))) => count += 1,
                 Poll::Ready(Some(Err(status))) => return Err(status),
@@ -4457,10 +4489,10 @@ mod tests {
                 Poll::Ready(None) => break,
             }
         }
-        assert_eq!(count, 20);
+        assert_eq!(count, 48);
         assert!(
-            yields >= 10,
-            "expected extra fairness yields while a cold reader is waiting, got {yields}"
+            yields >= uncontended_yields + 2,
+            "expected extra fairness yields while a cold reader is waiting (contended {yields}, uncontended {uncontended_yields})"
         );
         Ok(())
     }

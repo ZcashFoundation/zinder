@@ -90,31 +90,40 @@ pub(crate) const LOCAL_BLOCK_RANGE_CHUNK_MAX_BYTES: usize = 1024 * 1024;
 /// requests complete in a single read without excessive IOPS.
 pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
-/// Steady-state byte quantum for pull-driven inline `RWF_NOWAIT` resident
-/// reads and per-poll transport yields on local canonical encoded-range
-/// streams.
+/// Per-poll emitted-byte yield budget for pull-driven local canonical
+/// encoded-range streams.
 ///
-/// Keeping resident reads and per-poll transport yields at `32 KiB` prevents
-/// eager multi-hundred-kilobyte buffering under high concurrency (`c=256`) and
-/// lets short streams finish promptly while cold blocking reads keep their
-/// larger sequential physical I/O budget (`512 KiB` to `1 MiB`).
-pub(crate) const LOCAL_RESIDENT_STEADY_QUANTUM_BYTES: usize = 32 * 1024;
+/// Yielding every `32 KiB` emitted keeps concurrent resident streams fair on
+/// the reactor without restricting the size of the underlying `RWF_NOWAIT`
+/// `preadv2` read.
+pub(crate) const LOCAL_RESIDENT_YIELD_QUANTUM_BYTES: usize = 32 * 1024;
+
+/// Byte ceiling for follow-up inline `RWF_NOWAIT` resident reads on local
+/// canonical encoded-range streams.
+///
+/// Matches `MAX_RESIDENT_REVERIFY_PAYLOAD_BYTES` (`256 KiB`) so non-verity
+/// ext4 reads stay inline while amortizing `preadv2` syscalls and keeping
+/// `EncodedBlockBatcher` packing full steady frames without eager `1 MiB`
+/// producer buffering.
+pub(crate) const LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
 /// Byte ceiling for the opening inline `RWF_NOWAIT` resident probe of a local
 /// canonical encoded-range stream.
 ///
-/// Sparse 100-block requests (~11 KiB) still complete in one read, while dense
-/// concurrent opens avoid materializing `256 KiB` before sending the first
-/// frame. Opening frame sizing (`EncodedBlockBatcher::FIRST_BATCH_BYTES`) is
-/// still applied by the batcher.
-pub(crate) const LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES: usize = 32 * 1024;
+/// Sparse 100-block requests (~11 KiB) still complete in one read, and dense
+/// concurrent opens match [`LOCAL_RESIDENT_READ_CHUNK_MAX_BYTES`] (`256 KiB`)
+/// to avoid excessive `preadv2` syscalls and short trailing frames. Opening
+/// frame sizing (`EncodedBlockBatcher::FIRST_BATCH_BYTES`) is still applied by
+/// the batcher.
+pub(crate) const LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES: usize = 256 * 1024;
 
 /// Maximum consecutive inline `RWF_NOWAIT` resident chunks a pull-driven
 /// stream reads before yielding once while cold blocking reads are waiting.
 ///
-/// Keeps warm resident bursts from starving cold streams under constrained
-/// memory (`4G` Hyperdisk).
-pub(crate) const MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING: usize = 4;
+/// With `256 KiB` resident read chunks (up to eight `32 KiB` per-poll yields),
+/// yielding once per chunk keeps warm resident bursts from starving cold
+/// streams under constrained memory (`4G` Hyperdisk).
+pub(crate) const MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING: usize = 1;
 
 /// Storage backend characteristics that govern block-range chunk sizing and
 /// concurrent encoded-range read scheduling.
