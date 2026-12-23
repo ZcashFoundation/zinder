@@ -530,6 +530,96 @@ class RecoveryImport(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(recovery_actions(path, RELEASE))
 
+    def _lost_reply_receipt(self, *, with_identical_retry=False):
+        result = base("accepted_send_reply_lost")
+        outbound = result["scenario"]["outbound"]
+        outbound["pending"] = {"node_mempool": True, "payer": False, "payee": True}
+        raw_sha = token("accepted-raw-tx")
+        retries = []
+        if with_identical_retry:
+            retries.append({
+                "attempt": 2, "raw_sha256": raw_sha, "raw_len": 1200,
+                "upstream_error_code": -27, "upstream_accepted": False,
+                "identical_bytes_replay": True, "second_payment": False,
+            })
+        result["scenario"]["lost_reply"] = {
+            "outcome": "reconciled",
+            "payer_send_errored": True,
+            "journal_reconciled": True,
+            "second_payment_initiated_by_harness": False,
+            "distinct_second_payment_observed": False,
+            "adapter": {
+                "fault_fired": True,
+                "fault": {
+                    "attempt": 1, "raw_sha256": raw_sha, "raw_len": 1200,
+                    "upstream_error_code": 0, "downstream_aborted": True,
+                    "abort_code": "UNAVAILABLE",
+                },
+                "send_attempt_count": 1 + len(retries),
+                "wallet_retry_count": len(retries),
+                "wallet_retries": retries,
+                "identical_bytes_replays": len(retries),
+                "distinct_second_payments": 0,
+                "methods": {"SendTransaction": 1 + len(retries)},
+            },
+            "node_observation": {
+                "observed": True, "in_mempool": True,
+                "tx_fingerprint": outbound["tx_fingerprint"],
+                "raw_sha256": raw_sha, "matches_adapter_fingerprint": True,
+            },
+        }
+        result["assertions"] = dict.fromkeys((
+            "armed_send_reply_fault_fired", "upstream_send_accepted_before_abort",
+            "node_independently_observed_accepted_tx", "no_second_payment_initiated",
+            "no_distinct_second_payment_sent", "journal_reconciled_original_intent",
+            "canonical_block_and_hash_verified", "exactly_once_credit", "exactly_once_debit",
+            "fee_reconciles", "received_funds_spendable", "persisted_across_wallet_restart",
+        ), True)
+        return result
+
+    def test_accepted_send_reply_lost_projects_both_wallets_and_records_retries(self):
+        receipt = self._lost_reply_receipt(with_identical_retry=True)
+        path = self.write("accepted_send_reply_lost", receipt)
+        rows = list(recovery_actions(path, RELEASE))
+        self.assertEqual([r["id"] for r in rows], [
+            "payment-recovery-accepted_send_reply_lost-zingo",
+            "payment-recovery-accepted_send_reply_lost-zallet",
+        ])
+        for r in rows:
+            self.assertEqual(r["assertions"]["armed-send-reply-fault-fired"], "pass")
+            self.assertEqual(r["assertions"]["wallet-identical-bytes-retry-observed"], "pass")
+
+    def test_accepted_send_reply_lost_rejects_unfired_fault_or_second_payment(self):
+        unfired = self._lost_reply_receipt()
+        unfired["scenario"]["lost_reply"]["adapter"]["fault_fired"] = False
+        path = self.write("unfired", unfired)
+        with self.assertRaisesRegex(ValueError, "never fired"):
+            list(recovery_actions(path, RELEASE))
+
+        second_payment = self._lost_reply_receipt(with_identical_retry=True)
+        second_payment["scenario"]["lost_reply"]["adapter"]["distinct_second_payments"] = 1
+        path = self.write("second", second_payment)
+        with self.assertRaisesRegex(ValueError, "distinct second payment"):
+            list(recovery_actions(path, RELEASE))
+
+    def test_accepted_send_reply_lost_preserves_historical_comparisons_and_marks_incompatible(self):
+        baseline_rows = self.rows("disconnect") + list(
+            recovery_actions(self.write("lost-base", self._lost_reply_receipt()), RELEASE)
+        )
+        candidate_lost = self._lost_reply_receipt()
+        candidate_lost["fixture"]["configuration_sha256"] = token("different-config")
+        candidate_rows = self.rows("disconnect") + list(
+            recovery_actions(self.write("lost-cand", candidate_lost), RELEASE)
+        )
+        baseline = {"release": RELEASE, "inventory": {"lightwalletd": [], "native-wallet-query": []},
+                    "scenarios": baseline_rows}
+        candidate = {"release": RELEASE, "inventory": {"lightwalletd": [], "native-wallet-query": []},
+                     "scenarios": candidate_rows}
+        changes = cov.compare(baseline, candidate, prefixes=("payment-recovery-",))
+        self.assertTrue(any("payment-recovery-accepted_send_reply_lost-zingo: incomparable fixture" in c
+                            for c in changes))
+        self.assertFalse(any("payment-recovery-disconnect-" in c for c in changes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1039,5 +1039,226 @@ class CampaignSupervision(unittest.TestCase):
         self.assertEqual(stopped, [signal.SIGINT])
 
 
+class _FakeAbort(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _FakeContext:
+    def abort(self, code, message):
+        raise _FakeAbort(code, message)
+
+
+class _FakeSendPb:
+    class RawTransaction:
+        def __init__(self, data):
+            self.data = data
+
+        @classmethod
+        def FromString(cls, raw):
+            return cls(raw)
+
+    class SendResponse:
+        def __init__(self, error_code, error_message=""):
+            self.errorCode = error_code
+            self.errorMessage = error_message
+
+        @classmethod
+        def FromString(cls, raw):
+            payload = json.loads(raw.decode())
+            return cls(payload["errorCode"], payload.get("errorMessage", ""))
+
+
+class _FakeUpstream:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def call(self, method, request):
+        self.calls.append((method, request))
+        if method == "SendTransaction":
+            return iter((self.responses.pop(0),))
+        return iter((b"read-ok",))
+
+
+class AcceptedSendReplyLost(unittest.TestCase):
+    def _send_resp(self, code, msg=""):
+        return json.dumps({"errorCode": code, "errorMessage": msg}).encode()
+
+    def test_adapter_drops_accepted_send_reply_and_records_private_fingerprint(self):
+        tx_bytes = b"\x04\x00\x00\x80signed-tx-payload"
+        upstream = _FakeUpstream([self._send_resp(0)])
+        adapter = M["SendReplyDropAdapter"](
+            upstream, armed=True, pb=_FakeSendPb, unavailable_code="UNAVAILABLE",
+        )
+        with self.assertRaises(_FakeAbort) as raised:
+            list(adapter.handle("SendTransaction", tx_bytes, _FakeContext()))
+        self.assertEqual(raised.exception.code, "UNAVAILABLE")
+        self.assertEqual(raised.exception.message, M["LOST_REPLY_MARKER"])
+        self.assertEqual(len(upstream.calls), 1)
+        summary = adapter.summary()
+        self.assertTrue(summary["fault_fired"])
+        self.assertEqual(summary["fault"]["upstream_error_code"], 0)
+        self.assertTrue(summary["fault"]["downstream_aborted"])
+        self.assertEqual(summary["fault"]["raw_len"], len(tx_bytes))
+        self.assertNotIn(tx_bytes.hex(), json.dumps(summary))
+        self.assertNotIn("signed-tx-payload", json.dumps(summary))
+
+    def test_adapter_does_not_fire_on_failed_upstream_submission(self):
+        tx_bytes = b"rejected-tx"
+        upstream = _FakeUpstream([self._send_resp(-26, "tx-rejected")])
+        adapter = M["SendReplyDropAdapter"](
+            upstream, armed=True, pb=_FakeSendPb, unavailable_code="UNAVAILABLE",
+        )
+        delivered = list(adapter.handle("SendTransaction", tx_bytes, _FakeContext()))
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(json.loads(delivered[0].decode())["errorCode"], -26)
+        self.assertFalse(adapter.fault_fired)
+        self.assertTrue(adapter.armed)
+        with self.assertRaisesRegex(ValueError, "never fired"):
+            adapter.require_fault_fired()
+
+    def test_adapter_subsequent_requests_distinguish_replay_from_second_payment(self):
+        first_tx = b"original-signed-tx"
+        second_tx = b"distinct-second-payment"
+        upstream = _FakeUpstream([
+            self._send_resp(0),
+            self._send_resp(-27, "already in mempool"),
+            self._send_resp(0),
+        ])
+        adapter = M["SendReplyDropAdapter"](
+            upstream, armed=True, pb=_FakeSendPb, unavailable_code="UNAVAILABLE",
+        )
+        # Non-send read passes through untouched.
+        self.assertEqual(list(adapter.handle("GetLatestBlock", b"", _FakeContext())), [b"read-ok"])
+        with self.assertRaises(_FakeAbort):
+            list(adapter.handle("SendTransaction", first_tx, _FakeContext()))
+        # Subsequent identical-byte replay passes through and is recorded as replay.
+        replay_resp = list(adapter.handle("SendTransaction", first_tx, _FakeContext()))
+        self.assertEqual(json.loads(replay_resp[0].decode())["errorCode"], -27)
+        # Subsequent distinct signed bytes are recorded as a second payment.
+        second_resp = list(adapter.handle("SendTransaction", second_tx, _FakeContext()))
+        self.assertEqual(json.loads(second_resp[0].decode())["errorCode"], 0)
+
+        summary = adapter.summary()
+        self.assertEqual(summary["send_attempt_count"], 3)
+        self.assertEqual(summary["wallet_retry_count"], 2)
+        self.assertEqual(summary["identical_bytes_replays"], 1)
+        self.assertEqual(summary["distinct_second_payments"], 1)
+        self.assertTrue(summary["wallet_retries"][0]["identical_bytes_replay"])
+        self.assertFalse(summary["wallet_retries"][0]["second_payment"])
+        self.assertFalse(summary["wallet_retries"][1]["identical_bytes_replay"])
+        self.assertTrue(summary["wallet_retries"][1]["second_payment"])
+
+    def test_lost_reply_scenario_fails_if_fault_never_fires(self):
+        with tempfile.TemporaryDirectory() as folder:
+            private = Path(folder)
+            fixture = private / "fixture.json"
+            fixture.write_text("{}")
+            args = argparse.Namespace(output=private / "out", zingo=fixture, zallet_backend=fixture,
+                                      port_base=50200, revision="a" * 40, wait_seconds=5,
+                                      images=fixture, bin_dir=private)
+            recovery = M["Recovery"]("accepted_send_reply_lost", args)
+            recovery.private = private
+            recovery.ready = {"lightwalletd": "http://127.0.0.1:50267"}
+            recovery.journal = M["Journal"](private / "run.json", {"case": "accepted_send_reply_lost"})
+            recovery.payee = "uregtest1payee"
+            recovery.zingo = Mock()
+            recovery.zingo.send.side_effect = RuntimeError("local wallet failure before SendTransaction")
+            recovery.zallet = Mock()
+            recovery.trip = Mock()
+            adapter = M["SendReplyDropAdapter"](
+                _FakeUpstream([]), armed=False, pb=_FakeSendPb, unavailable_code="UNAVAILABLE",
+            )
+            fake_server = Mock()
+            fake_channel = Mock()
+            with (patch.object(recovery, "start"),
+                  patch.object(recovery, "prepare_wallets"),
+                  patch.object(recovery, "fund"),
+                  patch.object(recovery, "balances", return_value={}),
+                  patch.dict(GLOBALS, serve_payer_adapter=Mock(
+                      return_value=(adapter, fake_server, "http://127.0.0.1:50291", fake_channel)))):
+                with self.assertRaisesRegex(ValueError, "never fired"):
+                    recovery.run_accepted_send_reply_lost()
+
+    def test_lost_reply_scenario_reconciles_journal_without_second_payment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            private = Path(folder)
+            fixture = private / "fixture.json"
+            fixture.write_text("{}")
+            args = argparse.Namespace(output=private / "out", zingo=fixture, zallet_backend=fixture,
+                                      port_base=50200, revision="a" * 40, wait_seconds=5,
+                                      images=fixture, bin_dir=private)
+            recovery = M["Recovery"]("accepted_send_reply_lost", args)
+            recovery.private = private
+            recovery.ready = {"lightwalletd": "http://127.0.0.1:50267"}
+            recovery.journal = M["Journal"](private / "run.json", {"case": "accepted_send_reply_lost"})
+            recovery.payer = "uregtest1payer"
+            recovery.payee = "uregtest1payee"
+            tx_bytes = b"accepted-tx-bytes"
+            tx_sha = M["sha256"](tx_bytes).hexdigest()
+            upstream = _FakeUpstream([self._send_resp(0)])
+            adapter = M["SendReplyDropAdapter"](
+                upstream, armed=False, pb=_FakeSendPb, unavailable_code="UNAVAILABLE",
+            )
+
+            def fake_send(_addr, _amt, _memo):
+                list(adapter.handle("SendTransaction", tx_bytes, _FakeContext()))
+
+            confirmed_zingo = balance(89_990_000, [row(TXID, height=210, amount=M["OUTBOUND"], fee=10_000)],
+                                      height=220, spendable=89_990_000)
+            confirmed_zallet = balance(M["OUTBOUND"],
+                                       [row(TXID, height=210, amount=M["OUTBOUND"], fee=0,
+                                            memos=(M["MEMO_OUTBOUND"],))],
+                                       height=220, spendable=M["OUTBOUND"])
+            recovery.zingo = Mock()
+            recovery.zingo.send.side_effect = fake_send
+            recovery.zingo.snapshot.side_effect = [
+                balance(100_000_000, [], height=209),  # pending check (payer lost reply)
+                confirmed_zingo,  # reconcile_both
+                confirmed_zingo,  # wait_confirmed
+            ]
+            recovery.zallet = Mock()
+            recovery.zallet.snapshot.side_effect = [
+                balance(0, [row(TXID, height=None, pending=True, amount=M["OUTBOUND"],
+                                memos=(M["MEMO_OUTBOUND"],))], height=209),  # pending check
+                confirmed_zallet,  # reconcile_both
+                confirmed_zallet,  # wait_confirmed
+                confirmed_zallet,  # wait_spendable
+            ]
+            recovery.trip = Mock()
+            recovery.rpc = Mock(side_effect=lambda method, *p: [TXID] if method == "getrawmempool" else None)
+            before_bal = {"zingo": balance(100_000_000, [], height=209), "zallet": balance(0, [], height=209)}
+            after_bal = {"zingo": confirmed_zingo, "zallet": confirmed_zallet}
+            with (patch.object(recovery, "start"),
+                  patch.object(recovery, "prepare_wallets"),
+                  patch.object(recovery, "fund"),
+                  patch.object(recovery, "balances", side_effect=[before_bal, after_bal, after_bal]),
+                  patch.object(recovery, "raw_digest", return_value=tx_sha),
+                  patch.object(recovery, "canonical",
+                               return_value={"height": 210, "block_hash": HASH_A, "confirmations": 10}),
+                  patch.object(recovery, "wait_tip",
+                               return_value={"height": 219, "hash": HASH_B,
+                                             "surfaces": {"lightwalletd": {"height": 219, "hash": HASH_B},
+                                                          "native": {"height": 219, "hash": HASH_B}}}),
+                  patch.object(recovery, "settle_return", return_value={"tx_fingerprint": OTHER}),
+                  patch.object(recovery, "persist", return_value={"zingo_total_zat": 93_965_000}),
+                  patch.dict(GLOBALS, serve_payer_adapter=Mock(
+                      return_value=(adapter, Mock(), "http://127.0.0.1:50291", Mock())))):
+                recovery.run_accepted_send_reply_lost()
+
+            self.assertEqual(recovery.zingo.send.call_count, 1)
+            self.assertEqual(recovery.receipt["status"], "passed")
+            lost = recovery.receipt["scenario"]["lost_reply"]
+            self.assertEqual(lost["outcome"], "reconciled")
+            self.assertTrue(lost["payer_send_errored"])
+            self.assertTrue(lost["journal_reconciled"])
+            self.assertFalse(lost["second_payment_initiated_by_harness"])
+            self.assertFalse(lost["distinct_second_payment_observed"])
+            self.assertTrue(recovery.journal.data["operations"]["outbound"]["recovered_from_wallets"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ Use these cases to check whether Zingo CLI and an independently keyed Zallet wal
 | --- | --- | --- |
 | `disconnect` | Close Zallet and leave Zingo uninvoked while ten blocks are mined. | Both wallets had observed the pending transaction. After reopening, each records one confirmation at its canonical mining height. |
 | `rollback` | Invalidate the block containing the transfer and extend a competing branch. If necessary, submit the original signed bytes to the fixture node again. | Both wallets follow the replacement branch, agree on where the payment was remined, and record it once. The receipt distinguishes automatic readmission from explicit rebroadcast. |
+| `accepted_send_reply_lost` | Place a test-only loopback gRPC adapter on the payer's route. For one armed `SendTransaction`, forward once, confirm upstream `errorCode = 0`, record a private SHA-256 fingerprint, and abort the downstream reply before delivery. | The control node observes the accepted bytes independently. The harness preserves the original intent in `Journal.once`, never initiates a second payment, records any wallet retry separately (distinguishing identical-byte replay from a distinct second payment), and reconciles one economic transfer across both wallets. |
 | [Running daemon loses its connection](transport-payment.md) | Stop the private relay between the running Zallet process and its native endpoint. | The same process reconnects and recovers the confirmed amount, memo, and spendable funds. |
 
 ## Run both recovery cases
@@ -19,7 +20,16 @@ Prepare the [wallet executables, Python descriptors, and isolated fixture inputs
   --zingo "$zingo" --zallet-backend "$zallet_backend"
 ```
 
-To repeat one case, replace `campaign` with `disconnect` or `rollback`, supply one `--port-base`, and choose a new output directory. The runner retains a receipt for each case and a campaign summary.
+To repeat one case, replace `campaign` with `disconnect`, `rollback`, or `accepted_send_reply_lost`, supply one `--port-base`, and choose a new output directory. The runner retains a receipt for each case and a campaign summary.
+
+```bash
+"$wallet_python" -B scripts/wallet-clients/payment-recovery.py accepted_send_reply_lost \
+  --output "$evidence/accepted-send-reply-lost" --port-base 50200 \
+  --images "$fixture_images" --bin-dir "$release_bin_dir" --revision "$release_sha" \
+  --zingo "$zingo" --zallet-backend "$zallet_backend"
+```
+
+All payment recovery cases use `deploy/zebra/regtest-nu6-at-one.toml` because the pinned Zingo CLI disables NU7; do not label these receipts NU8. If the armed `SendTransaction` reply-drop fault never fires, `accepted_send_reply_lost` fails closed. If wallet reconciliation stays ambiguous or a wallet remains stuck despite correct server responses, the case records an `unknown` or `wallet_limitation` outcome and stops without initiating a second payment.
 
 Fixture startup has a 600-second deadline and teardown has a 180-second deadline. If either expires, the runner stops the operator and its Compose subprocesses before continuing cleanup. When rollback requires a node restart, each Docker lookup used to rebuild the relay has a 10-second timeout. The operator verifies the relay’s owner and waits up to five seconds after each shutdown signal. If Zallet fails to shut down, the runner verifies the daemon’s identity, sends it SIGTERM, and escalates to SIGKILL if it is still running. The case records a failure and finishes wallet cleanup before removing the fixture.
 

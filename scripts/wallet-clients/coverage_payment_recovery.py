@@ -45,6 +45,13 @@ RECEIPT_ASSERTIONS = {
         "transfer_mined_and_canonical_while_route_down",
         "zallet_process_alive_and_identical_through_outage",
     },
+    "accepted_send_reply_lost": {
+        "armed_send_reply_fault_fired", "upstream_send_accepted_before_abort",
+        "node_independently_observed_accepted_tx", "no_second_payment_initiated",
+        "no_distinct_second_payment_sent", "journal_reconciled_original_intent",
+        "canonical_block_and_hash_verified", "exactly_once_credit", "exactly_once_debit",
+        "fee_reconciles", "received_funds_spendable", "persisted_across_wallet_restart",
+    },
 }
 SHARED = {
     "canonical-block-and-hash-verified": "pass",
@@ -141,13 +148,20 @@ def ledger(result):
             and type(funding["spendable_after_zat"]) is int and funding["spendable_after_zat"] > 0,
             "missing Regtest funding")
     token(funding["tx_fingerprint"], "funding transaction")
+    case = result["case"]
     for name, leg in (("outbound", outbound), ("return", returned)):
         token(leg["tx_fingerprint"], f"{name} transaction")
         token(leg["block_hash"], f"{name} block")
         require(type(leg["mined_height"]) is int and leg["mined_height"] > 0, f"{name}: invalid height")
-        require(set(leg["pending"]) == {"node_mempool", "payee", "payer"}
-                and all(value is True for value in leg["pending"].values()),
-                f"{name}: missing pre-mining observation")
+        if case == "accepted_send_reply_lost" and name == "outbound":
+            require(set(leg["pending"]) == {"node_mempool", "payee", "payer"}
+                    and leg["pending"]["node_mempool"] is True
+                    and all(type(value) is bool for value in leg["pending"].values()),
+                    f"{name}: missing independent node mempool observation")
+        else:
+            require(set(leg["pending"]) == {"node_mempool", "payee", "payer"}
+                    and all(value is True for value in leg["pending"].values()),
+                    f"{name}: missing pre-mining observation")
         surface = leg["surfaces"]
         require(surface["height"] >= leg["mined_height"] and SHA256.fullmatch(surface["hash"])
                 and set(surface["surfaces"]) == {"lightwalletd", "native"}
@@ -366,6 +380,43 @@ def transport_evidence(result, outbound):
     return observation
 
 
+def lost_reply_evidence(result, outbound):
+    lost = result["scenario"]["lost_reply"]
+    require(lost.get("outcome") == "reconciled", "lost-reply case did not reconcile")
+    require(lost.get("journal_reconciled") is True, "lost-reply original intent was not reconciled")
+    require(lost.get("second_payment_initiated_by_harness") is False,
+            "harness initiated a second payment")
+    require(lost.get("distinct_second_payment_observed") is False,
+            "distinct second payment was observed")
+    adapter = lost["adapter"]
+    require(adapter.get("fault_fired") is True, "armed SendTransaction reply-drop fault never fired")
+    fault = adapter["fault"]
+    require(isinstance(fault, dict) and fault.get("upstream_error_code") == 0
+            and fault.get("downstream_aborted") is True,
+            "adapter did not prove upstream acceptance before downstream abort")
+    token(fault.get("raw_sha256"), "lost-reply adapter fingerprint")
+    retries = adapter.get("wallet_retries")
+    require(isinstance(retries, list) and adapter.get("wallet_retry_count") == len(retries),
+            "invalid wallet retry record")
+    require(adapter.get("distinct_second_payments") == 0,
+            "wallet sent a distinct second payment")
+    for retry in retries:
+        token(retry.get("raw_sha256"), "wallet retry fingerprint")
+        require(retry.get("identical_bytes_replay") is True
+                and retry.get("second_payment") is False
+                and retry["raw_sha256"] == fault["raw_sha256"],
+                "wallet retry did not replay identical signed bytes")
+    require(adapter.get("identical_bytes_replays") == len(retries),
+            "identical-byte replay count disagrees with wallet retries")
+    node_obs = lost["node_observation"]
+    require(node_obs.get("observed") is True
+            and node_obs.get("matches_adapter_fingerprint") is True
+            and node_obs.get("raw_sha256") == fault["raw_sha256"]
+            and node_obs.get("tx_fingerprint") == outbound["tx_fingerprint"],
+            "independent node observation does not match the accepted transfer")
+    return adapter
+
+
 def expected_assertions(result, case, remine=None):
     require(set(result["assertions"]) == expected_names(case, remine)
             and all(value is True for value in result["assertions"].values()),
@@ -490,5 +541,19 @@ def recovery_actions(path, release):
                        "during a pending payment", assertions, accounting)
         observed["evidence"]["local_status_rpc_during_outage"] = status_observation
         yield observed
+    elif case == "accepted_send_reply_lost":
+        adapter = lost_reply_evidence(result, outbound)
+        checks = expected_assertions(result, case)
+        retry_status = "pass" if adapter["wallet_retry_count"] > 0 else "unexercised"
+        for role in ("zingo", "zallet"):
+            assertions = dict(SHARED, **checks)
+            assertions.update({
+                "wallet-identical-bytes-retry-observed": retry_status,
+                "native-route-outage": "unexercised",
+            })
+            action = ("Reconcile an accepted SendTransaction whose reply was lost before delivery "
+                      "without initiating a second payment" if role == "zingo" else
+                      "Confirm and spend an incoming payment whose sender lost the SendTransaction reply")
+            yield row(result, receipt_sha, case, role, action, assertions, accounting)
     else:
         raise ValueError(f"unsupported recovery case {case!r}")
