@@ -1,0 +1,7 @@
+kind: changed
+body: Batch cold mined-transaction JSON-RPC fetches using `BatchRequestBuilder` and `Box<RawValue>` with 64 KiB decoded-size offload, recursive batch splitting, and non-array response fallback. Coalesce same-block lookups when eight or more transaction IDs share a block, deduplicate concurrent misses via batch single-flight lookup, and batch continuation reads in `NodeAddressHistory`.
+time: 2026-12-23T10:18:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1561"

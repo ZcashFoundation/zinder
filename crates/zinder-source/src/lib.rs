@@ -104,6 +104,7 @@ pub use zebra_indexer_mempool::{
     ZebraIndexerMempoolSource, ZebraIndexerMempoolSourceOptions, ZebraIndexerSourceTarget,
 };
 pub use zebra_json_rpc::{
-    DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, PostQuantumSupportAnswer, UpstreamTransactionLookup,
-    ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+    DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, MAX_MINED_TRANSACTION_BATCH_SIZE,
+    PostQuantumSupportAnswer, UpstreamTransactionLookup, ZebraJsonRpcSource,
+    ZebraJsonRpcSourceOptions,
 };

@@ -1981,3 +1981,90 @@ async fn a_later_height_that_would_exceed_max_entries_needs_no_reread() -> Resul
     assert_eq!(fixture.node.requests_for("getaddressutxos")?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn slow_reader_history_batches_adapt_to_large_one_mib_rows() -> Result<()> {
+    const TX_COUNT: usize = 6;
+    const TX_SIZE: usize = 1024 * 1024;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let block_hash = chain.blocks()[0].hash;
+    let mut txids = Vec::with_capacity(TX_COUNT);
+    let mut chain = chain;
+    for index in 0..TX_COUNT {
+        let byte = u8::try_from(index + 1)?;
+        let txid = TransactionId::from_bytes([byte; 32]);
+        txids.push(txid);
+        chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+            txid,
+            BlockHeight::new(1),
+            block_hash,
+            u32::try_from(index)?,
+            vec![byte; TX_SIZE],
+        ));
+    }
+    let rpc_txids: Vec<String> = txids
+        .iter()
+        .map(|id| zinder_core::wire::encode_rpc_transaction_id_hex(*id))
+        .collect();
+    let fixture = Fixture::with_reads(
+        &chain,
+        &one_upgrade_per_height()?,
+        [
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": 1, "hash": block_hash.as_bytes()}))
+            }),
+            method("getblockhash").reply_with(move |_| {
+                RpcReply::result(json!(encode_rpc_block_hash_hex(block_hash)))
+            }),
+            method("getaddresstxids").reply_with(move |_| RpcReply::result(json!(rpc_txids))),
+            method("getrawtransaction").reply_with(move |params| {
+                let txid_hex = params[0].as_str().unwrap_or_default();
+                let byte_hex = txid_hex.get(..2).unwrap_or("00");
+                RpcReply::result(json!({
+                    "hex": byte_hex.repeat(TX_SIZE),
+                    "txid": txid_hex,
+                    "height": 1,
+                    "blockhash": encode_rpc_block_hash_hex(block_hash),
+                }))
+            }),
+        ],
+        Duration::from_secs(10),
+        two_response_slots(),
+    )?;
+
+    let mut history = fixture
+        .adapter
+        .get_taddress_transactions(history_request(1, 1))
+        .await?
+        .into_inner();
+    let first = history
+        .next()
+        .await
+        .ok_or_else(|| eyre!("missing first large history row"))??;
+    assert_eq!(first.data.len(), TX_SIZE);
+    assert_eq!(first.data[0], 1);
+    assert_eq!(fixture.node.requests_for("getrawtransaction")?.len(), 1);
+
+    // Pause briefly like a slow reader before draining the remaining rows.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut received = vec![first.data[0]];
+    while let Some(row) = history.next().await.transpose()? {
+        assert_eq!(row.data.len(), TX_SIZE);
+        received.push(row.data[0]);
+    }
+    assert_eq!(received, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        fixture.node.requests_for("getrawtransaction")?.len(),
+        TX_COUNT
+    );
+    let batch_sizes = fixture.node.batch_sizes();
+    assert!(
+        batch_sizes.iter().all(|&size| size <= 2),
+        "expected adaptive batches <= 2 for 1 MiB rows, got {batch_sizes:?}"
+    );
+    assert!(
+        batch_sizes.contains(&2),
+        "expected continuation batching of two 1 MiB rows, got {batch_sizes:?}"
+    );
+    Ok(())
+}

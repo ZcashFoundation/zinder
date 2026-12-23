@@ -3085,3 +3085,188 @@ async fn broadcast_to_a_refusing_node_fails_as_node_unreachable() -> eyre::Resul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_preserves_order_handles_not_found_and_splits_oversized()
+-> eyre::Result<()> {
+    let id_a = TransactionId::from_bytes([0x11; 32]);
+    let id_missing = TransactionId::from_bytes([0x22; 32]);
+    let id_b = TransactionId::from_bytes([0x33; 32]);
+    let id_bad = TransactionId::from_bytes([0x44; 32]);
+    let hash_hex = "ab".repeat(32);
+    let block_hash = decode_rpc_block_hash(&hash_hex)?;
+    let txid_a = zinder_core::wire::encode_rpc_transaction_id_hex(id_a);
+    let txid_missing = zinder_core::wire::encode_rpc_transaction_id_hex(id_missing);
+    let txid_bad = zinder_core::wire::encode_rpc_transaction_id_hex(id_bad);
+    let hash_for_reply = hash_hex.clone();
+    let server =
+        JsonRpcTestServer::start([method("getrawtransaction").reply_with(move |params| {
+            let requested = params[0].as_str().unwrap_or_default();
+            if requested == txid_missing {
+                return RpcReply::error_with_code(-5, "transaction not found");
+            }
+            if requested == txid_bad {
+                return RpcReply::result(json!({
+                    "txid": requested,
+                    "height": 7,
+                    "blockhash": hash_for_reply,
+                    "hex": "zz",
+                }));
+            }
+            let body = if requested == txid_a { "0102" } else { "0304" };
+            RpcReply::result(json!({
+                "txid": requested,
+                "height": 7,
+                "blockhash": hash_for_reply,
+                "hex": body,
+            }))
+        })])?;
+    let source = regtest_source(&server)?;
+    let outcomes = source
+        .fetch_mined_transaction_bytes_batch(&[id_a, id_missing, id_b, id_bad])
+        .await?;
+    assert_eq!(server.batch_sizes(), vec![4]);
+    assert_eq!(outcomes.len(), 4);
+    assert_eq!(
+        outcomes[0].as_ref().ok().and_then(Clone::clone),
+        Some((BlockId::new(BlockHeight::new(7), block_hash), vec![1, 2]))
+    );
+    assert!(matches!(outcomes[1], Ok(None)));
+    assert_eq!(
+        outcomes[2].as_ref().ok().and_then(Clone::clone),
+        Some((BlockId::new(BlockHeight::new(7), block_hash), vec![3, 4]))
+    );
+    assert!(matches!(
+        outcomes[3],
+        Err(SourceError::InvalidRawTransactionHex { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_splits_oversized_responses() -> eyre::Result<()> {
+    let id_a = TransactionId::from_bytes([0x11; 32]);
+    let id_missing = TransactionId::from_bytes([0x22; 32]);
+    let id_b = TransactionId::from_bytes([0x33; 32]);
+    let hash_hex = "ab".repeat(32);
+    // Tight response cap forces recursive split until individual calls fit.
+    let big_hex = "aa".repeat(256);
+    let hash_for_split = hash_hex.clone();
+    let split_server =
+        JsonRpcTestServer::start([method("getrawtransaction").reply_with(move |params| {
+            RpcReply::result(json!({
+                "txid": params[0],
+                "height": 9,
+                "blockhash": hash_for_split,
+                "hex": big_hex,
+            }))
+        })])?;
+    let split_source = ZebraJsonRpcSource::with_options(
+        Network::ZcashRegtest,
+        split_server.url(),
+        NodeAuth::None,
+        zinder_source::ZebraJsonRpcSourceOptions {
+            request_timeout: Duration::from_secs(5),
+            max_response_bytes: NonZeroU64::new(1024).ok_or_else(|| eyre!("nonzero"))?,
+            ..zinder_source::ZebraJsonRpcSourceOptions::default()
+        },
+    )?;
+    let split_outcomes = split_source
+        .fetch_mined_transaction_bytes_batch(&[id_a, id_b, id_missing])
+        .await?;
+    assert_eq!(split_outcomes.len(), 3);
+    assert!(split_outcomes.iter().all(Result::is_ok));
+    assert_eq!(split_server.batch_sizes().first().copied().unwrap_or(0), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_falls_back_on_non_array_reply() -> eyre::Result<()> {
+    let id_a = TransactionId::from_bytes([0x51; 32]);
+    let id_b = TransactionId::from_bytes([0x52; 32]);
+    let hash_hex = "cd".repeat(32);
+    let block_hash = decode_rpc_block_hash(&hash_hex)?;
+    let hash_for_reply = hash_hex.clone();
+    let server =
+        JsonRpcTestServer::start([method("getrawtransaction").reply_with(move |params| {
+            RpcReply::result(json!({
+                "txid": params[0],
+                "height": 3,
+                "blockhash": hash_for_reply,
+                "hex": "0a0b",
+            }))
+        })])?;
+    server.shape_batch_responses(|_| {
+        vec![zinder_testkit::BatchResponseShape::SingleErrorObject {
+            code: -32600,
+            message: "batch requests are not supported".to_owned(),
+        }]
+    });
+    let source = regtest_source(&server)?;
+    let outcomes = source
+        .fetch_mined_transaction_bytes_batch(&[id_a, id_b])
+        .await?;
+    assert_eq!(outcomes.len(), 2);
+    for outcome in outcomes {
+        assert_eq!(
+            outcome?,
+            Some((
+                BlockId::new(BlockHeight::new(3), block_hash),
+                vec![0x0a, 0x0b]
+            ))
+        );
+    }
+    assert_eq!(server.batch_sizes(), vec![2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_block_transactions_verifies_header_and_extracts_in_order() -> eyre::Result<()> {
+    let fixture = fixture_block()?;
+    let raw_hex = string_field(&fixture, "raw_block_hex")?.to_owned();
+    let raw_bytes = hex::decode(&raw_hex)?;
+    let header = zinder_source::block_header_from_raw_block_bytes(BlockHeight::new(1), &raw_bytes)?;
+    let decoded = zinder_source::decode::decode_block(&raw_bytes)?;
+    let coinbase = decoded
+        .transactions()
+        .first()
+        .ok_or_else(|| eyre!("fixture block lacks coinbase"))?;
+    let coinbase_id = coinbase.transaction_id();
+    let expected_bytes = raw_bytes[coinbase.byte_range()].to_vec();
+    let missing_id = TransactionId::from_bytes([0xff; 32]);
+
+    let raw_for_server = raw_hex.clone();
+    let server = JsonRpcTestServer::start([
+        method("getblock").reply_with(move |_| RpcReply::result(json!(raw_for_server)))
+    ])?;
+    let source = regtest_source(&server)?;
+    let block_id = header.block_id;
+    let extracted = source
+        .fetch_block_transactions(block_id, &[missing_id, coinbase_id])
+        .await?
+        .ok_or_else(|| eyre!("expected block"))?;
+    assert_eq!(extracted, vec![None, Some(expected_bytes)]);
+
+    // Mismatched hash must fail closed with SourceProtocolMismatch.
+    let wrong_block = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0xee; 32]));
+    let mismatch = source
+        .fetch_block_transactions(wrong_block, &[coinbase_id])
+        .await;
+    assert!(matches!(
+        mismatch,
+        Err(SourceError::SourceProtocolMismatch { .. })
+    ));
+
+    // Outside-best-chain refusal maps cleanly to Ok(None).
+    let absent_server = JsonRpcTestServer::start([
+        method("getblock").reply(RpcReply::error_with_code(-5, "block not in the main chain"))
+    ])?;
+    let absent_source = regtest_source(&absent_server)?;
+    assert_eq!(
+        absent_source
+            .fetch_block_transactions(block_id, &[coinbase_id])
+            .await?,
+        None
+    );
+    Ok(())
+}
