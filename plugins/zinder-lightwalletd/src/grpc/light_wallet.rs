@@ -758,6 +758,7 @@ impl NodeBackedLightWallet {
                 pq_end,
                 page: IntoIter::default(),
                 locations: IntoIter::default(),
+                prefetch: HistoryPrefetch::default(),
                 page_range: range,
                 last_position: None,
                 deadline,
@@ -1224,6 +1225,13 @@ const HISTORY_LOCATION_BATCH_SIZE: usize = 32;
 /// Every page request proves the node holds that tip, and every row must be a
 /// served transaction, in canonical position order, whose node bytes match the
 /// digest ingest committed.
+#[derive(Default)]
+struct HistoryPrefetch {
+    buffered: IntoIter<lightwalletd::RawTransaction>,
+    deferred_error: Option<Status>,
+    yielded_any: bool,
+}
+
 struct NodeAddressHistory {
     node: ZebraJsonRpcSource,
     query: LightWalletNodeQuery,
@@ -1236,6 +1244,7 @@ struct NodeAddressHistory {
     pq_end: Option<BlockId>,
     page: IntoIter<TransactionId>,
     locations: IntoIter<Option<TransactionLocation>>,
+    prefetch: HistoryPrefetch,
     page_range: (BlockHeight, BlockHeight),
     last_position: Option<(BlockHeight, u32)>,
     /// When the whole request, stream included, must end.
@@ -1450,52 +1459,114 @@ impl NodeAddressHistory {
     /// served view through its local location and committed digest, so rows
     /// need no tip check of their own; the stream checks the tip once more
     /// at its end.
+    fn take_validated_batch(&mut self) -> Vec<MinedTransactionDigest> {
+        let max_take = if self.prefetch.yielded_any {
+            self.locations.len()
+        } else {
+            // Fetch the first row alone to minimize TTFB and avoid eager
+            // batching when a caller cancels after row 1.
+            1
+        };
+        let mut batch = Vec::with_capacity(max_take);
+        for _ in 0..max_take {
+            let Some(location) = self.locations.next() else {
+                break;
+            };
+            let Some(location) = location else {
+                self.prefetch.deferred_error = Some(history_changed());
+                break;
+            };
+            let mined = match MinedTransactionDigest::from_location(location) {
+                Ok(mined) => mined,
+                Err(error) => {
+                    self.prefetch.deferred_error = Some(status_from_query_error(&error));
+                    break;
+                }
+            };
+            let position = (
+                mined.location.block_height,
+                mined.location.tx_index_in_block,
+            );
+            let (start, end) = self.page_range;
+            if position.0 < start || position.0 > end {
+                self.prefetch.deferred_error = Some(history_changed());
+                break;
+            }
+            if self.last_position.is_some_and(|last| last >= position) {
+                self.prefetch.deferred_error = Some(Status::data_loss(
+                    "node address history is out of canonical transaction order",
+                ));
+                break;
+            }
+            self.last_position = Some(position);
+            self.page_range.0 = position.0;
+            batch.push(mined);
+        }
+        batch
+    }
+
+    async fn prefetch_batch(&mut self, batch: Vec<MinedTransactionDigest>) {
+        let outcomes = self
+            .reads
+            .mined_transaction_bytes_batch(
+                &self.node,
+                &batch,
+                ForwardedReadKind::History,
+                self.call_deadline(),
+            )
+            .await;
+        let reader = self.slot.capture();
+        let epoch = reader.chain_epoch();
+        let bounds = reader.history_bounds();
+        let mut rows = Vec::with_capacity(batch.len());
+        let mut first_error = None;
+        for (mined, outcome) in batch.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(bytes) => {
+                    self.settled_transactions.insert(
+                        mined.location.transaction_id,
+                        mined.location,
+                        Arc::clone(&bytes),
+                        (&epoch, bounds),
+                    );
+                    if first_error.is_none() {
+                        rows.push(lightwalletd::RawTransaction {
+                            data: bytes.to_vec(),
+                            height: u64::from(mined.location.block_height.value()),
+                        });
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert_with(|| history_transaction_status(error));
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            self.prefetch.deferred_error = Some(error);
+        }
+        if !rows.is_empty() {
+            self.prefetch.yielded_any = true;
+        }
+        self.prefetch.buffered = rows.into_iter();
+    }
+
     async fn next(
         &mut self,
         admission: &HistoryAdmission,
     ) -> Result<Option<lightwalletd::RawTransaction>, Status> {
         loop {
-            if let Some(location) = self.locations.next() {
-                let mined =
-                    MinedTransactionDigest::from_location(location.ok_or_else(history_changed)?)
-                        .map_err(|error| status_from_query_error(&error))?;
-                let position = (
-                    mined.location.block_height,
-                    mined.location.tx_index_in_block,
-                );
-                let (start, end) = self.page_range;
-                if position.0 < start || position.0 > end {
-                    return Err(history_changed());
+            if let Some(row) = self.prefetch.buffered.next() {
+                return Ok(Some(row));
+            }
+            if let Some(error) = self.prefetch.deferred_error.take() {
+                return Err(error);
+            }
+            if !self.locations.as_slice().is_empty() {
+                let batch = self.take_validated_batch();
+                if !batch.is_empty() {
+                    self.prefetch_batch(batch).await;
                 }
-                if self.last_position.is_some_and(|last| last >= position) {
-                    return Err(Status::data_loss(
-                        "node address history is out of canonical transaction order",
-                    ));
-                }
-                let bytes = self
-                    .reads
-                    .mined_transaction_bytes(
-                        &self.node,
-                        mined,
-                        ForwardedReadKind::History,
-                        self.call_deadline(),
-                    )
-                    .await
-                    .map_err(history_transaction_status)?;
-                let reader = self.slot.capture();
-                let epoch = reader.chain_epoch();
-                self.settled_transactions.insert(
-                    mined.location.transaction_id,
-                    mined.location,
-                    Arc::clone(&bytes),
-                    (&epoch, reader.history_bounds()),
-                );
-                self.last_position = Some(position);
-                self.page_range.0 = position.0;
-                return Ok(Some(lightwalletd::RawTransaction {
-                    data: bytes.to_vec(),
-                    height: u64::from(position.0.value()),
-                }));
+                continue;
             }
             if !self.page.as_slice().is_empty() {
                 self.read_locations(admission).await?;

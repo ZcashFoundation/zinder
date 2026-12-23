@@ -1,7 +1,7 @@
 //! Zebra JSON-RPC source adapter.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -1038,6 +1038,194 @@ impl ZebraJsonRpcSource {
             decode_mined_transaction_bytes(raw, transaction_id)
         })
         .await
+    }
+
+    /// Fetches up to [`MAX_MINED_TRANSACTION_BATCH_SIZE`] mined transactions
+    /// per JSON-RPC array request using verbose `getrawtransaction`, preserving
+    /// exact input order.
+    ///
+    /// Oversized batch responses split recursively down to single requests.
+    /// Nodes that answer with a non-array reply fall back to sequential
+    /// [`Self::fetch_mined_transaction_bytes`] calls for that chunk.
+    ///
+    /// Each returned element is independent: `Ok(None)` means the node proved
+    /// the transaction absent (`-5`) or unmined (`height` missing or `-1`),
+    /// while `Err(_)` reports a per-entry protocol or node error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a batch-level [`SourceError`] if admission, transport, or
+    /// request encoding fails, or if a single transaction still exceeds the
+    /// configured response limit.
+    pub async fn fetch_mined_transaction_bytes_batch(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<MinedTransactionEntry>, SourceError> {
+        if transaction_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if transaction_ids.len() == 1 {
+            return Ok(vec![
+                self.fetch_mined_transaction_bytes(transaction_ids[0]).await,
+            ]);
+        }
+
+        let mut results = Vec::with_capacity(transaction_ids.len());
+        let mut pending = transaction_ids
+            .chunks(MAX_MINED_TRANSACTION_BATCH_SIZE)
+            .rev()
+            .collect::<Vec<_>>();
+        while let Some(chunk) = pending.pop() {
+            if chunk.len() == 1 {
+                results.push(self.fetch_mined_transaction_bytes(chunk[0]).await);
+                continue;
+            }
+            match self.fetch_mined_transaction_bytes_batch_inner(chunk).await {
+                Ok(mut chunk_results) => results.append(&mut chunk_results),
+                Err(error) if source_response_too_large(&error) => {
+                    let mid = chunk.len() / 2;
+                    let (left, right) = chunk.split_at(mid);
+                    pending.push(right);
+                    pending.push(left);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(results)
+    }
+
+    async fn fetch_mined_transaction_bytes_batch_inner(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<MinedTransactionEntry>, SourceError> {
+        let mut batch = BatchRequestBuilder::new();
+        for &transaction_id in transaction_ids {
+            let params = positional_params([
+                Value::from(display_order_transaction_id_hex(transaction_id)),
+                Value::from(1),
+            ])?;
+            batch
+                .insert(JsonRpcMethod::GetRawTransaction.as_str(), params)
+                .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
+        }
+
+        let method = JsonRpcMethod::GetRawTransaction;
+        let slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
+        let started_at = Instant::now();
+        let batch_result = self
+            .request_client()?
+            .batch_request::<Box<RawValue>>(batch)
+            .await;
+        drop(slot);
+        record_json_rpc_client_result(method, started_at, &batch_result);
+        self.client.record_outcome(&jsonrpsee_transport_signal(
+            &batch_result,
+            method,
+            self.max_response_bytes,
+        ));
+
+        let batch_response = match batch_result {
+            Ok(response) => response,
+            Err(error) if batch_reply_is_non_array(&error) => {
+                let mut results = Vec::with_capacity(transaction_ids.len());
+                for &transaction_id in transaction_ids {
+                    results.push(self.fetch_mined_transaction_bytes(transaction_id).await);
+                }
+                return Ok(results);
+            }
+            Err(error) => return Err(map_transport_error(&error, method, self.max_response_bytes)),
+        };
+
+        let entries: Vec<Result<Box<RawValue>, ErrorObjectOwned>> = batch_response
+            .into_iter()
+            .map(|entry| entry.map_err(ErrorObject::into_owned))
+            .collect();
+        if entries.len() != transaction_ids.len() {
+            return Err(SourceError::SourceProtocolMismatch {
+                reason: "batched getrawtransaction returned a different number of responses than requests",
+            });
+        }
+
+        let total_raw_bytes = entries.iter().fold(0_usize, |sum, entry| {
+            entry
+                .as_ref()
+                .map_or(sum, |raw| sum.saturating_add(raw.get().len()))
+        });
+        let ids = transaction_ids.to_vec();
+        if total_raw_bytes < BLOCKING_JSON_DECODE_THRESHOLD_BYTES {
+            Ok(decode_batch_mined_transaction_entries(&ids, entries))
+        } else {
+            run_abandonable_on_blocking_thread(move || {
+                decode_batch_mined_transaction_entries(&ids, entries)
+            })
+            .await
+        }
+    }
+
+    /// Fetches exact serialized bytes for `transaction_ids` from the single
+    /// verified block identified by `block_id` using `getblock <hash> 0`.
+    ///
+    /// Verifies that the decoded header hash equals `block_id.hash` and that
+    /// the block's transaction merkle root matches its transactions before
+    /// extracting bytes in exact input order. Missing requested txids return
+    /// `None` at their slot.
+    ///
+    /// Returns `Ok(None)` when the node reports the block is no longer on its
+    /// best chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source error if the node is unavailable, refuses the block
+    /// body, exceeds the response limit, or returns a block whose header hash
+    /// or merkle root fails verification.
+    pub async fn fetch_block_transactions(
+        &self,
+        block_id: BlockId,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Option<Vec<Option<Vec<u8>>>>, SourceError> {
+        if transaction_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let method = JsonRpcMethod::GetBlock;
+        let params = positional_params([
+            Value::from(encode_rpc_block_hash(block_id.hash)),
+            Value::from(0),
+        ])?;
+        let slot = self.admit(NodeCallLane::Shared, method.as_str()).await?;
+        let started_at = Instant::now();
+        let response = self
+            .request_client()?
+            .request::<String, _>(method.as_str(), params)
+            .await;
+        drop(slot);
+        record_json_rpc_client_result(method, started_at, &response);
+        self.client.record_outcome(&jsonrpsee_transport_signal(
+            &response,
+            method,
+            self.max_response_bytes,
+        ));
+
+        let raw_block_hex = match response {
+            Ok(hex) => hex,
+            Err(ClientError::Call(error)) => {
+                if error.message().contains(BLOCK_OUTSIDE_BEST_CHAIN_REFUSAL) {
+                    return Ok(None);
+                }
+                return Err(block_read_error(block_id.height, error.message()));
+            }
+            Err(error) => return Err(map_transport_error(&error, method, self.max_response_bytes)),
+        };
+
+        let ids = transaction_ids.to_vec();
+        if raw_block_hex.len() < BLOCKING_JSON_DECODE_THRESHOLD_BYTES {
+            extract_block_transactions(block_id, &raw_block_hex, &ids).map(Some)
+        } else {
+            run_abandonable_on_blocking_thread(move || {
+                extract_block_transactions(block_id, &raw_block_hex, &ids)
+            })
+            .await?
+            .map(Some)
+        }
     }
 
     async fn verbose_transaction<Reply: for<'de> Deserialize<'de>>(
@@ -2177,6 +2365,87 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
             },
         )
     }
+}
+
+/// Maximum transactions requested per JSON-RPC `getrawtransaction` array batch.
+pub const MAX_MINED_TRANSACTION_BATCH_SIZE: usize = 32;
+
+fn batch_reply_is_non_array(error: &ClientError) -> bool {
+    !client_error_is_response_too_large(error)
+        && matches!(error, ClientError::ParseError(_))
+        && error
+            .to_string()
+            .contains("invalid type: map, expected a sequence")
+}
+
+/// Per-entry result returned by [`ZebraJsonRpcSource::fetch_mined_transaction_bytes_batch`].
+type MinedTransactionEntry = Result<Option<(BlockId, Vec<u8>)>, SourceError>;
+
+fn decode_batch_mined_transaction_entries(
+    transaction_ids: &[TransactionId],
+    entries: Vec<Result<Box<RawValue>, ErrorObjectOwned>>,
+) -> Vec<MinedTransactionEntry> {
+    transaction_ids
+        .iter()
+        .copied()
+        .zip(entries)
+        .map(|(transaction_id, entry)| match entry {
+            Ok(raw) => decode_mined_transaction_bytes(&raw, transaction_id),
+            Err(error) => {
+                let call_error = JsonRpcCallError::from(error);
+                if call_error.is_not_found() {
+                    Ok(None)
+                } else {
+                    Err(SourceError::NodeUnavailable {
+                        reason: call_error.into_reason(),
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+fn extract_block_transactions(
+    block_id: BlockId,
+    raw_block_hex: &str,
+    transaction_ids: &[TransactionId],
+) -> Result<Vec<Option<Vec<u8>>>, SourceError> {
+    let raw_block_bytes = decode_raw_block_hex(raw_block_hex)?;
+    let header = crate::block_header_from_raw_block_bytes(block_id.height, &raw_block_bytes)?;
+    if header.block_id != block_id {
+        return Err(SourceError::SourceProtocolMismatch {
+            reason: "getblock returned a different block hash than requested",
+        });
+    }
+    let decoded = crate::decode::decode_block(&raw_block_bytes).map_err(|source| {
+        SourceError::RawBlockParseFailed {
+            reason: source.to_string(),
+        }
+    })?;
+    let transactions = decoded.transactions();
+    let mut results = Vec::with_capacity(transaction_ids.len());
+    if transactions.len() <= 32 {
+        for &requested in transaction_ids {
+            let found = transactions
+                .iter()
+                .find(|tx| tx.transaction_id() == requested)
+                .map(|tx| raw_block_bytes[tx.byte_range()].to_vec());
+            results.push(found);
+        }
+    } else {
+        let index: HashMap<TransactionId, std::ops::Range<usize>> = transactions
+            .iter()
+            .map(|tx| (tx.transaction_id(), tx.byte_range()))
+            .collect();
+        for &requested in transaction_ids {
+            results.push(
+                index
+                    .get(&requested)
+                    .map(|range| raw_block_bytes[range.clone()].to_vec()),
+            );
+        }
+    }
+    Ok(results)
 }
 
 /// Raw JSON or hex result byte threshold at or above which deserialization and

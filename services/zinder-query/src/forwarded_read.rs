@@ -20,12 +20,14 @@ mod transaction_bytes;
 #[cfg(test)]
 mod tests;
 
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zinder_source::{SourceError, SourceFailureClass, ZebraJsonRpcSource};
+use zinder_source::{
+    MAX_MINED_TRANSACTION_BATCH_SIZE, SourceError, SourceFailureClass, ZebraJsonRpcSource,
+};
 
 use crate::{MinedTransactionDigest, QueryError};
 use slot_pool::{ClassShare, PoolSlot, SlotPool};
@@ -58,6 +60,17 @@ pub const MAX_FORWARDED_READ_WAITERS_PER_SLOT: NonZeroU32 = NonZeroU32::MIN.satu
 
 /// Default size of the verified transaction byte cache: 64 MiB.
 pub const DEFAULT_FORWARDED_TRANSACTION_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Same-block miss threshold for verified `getblock` coalescing.
+///
+/// When at least this many distinct cold misses share one block, the batch
+/// tries a single verified `getblock` before falling back to batched
+/// `getrawtransaction`.
+const SAME_BLOCK_GETBLOCK_MIN_TXS: usize = 8;
+
+/// Decoded byte threshold at or above which SHA-256 verification of a batch
+/// runs on the blocking pool instead of inline on an async worker.
+const BLOCKING_DIGEST_VERIFY_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// Largest verified transaction byte cache an operator may configure: 1 GiB.
 pub const MAX_FORWARDED_TRANSACTION_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -977,6 +990,118 @@ impl ForwardedReadLimit {
         fetch.await
     }
 
+    /// Returns verified bytes for every transaction in `mined_transactions`,
+    /// preserving exact input order.
+    ///
+    /// Cache hits and in-flight single-flight entries of the same `kind` are
+    /// resolved without new node calls. Distinct cold misses share bounded
+    /// JSON-RPC array batches ([`MAX_MINED_TRANSACTION_BATCH_SIZE`]), and when
+    /// at least [`SAME_BLOCK_GETBLOCK_MIN_TXS`] distinct cold misses belong to
+    /// the same block they are coalesced into a single verified `getblock`
+    /// request (falling back to batched `getrawtransaction` on non-rate-limit
+    /// failures or missing entries).
+    pub async fn mined_transaction_bytes_batch(
+        &self,
+        node: &ZebraJsonRpcSource,
+        mined_transactions: &[MinedTransactionDigest],
+        kind: ForwardedReadKind,
+        deadline: Instant,
+    ) -> Vec<Result<Arc<[u8]>, ForwardedTransactionError>> {
+        match mined_transactions {
+            [] => return Vec::new(),
+            [single] => {
+                return vec![
+                    self.mined_transaction_bytes(node, *single, kind, deadline)
+                        .await,
+                ];
+            }
+            _ => {}
+        }
+        let lookups = self
+            .inner
+            .transactions
+            .lookup_batch(mined_transactions, kind, |misses| {
+                let limit = self.clone();
+                let node = node.clone();
+                async move {
+                    limit
+                        .fetch_verified_batch(&node, misses, kind, deadline)
+                        .await
+                }
+            });
+        let mut results = Vec::with_capacity(lookups.len());
+        for lookup in lookups {
+            match lookup {
+                transaction_bytes::Lookup::Cached(bytes) => results.push(Ok(bytes)),
+                transaction_bytes::Lookup::Fetch(fetch) => results.push(fetch.await),
+            }
+        }
+        results
+    }
+
+    async fn fetch_verified_batch(
+        &self,
+        node: &ZebraJsonRpcSource,
+        misses: Vec<MinedTransactionDigest>,
+        kind: ForwardedReadKind,
+        deadline: Instant,
+    ) -> Vec<BatchOutcome> {
+        let mut outcomes: Vec<Option<BatchOutcome>> = vec![None; misses.len()];
+
+        // Group distinct cold misses by block ID so dense same-block misses
+        // can coalesce into one verified `getblock` request.
+        let mut by_block: BTreeMap<(u32, [u8; 32]), Vec<usize>> = BTreeMap::new();
+        for (index, mined) in misses.iter().enumerate() {
+            by_block
+                .entry((
+                    mined.location.block_height.value(),
+                    mined.location.block_hash.as_bytes(),
+                ))
+                .or_default()
+                .push(index);
+        }
+
+        let context = BatchFetchContext {
+            limit: self,
+            node,
+            misses: &misses,
+            kind,
+            deadline,
+        };
+        let mut remaining_indices = Vec::new();
+        for ((block_height, block_hash), indices) in by_block {
+            if indices.len() < SAME_BLOCK_GETBLOCK_MIN_TXS {
+                remaining_indices.extend(indices);
+                continue;
+            }
+            let block_id = zinder_core::BlockId::new(
+                zinder_core::BlockHeight::new(block_height),
+                zinder_core::BlockHash::from_bytes(block_hash),
+            );
+            context
+                .fetch_block_group(block_id, indices, &mut outcomes, &mut remaining_indices)
+                .await;
+        }
+
+        remaining_indices.sort_unstable();
+        for chunk in remaining_indices.chunks(MAX_MINED_TRANSACTION_BATCH_SIZE) {
+            context.fetch_raw_chunk(chunk, &mut outcomes).await;
+        }
+
+        outcomes
+            .into_iter()
+            .map(|entry| {
+                entry.unwrap_or_else(|| {
+                    Err(ForwardedTransactionError::Node(Arc::new(
+                        SourceError::SourceProtocolMismatch {
+                            reason: "batched transaction lookup omitted an entry",
+                        },
+                    )))
+                })
+            })
+            .collect()
+    }
+
     async fn fetch_verified(
         &self,
         node: &ZebraJsonRpcSource,
@@ -1066,6 +1191,204 @@ fn record_rate_limit<T>(kind: ForwardedReadKind, outcome: &Result<T, SourceError
             "reason" => RefusalReason::NodeRateLimited.label(),
         )
         .increment(1);
+    }
+}
+
+async fn verify_batch_digests(
+    expected: Vec<MinedTransactionDigest>,
+    entries: Vec<Option<Vec<u8>>>,
+) -> Vec<Option<Result<Arc<[u8]>, ForwardedTransactionError>>> {
+    let total_bytes = entries.iter().fold(0_usize, |sum, entry| {
+        sum.saturating_add(entry.as_ref().map_or(0, Vec::len))
+    });
+    let count = expected.len();
+    let verify = move || {
+        expected
+            .into_iter()
+            .zip(entries)
+            .map(|(mined, entry)| {
+                let bytes = entry?;
+                if zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(&bytes)
+                    != mined.serialized_bytes_digest
+                {
+                    return Some(Err(ForwardedTransactionError::DigestMismatch));
+                }
+                Some(Ok(Arc::from(bytes)))
+            })
+            .collect()
+    };
+    if total_bytes < BLOCKING_DIGEST_VERIFY_THRESHOLD_BYTES {
+        verify()
+    } else {
+        match crate::run_abandonable_on_blocking_thread(verify).await {
+            Ok(results) => results,
+            Err(error) => {
+                tracing::warn!(
+                    target: "zinder::wallet_serving",
+                    %error,
+                    "blocking transaction digest verification failed; falling back to per-tx fetch"
+                );
+                vec![None; count]
+            }
+        }
+    }
+}
+
+type BatchOutcome = Result<Arc<[u8]>, ForwardedTransactionError>;
+type MinedBatchEntry = Result<Option<(zinder_core::BlockId, Vec<u8>)>, SourceError>;
+
+struct BatchFetchContext<'a> {
+    limit: &'a ForwardedReadLimit,
+    node: &'a ZebraJsonRpcSource,
+    misses: &'a [MinedTransactionDigest],
+    kind: ForwardedReadKind,
+    deadline: Instant,
+}
+
+impl BatchFetchContext<'_> {
+    async fn fetch_block_group(
+        &self,
+        block_id: zinder_core::BlockId,
+        indices: Vec<usize>,
+        outcomes: &mut [Option<BatchOutcome>],
+        remaining_indices: &mut Vec<usize>,
+    ) {
+        let slot = match self.limit.node_call_slot(self.kind, self.deadline).await {
+            Ok(slot) => slot,
+            Err(refused) => {
+                for index in indices {
+                    outcomes[index] = Some(Err(ForwardedTransactionError::Refused(refused)));
+                }
+                return;
+            }
+        };
+        let txids: Vec<_> = indices
+            .iter()
+            .map(|&index| self.misses[index].location.transaction_id)
+            .collect();
+        let block_outcome = self.node.fetch_block_transactions(block_id, &txids).await;
+        drop(slot);
+        record_rate_limit(self.kind, &block_outcome);
+        match block_outcome {
+            Ok(Some(entries)) if entries.len() == indices.len() => {
+                let expected: Vec<_> = indices.iter().map(|&index| self.misses[index]).collect();
+                let verified = verify_batch_digests(expected, entries).await;
+                for (index, verified_outcome) in indices.into_iter().zip(verified) {
+                    match verified_outcome {
+                        Some(outcome) => outcomes[index] = Some(outcome),
+                        // Missing entry falls back to batched getrawtransaction for
+                        // exact BodyNotReturned / OutsideServedView semantics.
+                        None => remaining_indices.push(index),
+                    }
+                }
+            }
+            Err(error)
+                if error.upstream_classification() == SourceFailureClass::NodeRateLimited =>
+            {
+                let err = Arc::new(error);
+                for index in indices {
+                    outcomes[index] = Some(Err(ForwardedTransactionError::Node(Arc::clone(&err))));
+                }
+            }
+            Ok(None | Some(_)) | Err(_) => remaining_indices.extend(indices),
+        }
+    }
+
+    async fn fetch_raw_chunk(&self, chunk: &[usize], outcomes: &mut [Option<BatchOutcome>]) {
+        let mut active = Vec::with_capacity(chunk.len());
+        for &index in chunk {
+            if let Some(cached) = self
+                .limit
+                .inner
+                .transactions
+                .cached_without_metric(&self.misses[index])
+            {
+                outcomes[index] = Some(Ok(cached));
+            } else {
+                active.push(index);
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
+        let slot = match self.limit.node_call_slot(self.kind, self.deadline).await {
+            Ok(slot) => slot,
+            Err(refused) => {
+                for index in active {
+                    outcomes[index] = Some(Err(ForwardedTransactionError::Refused(refused)));
+                }
+                return;
+            }
+        };
+        let txids: Vec<_> = active
+            .iter()
+            .map(|&index| self.misses[index].location.transaction_id)
+            .collect();
+        let batch_outcome = self.node.fetch_mined_transaction_bytes_batch(&txids).await;
+        drop(slot);
+        record_rate_limit(self.kind, &batch_outcome);
+        let entries = match batch_outcome {
+            Ok(entries) => entries,
+            Err(error) => {
+                let err = Arc::new(error);
+                for index in active {
+                    outcomes[index] = Some(Err(ForwardedTransactionError::Node(Arc::clone(&err))));
+                }
+                return;
+            }
+        };
+        let expected: Vec<_> = active.iter().map(|&index| self.misses[index]).collect();
+        let verified = verify_mined_batch_entries(expected, entries).await;
+        for (index, outcome) in active.into_iter().zip(verified) {
+            outcomes[index] = Some(outcome);
+        }
+    }
+}
+
+async fn verify_mined_batch_entries(
+    expected: Vec<MinedTransactionDigest>,
+    entries: Vec<MinedBatchEntry>,
+) -> Vec<Result<Arc<[u8]>, ForwardedTransactionError>> {
+    let total_bytes = entries.iter().fold(0_usize, |sum, entry| match entry {
+        Ok(Some((_, bytes))) => sum.saturating_add(bytes.len()),
+        _ => sum,
+    });
+    let count = expected.len();
+    let verify = move || {
+        expected
+            .into_iter()
+            .zip(entries)
+            .map(|(mined, entry)| {
+                let location = mined.location;
+                let (block, bytes) = entry
+                    .map_err(|error| ForwardedTransactionError::Node(Arc::new(error)))?
+                    .ok_or(ForwardedTransactionError::BodyNotReturned { location })?;
+                if block != zinder_core::BlockId::new(location.block_height, location.block_hash) {
+                    return Err(ForwardedTransactionError::OutsideServedView);
+                }
+                if zinder_canonical_facts::SerializedBytesDigest::from_serialized_bytes(&bytes)
+                    != mined.serialized_bytes_digest
+                {
+                    return Err(ForwardedTransactionError::DigestMismatch);
+                }
+                Ok(Arc::from(bytes))
+            })
+            .collect()
+    };
+    if total_bytes < BLOCKING_DIGEST_VERIFY_THRESHOLD_BYTES {
+        verify()
+    } else {
+        match crate::run_abandonable_on_blocking_thread(verify).await {
+            Ok(results) => results,
+            Err(error) => {
+                let err = Arc::new(SourceError::NodeUnavailable {
+                    reason: format!("batch digest verification task did not finish: {error}"),
+                });
+                (0..count)
+                    .map(|_| Err(ForwardedTransactionError::Node(Arc::clone(&err))))
+                    .collect()
+            }
+        }
     }
 }
 

@@ -1515,3 +1515,181 @@ async fn dropping_the_guard_stops_the_warning_task_and_logs_what_is_left() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_coalesces_duplicates_and_preserves_order_and_errors()
+-> Result<()> {
+    let block_hash = BlockHash::from_bytes([0x42; 32]);
+    let tx_a = mined(0x61, &[0x55]);
+    let tx_b = mined(0x62, &[0x66]);
+    let tx_missing = mined(0x63, &[0x77]);
+    let tx_bad_digest = mined(0x64, &[0x88]);
+    let id_missing =
+        zinder_core::wire::encode_rpc_transaction_id_hex(tx_missing.location.transaction_id);
+    let id_b = zinder_core::wire::encode_rpc_transaction_id_hex(tx_b.location.transaction_id);
+    let id_bad =
+        zinder_core::wire::encode_rpc_transaction_id_hex(tx_bad_digest.location.transaction_id);
+
+    let server =
+        JsonRpcTestServer::start([method("getrawtransaction").reply_with(move |params| {
+            let requested = params[0].as_str().unwrap_or_default();
+            if requested == id_missing {
+                return RpcReply::error_with_code(-5, "not found");
+            }
+            let hex = if requested == id_b {
+                "66"
+            } else if requested == id_bad {
+                "99"
+            } else {
+                "55"
+            };
+            RpcReply::result(json!({
+                "txid": requested,
+                "hex": hex,
+                "height": TIP_HEIGHT,
+                "blockhash": encode_rpc_block_hash_hex(block_hash),
+            }))
+        })])?;
+    let source = ZebraJsonRpcSource::new(
+        zinder_core::Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?;
+    let limit = ForwardedReadLimit::default();
+
+    let results = limit
+        .mined_transaction_bytes_batch(
+            &source,
+            &[tx_a, tx_missing, tx_b, tx_a, tx_bad_digest],
+            ForwardedReadKind::History,
+            limit.deadline(),
+        )
+        .await;
+    assert_eq!(results.len(), 5);
+    assert_eq!(
+        results[0].as_ref().ok().map(AsRef::as_ref),
+        Some([0x55].as_slice())
+    );
+    assert!(matches!(
+        results[1],
+        Err(ForwardedTransactionError::BodyNotReturned { .. })
+    ));
+    assert_eq!(
+        results[2].as_ref().ok().map(AsRef::as_ref),
+        Some([0x66].as_slice())
+    );
+    assert_eq!(
+        results[3].as_ref().ok().map(AsRef::as_ref),
+        Some([0x55].as_slice())
+    );
+    assert!(matches!(
+        results[4],
+        Err(ForwardedTransactionError::DigestMismatch)
+    ));
+    // tx_a appeared twice; only 4 distinct cold misses were sent in one batch.
+    assert_eq!(server.batch_sizes(), vec![4]);
+    assert_eq!(
+        limit.cached_transaction(&tx_a).as_deref(),
+        Some([0x55].as_slice())
+    );
+    assert_eq!(
+        limit.cached_transaction(&tx_b).as_deref(),
+        Some([0x66].as_slice())
+    );
+    assert!(limit.cached_transaction(&tx_bad_digest).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_tries_getblock_when_same_block_threshold_is_met_and_falls_back()
+-> Result<()> {
+    let block_hash = BlockHash::from_bytes([0x42; 32]);
+    let txs: Vec<_> = (0..SAME_BLOCK_GETBLOCK_MIN_TXS)
+        .map(|i| mined(0x70 + u8::try_from(i).unwrap_or(0), &[0x55]))
+        .collect();
+    let server = JsonRpcTestServer::start([
+        method("getblock").reply(RpcReply::error_with_code(-1, "block body unavailable")),
+        method("getrawtransaction").reply_with(move |params| {
+            RpcReply::result(json!({
+                "txid": params[0],
+                "hex": "55",
+                "height": TIP_HEIGHT,
+                "blockhash": encode_rpc_block_hash_hex(block_hash),
+            }))
+        }),
+    ])?;
+    let source = ZebraJsonRpcSource::new(
+        zinder_core::Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?;
+    let limit = ForwardedReadLimit::default();
+
+    let results = limit
+        .mined_transaction_bytes_batch(&source, &txs, ForwardedReadKind::History, limit.deadline())
+        .await;
+    assert_eq!(results.len(), SAME_BLOCK_GETBLOCK_MIN_TXS);
+    for result in results {
+        assert_eq!(result?.as_ref(), [0x55]);
+    }
+    assert_eq!(server.requests_for("getblock")?.len(), 1);
+    assert_eq!(server.batch_sizes(), vec![SAME_BLOCK_GETBLOCK_MIN_TXS]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mined_transaction_bytes_batch_coalesces_with_concurrent_point_lookup() -> Result<()> {
+    let node = TransactionNode::start(false, mined_reply)?;
+    let source = node.source()?;
+    let limit = ForwardedReadLimit::default();
+    let tx_a = mined(0x81, &[0x55]);
+    let tx_b = mined(0x82, &[0x55]);
+
+    let batch_task = tokio::spawn({
+        let (limit, source) = (limit.clone(), source.clone());
+        async move {
+            limit
+                .mined_transaction_bytes_batch(
+                    &source,
+                    &[tx_a, tx_b],
+                    ForwardedReadKind::History,
+                    limit.deadline(),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while node.server.batch_sizes().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    let point_task = tokio::spawn({
+        let (limit, source) = (limit.clone(), source.clone());
+        async move {
+            limit
+                .mined_transaction_bytes(
+                    &source,
+                    tx_a,
+                    ForwardedReadKind::History,
+                    limit.deadline(),
+                )
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    node.open();
+
+    let batch_results = batch_task.await?;
+    assert_eq!(batch_results.len(), 2);
+    for result in batch_results {
+        assert_eq!(result?.as_ref(), [0x55]);
+    }
+    assert_eq!(point_task.await??.as_ref(), [0x55]);
+    assert_eq!(node.server.batch_sizes(), vec![2]);
+    assert_eq!(node.server.requests_for("getrawtransaction")?.len(), 2);
+    Ok(())
+}
