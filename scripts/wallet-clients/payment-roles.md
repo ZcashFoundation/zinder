@@ -44,6 +44,8 @@ CARGO_TARGET_DIR="$build_root/devtool" \
   cargo build --locked --manifest-path "$devtool_source/Cargo.toml" --features regtest_support
 ```
 
+The Zally script builds revisions that support NU8. To build the older pinned revision above, use the script from the `v1.0.0-beta.1` tag.
+
 The Zally build uses the source checkout’s toolchain and Cargo cache. Fetch its locked dependencies before an offline run. The first build derives a standalone lockfile from the workspace lock. Each later build uses `--locked`. The runner checks dependency versions, sources, and checksums against the selected workspace and uses the executable reported by Cargo.
 
 Use a disposable Vizor source checkout. The builder makes its Rust crate a standalone Cargo workspace and installs the payment driver as an example. An updated driver triggers a rebuild even when the source has an older timestamp. The HID dependency requires `libudev-dev`.
