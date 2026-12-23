@@ -13,7 +13,7 @@ use zcash_protocol::consensus::{Network as ConsensusNetwork, Parameters, UPGRADE
 use zinder_core::{
     CommitmentTreeFrontier, FinalNoteCommitmentRoot,
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
-    history::{validate_history_request, verify_history},
+    history::{proven_schedule_mismatch, validate_history_request, verify_history},
 };
 
 use crate::{
@@ -83,7 +83,10 @@ impl HistoryAnchor {
     /// # Errors
     ///
     /// Rejects inconsistent schedules, heights outside the committed range,
-    /// malformed evidence, or a proof that fails to reach this anchor.
+    /// malformed evidence, or a proof that fails to reach this anchor. An
+    /// anchor proven to follow an upgrade the schedule lacks or places at
+    /// another height is [`HistoryVerificationError::UnscheduledUpgrade`] or
+    /// [`HistoryVerificationError::ScheduleMismatch`].
     pub fn verify(
         &self,
         heights: &[BlockHeight],
@@ -111,6 +114,13 @@ impl HistoryAnchor {
         validate_history_request(&self.schedule, self.block, heights).map_err(invalid_proof)
     }
 
+    /// Reports a proven schedule mismatch before any read that depends on the
+    /// proof. Success does not verify the proof.
+    pub(crate) fn check_schedule(&self, proof: &HistoryProof) -> Result<(), IndexerError> {
+        proven_schedule_mismatch(&self.schedule, self.block, proof)
+            .map_or(Ok(()), |mismatch| Err(invalid_proof(mismatch)))
+    }
+
     pub(crate) async fn verify_async(
         &self,
         heights: &[BlockHeight],
@@ -128,6 +138,7 @@ impl HistoryAnchor {
         heights: &[BlockHeight],
         proof: HistoryProof,
     ) -> Result<Vec<VerifiedTreeState>, IndexerError> {
+        self.check_schedule(&proof)?;
         let reads = heights
             .iter()
             .copied()
@@ -175,6 +186,19 @@ fn invalid_proof(error: HistoryVerificationError) -> IndexerError {
             | HistoryVerificationError::InvalidSchedule
     ) {
         IndexerError::invalid_request(error.to_string())
+    } else if matches!(
+        error,
+        HistoryVerificationError::UnscheduledUpgrade { .. }
+            | HistoryVerificationError::ScheduleMismatch { .. }
+    ) {
+        IndexerError::UpgradeScheduleMismatch { source: error }
+    } else if matches!(
+        error,
+        HistoryVerificationError::UnsupportedTransactionFormat { .. }
+    ) {
+        IndexerError::UnsupportedProofFormat {
+            reason: error.to_string(),
+        }
     } else {
         IndexerError::HistoryVerificationFailed { source: error }
     }

@@ -37,6 +37,7 @@ impl RemoteChainIndex {
         let (epoch, proof) = self
             .history_proof_with_epoch(anchor.block(), &heights, at_epoch, REQUIRED)
             .await?;
+        anchor.check_schedule(&proof)?;
         let pin = epoch.pin();
         let (prior, end, blocks, witnesses) = tokio::try_join!(
             self.tree_state_at(heights[0], Some(pin)),

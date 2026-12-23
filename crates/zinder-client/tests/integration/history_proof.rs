@@ -164,6 +164,97 @@ async fn a_verified_read_refreshes_only_an_implicit_pin_and_only_once() -> eyre:
     Ok(())
 }
 
+/// The replayed checkpoint under a schedule that stops before NU5.
+fn anchor_without_nu5() -> eyre::Result<zinder_client::HistoryAnchor> {
+    use zinder_client::{
+        BlockHeight, ConsensusBranchId, HistoryAnchor, Network, NetworkUpgradeActivation,
+        NetworkUpgradeActivations,
+    };
+    let activations = [
+        (903_000, 0xf5b9_230b, "Heartwood"),
+        (1_046_400, 0xe9ff_75a6, "Canopy"),
+    ]
+    .map(|(height, branch_id, name)| NetworkUpgradeActivation {
+        activation_height: BlockHeight::new(height),
+        branch_id: ConsensusBranchId::new(branch_id),
+        name: name.to_owned(),
+    });
+    Ok(HistoryAnchor::with_activations(
+        replay_anchor()?.block(),
+        NetworkUpgradeActivations::new(Network::ZcashMainnet, activations.into())?,
+    ))
+}
+
+#[tokio::test]
+async fn an_outdated_schedule_is_reported_before_any_dependent_read() -> eyre::Result<()> {
+    use std::sync::atomic::Ordering;
+    use zinder_client::{BlockHeight, BlockHeightRange, ChainIndex, IndexerError, RetryPolicy};
+
+    let [leaf, activation] = [replay::LEAF, replay::ACTIVATION].map(BlockHeight::new);
+    let range = BlockHeightRange::inclusive(activation, activation);
+    for (anchor, is_outdated) in [(anchor_without_nu5()?, true), (replay_anchor()?, false)] {
+        for scans in [false, true] {
+            let replay = replay::Replay::default();
+            let calls = replay.calls.clone();
+            check_replay(replay, async |index| {
+                let refused = if scans {
+                    index.authenticated_scan(range, &anchor, None).await.err()
+                } else {
+                    let heights = [leaf, activation];
+                    let states = index.verified_tree_states_at(&heights, &anchor, None);
+                    states.await.err()
+                };
+                if is_outdated {
+                    let refused = refused.ok_or_else(|| eyre::eyre!("verified without NU5"))?;
+                    assert!(
+                        matches!(refused, IndexerError::UpgradeScheduleMismatch { .. }),
+                        "{refused:?}"
+                    );
+                    assert_eq!(refused.retry_policy(), RetryPolicy::ClientActionRequired);
+                }
+                Ok(())
+            })
+            .await?;
+            assert_eq!(calls.proofs.load(Ordering::SeqCst), 1);
+            let dependent =
+                calls.states.load(Ordering::SeqCst) + calls.others.load(Ordering::SeqCst);
+            assert_eq!(dependent == 0, is_outdated, "{dependent} dependent reads");
+        }
+    }
+    Ok(())
+}
+
+// Node versions are the server's claim, so neither answer blames the client.
+#[tokio::test]
+async fn an_unreadable_node_version_is_typed_only_when_it_is_newer() -> eyre::Result<()> {
+    use zinder_client::{BlockHeight, ChainIndex, IndexerError, RetryPolicy};
+
+    let anchor = replay_anchor()?;
+    for version in [0, 4] {
+        let replay = replay::Replay {
+            node_version: Some(version),
+            ..Default::default()
+        };
+        check_replay(replay, async |index| {
+            let leaf = BlockHeight::new(replay::LEAF);
+            let raw = index.history_proof(anchor.block(), &[leaf], None).await;
+            let verified = index.verified_tree_state_at(leaf, &anchor, None).await;
+            for error in [raw.err(), verified.err()] {
+                let error = error.ok_or_else(|| eyre::eyre!("version {version} was read"))?;
+                if version == 0 {
+                    assert!(matches!(error, IndexerError::MalformedResponse { .. }));
+                } else {
+                    assert!(matches!(error, IndexerError::UnsupportedProofFormat { .. }));
+                }
+                assert_ne!(error.retry_policy(), RetryPolicy::ClientActionRequired);
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_batch_reuses_the_activation_path_and_discards_partial_reads_on_expiry()
 -> eyre::Result<()> {

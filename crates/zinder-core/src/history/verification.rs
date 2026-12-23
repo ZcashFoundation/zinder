@@ -14,8 +14,8 @@ use super::{
     MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES,
 };
 use crate::{
-    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, BlockId, FinalNoteCommitmentRoot,
-    NetworkUpgradeActivations,
+    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, BlockId, ConsensusBranchId,
+    FinalNoteCommitmentRoot, NetworkUpgradeActivations,
 };
 
 mod difficulty;
@@ -24,8 +24,10 @@ mod node;
 mod reader;
 #[cfg(feature = "authenticated-scan")]
 mod scan;
+mod schedule;
 #[cfg(feature = "authenticated-scan")]
 pub use scan::{CompactScanPlan, verify_compact_scan};
+pub use schedule::proven_schedule_mismatch;
 #[cfg(test)]
 mod tests;
 
@@ -83,8 +85,14 @@ impl VerifiedHistoryBlock {
 /// [`HeightOutsideHistory`](Self::HeightOutsideHistory) reject the caller's
 /// request. [`UnsupportedUpgrade`](Self::UnsupportedUpgrade) and
 /// [`InvalidSchedule`](Self::InvalidSchedule) reject the caller's schedule.
-/// Every other variant rejects the proof itself, so the caller should not
-/// trust the server that sent it for this anchor.
+/// [`UnscheduledUpgrade`](Self::UnscheduledUpgrade) and
+/// [`ScheduleMismatch`](Self::ScheduleMismatch) mean the trusted anchor
+/// follows an upgrade the caller's schedule lacks or places elsewhere.
+///
+/// Every other variant means the proof does not establish the blocks, so the
+/// caller must not use them. It does not say who is at fault: the server may
+/// have sent invalid evidence, or the caller's schedule may differ from the
+/// chain in a way the proof cannot show.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum HistoryVerificationError {
@@ -106,6 +114,45 @@ pub enum HistoryVerificationError {
     /// The schedule does not define consistent history trees below the anchor.
     #[error("the activation schedule does not define consistent history trees")]
     InvalidSchedule,
+    /// The trusted anchor's header commits to an upgrade the schedule lacks.
+    ///
+    /// A server cannot fabricate this error for an anchor the caller trusts.
+    #[error(
+        "the trusted checkpoint follows a network upgrade this client does not have (branch \
+         {committed_branch_id} from height {}): update the client. If it is already current, \
+         check its activation schedule and the checkpoint",
+        .committed_activation_height.value()
+    )]
+    UnscheduledUpgrade {
+        /// Branch the anchor's header commits to.
+        committed_branch_id: ConsensusBranchId,
+        /// Height at which that branch activated.
+        committed_activation_height: BlockHeight,
+    },
+    /// The trusted anchor's header commits to an upgrade the schedule has, but
+    /// the schedule expects another upgrade or activation height there.
+    ///
+    /// The activation may have moved after this client was released, or the
+    /// anchor may come from a chain that missed an upgrade. A server cannot
+    /// fabricate this error for an anchor the caller trusts.
+    #[error(
+        "the trusted checkpoint follows branch {committed_branch_id} from height {}, but this \
+         client expects branch {expected_branch_id} from height {}: update the client. If it is \
+         already current, check its activation schedule and get a checkpoint from an up-to-date \
+         node",
+        .committed_activation_height.value(),
+        .expected_activation_height.value()
+    )]
+    ScheduleMismatch {
+        /// Branch the schedule expects at the anchor's parent.
+        expected_branch_id: ConsensusBranchId,
+        /// Height at which the schedule activates the expected branch.
+        expected_activation_height: BlockHeight,
+        /// Branch the anchor's header commits to.
+        committed_branch_id: ConsensusBranchId,
+        /// Height at which the committed branch activated.
+        committed_activation_height: BlockHeight,
+    },
     /// The proof's trees, committing heights, authorization roots, peaks,
     /// paths, or sibling counts differ from what the request requires.
     #[error("the history proof does not have the shape the request requires")]
@@ -129,6 +176,15 @@ pub enum HistoryVerificationError {
     #[error("the shielded scan at height {} does not match the committed block", .height.value())]
     InvalidCompactBlock {
         /// The block whose authentication failed.
+        height: BlockHeight,
+    },
+    /// The block at this height has a transaction opening in a format this
+    /// release does not read.
+    ///
+    /// The format is the server's unauthenticated claim.
+    #[error("a transaction at height {} uses a format this release does not support", .height.value())]
+    UnsupportedTransactionFormat {
+        /// The block whose transactions could not be checked.
         height: BlockHeight,
     },
     /// The consensus header at this height has the wrong size, version, or framing.
@@ -179,7 +235,8 @@ pub enum HistoryVerificationError {
 /// # Errors
 ///
 /// Returns a [`HistoryVerificationError`] that separates a rejected request
-/// or schedule from a proof that does not verify.
+/// or schedule, and an anchor that follows an upgrade the schedule lacks,
+/// from a proof that does not verify.
 pub fn verify_history(
     schedule: &NetworkUpgradeActivations,
     anchor: BlockId,
@@ -188,6 +245,9 @@ pub fn verify_history(
 ) -> Result<Vec<VerifiedHistoryBlock>, HistoryVerificationError> {
     let requested = sorted_request(heights)?;
     let expected = expected_epochs(schedule, anchor, &requested)?;
+    if let Some(mismatch) = proven_schedule_mismatch(schedule, anchor, proof) {
+        return Err(mismatch);
+    }
     if proof.epochs.len() != expected.len() {
         return Err(HistoryVerificationError::UnexpectedProofShape);
     }

@@ -17,7 +17,8 @@ mod writer;
 pub use header::{consensus_header_from_block, consensus_header_from_solution, extract_solution};
 #[cfg(feature = "history-verification")]
 pub use verification::{
-    HistoryVerificationError, VerifiedHistoryBlock, validate_history_request, verify_history,
+    HistoryVerificationError, VerifiedHistoryBlock, proven_schedule_mismatch,
+    validate_history_request, verify_history,
 };
 #[cfg(feature = "history-writer")]
 pub use writer::{HistoryAppend, HistoryTree};
@@ -212,4 +213,7 @@ pub enum HistoryError {
     /// The request exceeds a resource bound.
     #[error("history proof exceeds the supported limits")]
     TooLarge,
+    /// A proof claims a history node encoding newer than this release reads.
+    #[error("the history encoding is newer than this release supports")]
+    UnsupportedEncoding,
 }

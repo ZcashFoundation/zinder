@@ -37,6 +37,8 @@ pub(super) struct Calls {
     pub(super) proofs: AtomicUsize,
     pub(super) states: AtomicUsize,
     pub(super) pinned_proofs: AtomicUsize,
+    /// Calls to any RPC this replay does not serve.
+    pub(super) others: AtomicUsize,
 }
 
 #[derive(Clone, Default)]
@@ -46,6 +48,7 @@ pub(super) struct Replay {
     pub(super) expires_after: usize,
     pub(super) change_time: bool,
     pub(super) omit_state: bool,
+    pub(super) node_version: Option<u32>,
 }
 
 impl Replay {
@@ -137,7 +140,10 @@ impl Service<http::Request<Body>> for Replay {
                     .unary(replay, request)
                     .await
                 }
-                _ => Status::unimplemented("unexpected RPC").into_http(),
+                _ => {
+                    replay.calls.others.fetch_add(1, Ordering::SeqCst);
+                    Status::unimplemented("unexpected RPC").into_http()
+                }
             })
         })
     }
@@ -152,6 +158,8 @@ impl UnaryService<chain::ServerInfoRequest> for Replay {
             capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1.to_owned(),
             capabilities::CHAIN_READ_HISTORY_PROOF_V1.to_owned(),
             capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1.to_owned(),
+            capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V1.to_owned(),
+            capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1.to_owned(),
         ];
         if !self.omit_state {
             supported.push(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V1.to_owned());
@@ -195,8 +203,10 @@ impl UnaryService<chain::HistoryProofRequest> for Replay {
     fn call(&mut self, request: Request<chain::HistoryProofRequest>) -> Self::Future {
         let request = request.into_inner();
         self.calls.proofs.fetch_add(1, Ordering::SeqCst);
-        if !matches!(request.leaf_heights.as_slice(), [LEAF] | [ACTIVATION, LEAF])
-            || request.at_epoch_id.is_some()
+        if !matches!(
+            request.leaf_heights.as_slice(),
+            [LEAF] | [ACTIVATION, LEAF] | [LEAF, ACTIVATION]
+        ) || request.at_epoch_id.is_some()
         {
             return ready(Err(Status::invalid_argument("unexpected height or epoch")));
         }
@@ -220,6 +230,11 @@ impl UnaryService<chain::HistoryProofRequest> for Replay {
             chain::HistoryProofResponse::decode(&bytes[..])
                 .map(|mut proof| {
                     proof.chain_view = Some(self.view());
+                    if let (Some(version), Some(section)) =
+                        (self.node_version, proof.epochs.last_mut())
+                    {
+                        section.node_version = version;
+                    }
                     Response::new(proof)
                 })
                 .map_err(|error| Status::internal(error.to_string())),

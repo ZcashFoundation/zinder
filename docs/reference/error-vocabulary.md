@@ -66,6 +66,7 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Read a complete new mempool snapshot and subscribe from its `events_resume_cursor`, or from `EarliestRetained` if it has none. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
+| `ClientActionRequired` | Update the client. If it is already current, correct its activation schedule or checkpoint. Retrying or changing servers does not help. |
 | `Resnapshot` | Discard the state built from the stream, rebuild it from a fresh snapshot, and follow again from the snapshot's position. `IndexerError::ResnapshotRequired` reports it for `FollowBlocks`, and `IndexerError::StoreReplaced` for chain events. |
 
 A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `Rewind` step rather than an error. A stream that drops or fails with `RetryWithBackoff` resumes from the last checkpoint the caller saved. `RESNAPSHOT_REQUIRED` is the one error that discards followed state.
@@ -76,6 +77,8 @@ If the server's contract revision is too old, upgrade the server or use the `zin
 - `RemoteChainIndex::connect_and_preflight` checks the server before it returns, and again whenever it opens a new connection. It fails with `IndexerError::IncompatibleServer`, which lists every missing capability and any unsupported revision.
 
 The client raises both errors itself, so neither has a wire reason. Their policy is `OperatorActionRequired`.
+
+The client raises history verification errors itself, so they have no wire reason either. `IndexerError::UpgradeScheduleMismatch` is `ClientActionRequired`, because the wallet's own trusted anchor proves it. `UnsupportedProofFormat`, `HistoryVerificationFailed`, and `TreeStateVerificationFailed` are `OperatorActionRequired`, but an outdated client can also cause them. See [If verification fails](verified-scans.md#if-verification-fails).
 
 For `RetryPolicy` dispatch examples in Rust, see
 [`crates/zinder-client/README.md`](../../crates/zinder-client/README.md) and

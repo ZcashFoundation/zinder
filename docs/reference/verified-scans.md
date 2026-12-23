@@ -60,7 +60,18 @@ On success, call `into_parts()` on the returned scan to get `(prior, blocks, end
 
 ## If verification fails
 
-Keep your last verified checkpoint. If you get `IndexerError::AuthenticatedScanTooLarge`, [retry with fewer blocks](../architecture/wallet-data-plane.md#range-limits-and-recovery) from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
+Keep your last verified checkpoint and don’t use the data. The error tells you what to do next:
+
+| `IndexerError` | What it means | What to do |
+| --- | --- | --- |
+| `UpgradeScheduleMismatch` | Your anchor follows a network upgrade that the client doesn’t have, or has at another height. The anchor’s own header proves this. | Update `zinder-client`. If it’s current, check your activation schedule and get the anchor from an up-to-date node. Changing servers doesn’t help. |
+| `UnsupportedProofFormat` | The proof uses an encoding or transaction format this release can’t read. Any server can cause this, so don’t show it as an update prompt. | Check for a newer release, then try another server. |
+| `RemoteFailure` with `HISTORY_ANCHOR_UNAVAILABLE`, or `NetworkMismatch` | The server doesn’t have your anchor, or it serves another network. | Check the anchor and network you configured, then check whether the server has reached that height. |
+| `HistoryVerificationFailed` or `TreeStateVerificationFailed` | The data doesn’t match your anchor. The server may have sent invalid data, or your client may be too old or misconfigured in a way the proof can’t show. | Check your client version and configuration, then try another server. |
+
+A mismatch is reported before the client downloads the blocks and tree states for the range. It covers only the upgrade active just below your anchor. Get the anchor from an independent source: if the server chose it, the server can cause this error.
+
+If you get `IndexerError::AuthenticatedScanTooLarge`, [retry with fewer blocks](../architecture/wallet-data-plane.md#range-limits-and-recovery) from the same starting height. A shorter range can’t fix an unsupported transaction. Don’t skip the block or save unverified progress.
 
 ## What remains unchecked?
 

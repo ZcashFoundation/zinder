@@ -68,7 +68,8 @@ pub fn encode_history_proof(proof: HistoryProof) -> Vec<chain::HistoryEpochProof
 ///
 /// # Errors
 ///
-/// Rejects unknown node versions, malformed field sizes, and excessive work.
+/// Rejects malformed fields and excessive work. A node version above the ones
+/// this release reads is [`HistoryError::UnsupportedEncoding`].
 pub fn decode_history_proof(
     sections: Vec<chain::HistoryEpochProof>,
 ) -> Result<HistoryProof, HistoryError> {
@@ -95,7 +96,8 @@ pub fn decode_history_proof(
             1 => HistoryVersion::V1,
             2 => HistoryVersion::V2,
             3 => HistoryVersion::V3,
-            _ => return Err(HistoryError::UnsupportedUpgrade),
+            0 => return Err(HistoryError::InvalidProof),
+            _ => return Err(HistoryError::UnsupportedEncoding),
         };
         let nodes = section.peaks.iter().chain(
             section
@@ -167,6 +169,19 @@ mod tests {
         let proof = decode_history_proof(vec![decoded])?;
         assert_eq!(encode_history_proof(proof), vec![wire]);
         Ok(())
+    }
+
+    #[test]
+    fn only_a_node_version_above_the_known_ones_reads_as_newer() {
+        for (version, refusal) in [
+            (0, HistoryError::InvalidProof),
+            (4, HistoryError::UnsupportedEncoding),
+            (u32::MAX, HistoryError::UnsupportedEncoding),
+        ] {
+            let mut wire = section();
+            wire.node_version = version;
+            assert_eq!(decode_history_proof(vec![wire]), Err(refusal));
+        }
     }
 
     #[test]

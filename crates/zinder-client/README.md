@@ -247,7 +247,12 @@ active pool roots, and never substitutes an unchecked state or alternate anchor.
 Pass `Some(epoch.pin())` (or call `snapshot.verified_tree_state_at`) to stay in
 one view; `verified_tree_states_at` and `ChainSnapshot::verified_history`
 accept up to `MAX_HISTORY_PROOF_LEAVES` (8) distinct heights. For Regtest, use
-`HistoryAnchor::with_activations`. See
+`HistoryAnchor::with_activations`.
+
+`IndexerError::UpgradeScheduleMismatch` means the trusted block follows a
+network upgrade this client does not expect. Its policy is
+`RetryPolicy::ClientActionRequired`: update the client. If it is already
+current, check your activation schedule and the trusted block. See
 [Verified scans](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/verified-scans.md)
 for error handling and size-check rules.
 

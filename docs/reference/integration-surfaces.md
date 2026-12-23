@@ -449,6 +449,7 @@ fn next_step(error: &IndexerError) -> &'static str {
         RetryPolicy::RefreshMempoolSnapshot => "read a new mempool snapshot, then resubscribe",
         RetryPolicy::RestartFromEarliestRetained => "rebuild from a new resume point",
         RetryPolicy::Resnapshot => "rebuild followed state from a fresh snapshot",
+        RetryPolicy::ClientActionRequired => "update the client, or check its schedule and checkpoint",
         RetryPolicy::OperatorActionRequired | RetryPolicy::ClientError => "stop and report",
         _ => "report an unrecognized policy",
     }

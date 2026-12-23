@@ -253,6 +253,9 @@ listener's address source.
   returns the entire batch in request order. The anchor establishes trust
   in the ancestry. The epoch pin keeps all the reads consistent. A displaced
   anchor requires a new decision by the caller.
+- `RetryPolicy::ClientActionRequired` is reserved for failures that evidence
+  the caller already trusts proves. A value only the server vouches for, such
+  as a history encoding version, never produces it.
 - `ChainIndex::authenticated_scan` checks the compact fields needed to find
   shielded notes and spends as well as both boundary states. Its snapshot
   form uses the captured pin. The SDK returns no blocks before all checks

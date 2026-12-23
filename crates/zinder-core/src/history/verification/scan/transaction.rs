@@ -16,6 +16,7 @@ use crate::{
 use blake2b_simd::{Params, State};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use thiserror::Error;
 
 type Hash = [u8; 32];
 const V4: &[u8; 8] = b"\x04\x00\x00\x80\x85\x20\x2f\x89";
@@ -23,6 +24,27 @@ const V5: &[u8; 8] = b"\x05\x00\x00\x80\x0a\x27\xa7\x26";
 const V6: &[u8; 8] = b"\x06\x00\x00\x80\x98\xb6\x84\xd8";
 const V7: &[u8; 8] = b"\x07\x00\x00\x80\x20\xa3\x87\x87";
 const MAX_SLOTS: usize = 65_536;
+
+/// Why a block's transaction openings were refused.
+#[derive(Debug, Eq, Error, PartialEq)]
+pub(super) enum Refusal {
+    #[error(transparent)]
+    Malformed(#[from] Malformed),
+    #[error("the opening claims a transaction version or bundle newer than this verifier")]
+    UnsupportedFormat,
+}
+
+/// Whether an opening starts with a transaction header above version 7.
+///
+/// The branch ID must match too. If a server moves a shielded transaction, the
+/// reader can land on unrelated bytes that look like a high version.
+fn has_newer_version(opening: &[u8], branch: u32) -> bool {
+    let Some(version) = opening.first_chunk().map(|head| u32::from_le_bytes(*head)) else {
+        return false;
+    };
+    version > u32::from_le_bytes([7, 0, 0, 0x80])
+        && opening.get(8..12) == Some(&branch.to_le_bytes()[..])
+}
 
 pub(super) fn sha256d(bytes: &[u8]) -> Hash {
     Sha256::digest(Sha256::digest(bytes)).into()
@@ -126,15 +148,19 @@ fn compact_actions(actions: &[CompactShieldedAction], ironwood: bool) -> Hash {
 /// no scan fields. The compact fields decide which shielded bundles exist,
 /// because ZIP 248 forbids an empty bundle. A server therefore cannot replace a
 /// shielded bundle with a digest and hide it from the scan.
-fn v7_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+fn v7_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Refusal> {
     let head = reader.bytes(16)?;
     if !head.starts_with(V7) || head[8..12] != branch.to_le_bytes() {
-        return Err(Malformed);
+        return Err(Malformed.into());
     }
     let deltas = reader.bytes(32)?;
     let [unscanned] = reader.array()?;
-    if unscanned & !3 != 0 {
-        return Err(Malformed);
+    // Bits 2 to 4 name the shielded bundles, which the opening cannot declare.
+    if unscanned & 0b1_1100 != 0 {
+        return Err(Malformed.into());
+    }
+    if unscanned & !0b1_1111 != 0 {
+        return Err(Refusal::UnsupportedFormat);
     }
     // Each entry is the CompactSize bundle type, variant zero, and a digest.
     let mut bundles = start(b"ZTxIdEffBnd_Hash");
@@ -172,7 +198,10 @@ fn v7_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, 
     ))
 }
 
-fn effects_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+fn effects_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Refusal> {
+    if has_newer_version(reader.remaining(), branch) {
+        return Err(Refusal::UnsupportedFormat);
+    }
     if reader.remaining().starts_with(V7) {
         return v7_id(reader, fields, branch);
     }
@@ -181,7 +210,7 @@ fn effects_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<H
     if (!v6 && (!head.starts_with(V5) || !fields.ironwood_actions.is_empty()))
         || head[8..12] != branch.to_le_bytes()
     {
-        return Err(Malformed);
+        return Err(Malformed.into());
     }
     let transparent = reader.bytes(32)?;
     let sapling_digest = sapling(reader, fields)?;
@@ -203,14 +232,14 @@ pub(super) fn check(
     schedule: &NetworkUpgradeActivations,
     block: &CompactBlock,
     witness: &CompactBlockWitness,
-) -> Result<(), Malformed> {
+) -> Result<(), Refusal> {
     let bytes = witness.transactions.as_slice();
     let (prefix, _) = split_header(bytes).map_err(|_| Malformed)?;
     let header = ConsensusHeader::parse(schedule.network(), prefix)?;
     let mut reader = Reader::new(&bytes[prefix.len()..]);
     let count = reader.len_prefix(MAX_SLOTS)?;
     if count == 0 || count > reader.remaining().len() / 12 {
-        return Err(Malformed);
+        return Err(Malformed.into());
     }
     let branch = schedule.consensus_branch_id_at(block.height()).value();
     let mut ids = Vec::with_capacity(count);
@@ -227,7 +256,7 @@ pub(super) fn check(
             let raw = reader.bytes(len)?;
             // A 64-byte SHA256d preimage could also represent two child hashes.
             if len == 64 || !raw.starts_with(V4) {
-                return Err(Malformed);
+                return Err(Malformed.into());
             }
             legacy.push((raw, fields, index == 0));
             sha256d(raw)
@@ -237,7 +266,7 @@ pub(super) fn check(
         if !seen.insert(id)
             || entry.is_some_and(|tx| tx.transaction_id != TransactionId::from_bytes(id))
         {
-            return Err(Malformed);
+            return Err(Malformed.into());
         }
         ids.push(id);
     }
@@ -246,7 +275,7 @@ pub(super) fn check(
         || header.bits() != witness.bits
         || !header.matches_scan(block, &merkle_root(ids)?)
     {
-        return Err(Malformed);
+        return Err(Malformed.into());
     }
     // Parse V4 only after its full byte string is authenticated by the header.
     for (raw, fields, coinbase) in legacy {

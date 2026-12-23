@@ -66,7 +66,7 @@ fn transaction() -> eyre::Result<(Hash, u32, Fields)> {
     Ok((*tx.v7_txid(&())?.as_ref(), branch, fields))
 }
 
-fn open(bytes: &[u8], fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+fn open(bytes: &[u8], fields: &Fields, branch: u32) -> Result<Hash, Refusal> {
     let mut reader = Reader::new(bytes);
     let id = effects_id(&mut reader, fields, branch)?;
     reader.finish()?;
@@ -79,7 +79,10 @@ fn an_opening_rebuilds_the_zip_248_transaction_id() -> eyre::Result<()> {
     let digest = digest(b"ZinderV7Opening_", &[OPENING]);
     assert_eq!(hex::encode(digest), OPENING_DIGEST);
     assert_eq!(open(OPENING, &fields, branch)?, id);
-    assert_eq!(open(OPENING, &fields, branch ^ 1), Err(Malformed));
+    assert_eq!(
+        open(OPENING, &fields, branch ^ 1),
+        Err(Refusal::Malformed(Malformed))
+    );
     for at in 0..OPENING.len() {
         let mut altered = OPENING.to_vec();
         altered[at] ^= 1;
@@ -120,7 +123,31 @@ fn an_opening_cannot_hide_or_relabel_a_shielded_bundle() -> eyre::Result<()> {
     for bit in 2..8 {
         let mut offered = OPENING.to_vec();
         offered[UNSCANNED_AT] |= 1 << bit;
-        assert_eq!(open(&offered, &fields, branch), Err(Malformed));
+        let refusal = if bit < 5 {
+            Refusal::Malformed(Malformed)
+        } else {
+            Refusal::UnsupportedFormat
+        };
+        assert_eq!(open(&offered, &fields, branch), Err(refusal));
     }
+    Ok(())
+}
+
+#[test]
+fn only_a_header_for_this_branch_claims_a_newer_version() -> eyre::Result<()> {
+    let (_, branch, fields) = transaction()?;
+    let mut newer = OPENING.to_vec();
+    newer[0] = 8;
+    assert_eq!(
+        open(&newer, &fields, branch),
+        Err(Refusal::UnsupportedFormat)
+    );
+    // A Sapling balance of -1.5 ZEC, where a moved transaction leaves the reader.
+    newer[..8].copy_from_slice(&(-150_000_000_i64).to_le_bytes());
+    newer[8..12].copy_from_slice(&[0xab; 4]);
+    assert_eq!(
+        open(&newer, &fields, branch),
+        Err(Refusal::Malformed(Malformed))
+    );
     Ok(())
 }

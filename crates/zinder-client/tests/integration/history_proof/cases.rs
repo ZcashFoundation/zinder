@@ -396,15 +396,28 @@ pub(super) async fn a_trusted_schedule_or_proof_that_disagrees_fails_closed<S: H
         "a proof verified under another anchor"
     );
 
-    let moved_nu7 = HistoryAnchor::with_activations(
-        anchor.block(),
-        moved_activation(chain.activations(), "NU7", BlockHeight::new(26))?,
+    let refusal_with = async |upgrade, height| -> eyre::Result<IndexerError> {
+        let moved = HistoryAnchor::with_activations(
+            anchor.block(),
+            moved_activation(chain.activations(), upgrade, BlockHeight::new(height))?,
+        );
+        index
+            .verified_tree_state_at(BlockHeight::new(2), &moved, None)
+            .await
+            .err()
+            .ok_or_eyre("a proof verified under a schedule the chain does not follow")
+    };
+    // The anchor commits to the last tree, so it proves only where NU7 starts.
+    let refused = refusal_with("NU7", 26).await?;
+    assert!(
+        matches!(refused, IndexerError::UpgradeScheduleMismatch { .. }),
+        "{refused:?}"
     );
-    let refused = index
-        .verified_tree_state_at(BlockHeight::new(26), &moved_nu7, None)
-        .await
-        .err()
-        .ok_or_eyre("a proof verified under a schedule the chain does not follow")?;
+    assert_eq!(
+        refused.retry_policy(),
+        zinder_client::RetryPolicy::ClientActionRequired
+    );
+    let refused = refusal_with("Canopy", 5).await?;
     assert!(
         matches!(refused, IndexerError::HistoryVerificationFailed { .. }),
         "{refused:?}"
