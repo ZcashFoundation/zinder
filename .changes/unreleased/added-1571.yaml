@@ -1,0 +1,7 @@
+kind: added
+body: Tools that use gRPC reflection v1alpha, such as Python `grpcio-reflection`, can now discover the native and Explorer APIs, and `grpcurl` shows readable error reasons instead of base64 on every public listener.
+time: 2026-12-23T11:09:54.943787253Z
+custom:
+    Bump: minor
+    PR: "1571"
+    Upgrade: compatible
