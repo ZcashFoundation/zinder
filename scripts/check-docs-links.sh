@@ -22,6 +22,10 @@ remap=()
 origin="$(sed -n 's|^Sitemap: \(https://[^/]*\)/sitemap\.xml$|\1|p' "$site_dir/robots.txt")"
 [[ -z "$origin" ]] || remap=(--remap "^${origin//./\\.}/ file://$site_dir/")
 
-lychee --offline --include-fragments --no-progress --index-files index.html \
-  --fallback-extensions html \
-  "${remap[@]}" --root-dir "$site_dir" "$site_dir" "$scratch/llms.md"
+check() {
+  lychee --offline --include-fragments --no-progress --index-files index.html \
+    "${remap[@]}" --root-dir "$site_dir" "$@" "$site_dir" "$scratch/llms.md"
+}
+check --fallback-extensions html
+# The fallback accepts foo.html for a missing foo.md, so check .md links without it.
+check --include '\.md(#|$)'

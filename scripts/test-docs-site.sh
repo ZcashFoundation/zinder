@@ -149,15 +149,22 @@ mkdir -p "$links/docs"
 cp .tmp/out/robots.txt "$links/"
 touch "$links/sitemap.xml"
 printf '# Guide\n' > "$links/docs/guide.md"
+printf '<h1 id="moved">Moved</h1>\n' > "$links/docs/moved.html"
 for origin in https://docs.example.org ''; do
   [[ -n "$origin" ]] || sed -i 's|https://docs.example.org||' "$links/robots.txt"
   echo "[Guide]($origin/docs/guide.md#guide)" > "$links/llms.txt"
   scripts/check-docs-links.sh "$links" >check.log 2>&1 || { cat check.log >&2; exit 1; }
   echo "[Guide]($origin/docs/guide.md#moved)" > "$links/llms.txt"
   reject 'Cannot find fragment' scripts/check-docs-links.sh "$links"
-  echo "[Guide]($origin/docs/moved.md)" > "$links/llms.txt"
-  reject 'docs/moved.md' scripts/check-docs-links.sh "$links"
+  # The HTML page must not stand in for its missing Markdown copy.
+  for target in moved.md moved.md#moved; do
+    echo "[Guide]($origin/docs/$target)" > "$links/llms.txt"
+    reject 'docs/moved.md' scripts/check-docs-links.sh "$links"
+  done
 done
+echo '[Guide](/docs/guide.md)' > "$links/llms.txt"
+echo '<link rel="alternate" type="text/markdown" href="/docs/moved.md">' > "$links/index.html"
+reject 'docs/moved.md' scripts/check-docs-links.sh "$links"
 for page in .tmp/out/{index,docs/index}.html; do
   grep -Fq 'href="/assets/zinder-tokens.css"' "$page"
   grep -Fq 'href="/assets/brand.css"' "$page"
