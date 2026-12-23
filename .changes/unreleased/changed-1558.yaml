@@ -1,0 +1,7 @@
+kind: changed
+body: Raise the opening `EncodedBlockBatcher` threshold from 8 KiB to 16 KiB on the read side so sparse compact-block range responses flush in a single HTTP/2 DATA frame matching `WHOLE_FRAME_PROBE_MAX_BYTES`. Subsequent steady-state 32 KiB batch sizing and `BoundedChunkRetention` bounds remain unchanged.
+time: 2026-12-23T10:15:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
+    PR: "1558"
