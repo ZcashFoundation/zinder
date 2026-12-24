@@ -93,10 +93,11 @@ pub(crate) const LOCAL_BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES: usize = 256 * 1024;
 /// Per-poll emitted-byte yield budget for pull-driven local canonical
 /// encoded-range streams.
 ///
-/// Yielding every `32 KiB` emitted keeps concurrent resident streams fair on
-/// the reactor without restricting the size of the underlying `RWF_NOWAIT`
-/// `preadv2` read.
-pub(crate) const LOCAL_RESIDENT_YIELD_QUANTUM_BYTES: usize = 32 * 1024;
+/// Yielding every `512 KiB` emitted avoids bouncing multi-chunk resident
+/// streams through the task queue after every `32 KiB` frame (which starves
+/// bursty dense requests behind non-yielding `<= 256 KiB` requests) while
+/// still bounding burst length across `256 KiB` `RWF_NOWAIT` `preadv2` chunks.
+pub(crate) const LOCAL_RESIDENT_YIELD_QUANTUM_BYTES: usize = 512 * 1024;
 
 /// Byte ceiling for follow-up inline `RWF_NOWAIT` resident reads on local
 /// canonical encoded-range streams.
@@ -120,9 +121,9 @@ pub(crate) const LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES: usize = 256 * 1024;
 /// Maximum consecutive inline `RWF_NOWAIT` resident chunks a pull-driven
 /// stream reads before yielding once while cold blocking reads are waiting.
 ///
-/// With `256 KiB` resident read chunks (up to eight `32 KiB` per-poll yields),
-/// yielding once per chunk keeps warm resident bursts from starving cold
-/// streams under constrained memory (`4G` Hyperdisk).
+/// With `256 KiB` resident read chunks, yielding once per chunk keeps warm
+/// resident bursts from starving cold streams under constrained memory (`4G`
+/// Hyperdisk).
 pub(crate) const MAX_CONSECUTIVE_RESIDENT_WHEN_COLD_WAITING: usize = 1;
 
 /// Storage backend characteristics that govern block-range chunk sizing and
