@@ -468,9 +468,17 @@ impl CanonicalReader for RocksDbCanonicalPrimaryReader {
                     .to_owned(),
             });
         };
-        let _ = cancel;
-        self.read(move |snapshot| snapshot.tree_state_lookup(height, &activations))
-            .await
+        self.read(move |snapshot| {
+            cancel.as_ref().map_or_else(
+                || snapshot.tree_state_lookup(height, &activations),
+                |flag| {
+                    snapshot.tree_state_lookup_until_cancelled(height, &activations, || {
+                        flag.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                },
+            )
+        })
+        .await
     }
 
     async fn replay_tree_state(
@@ -1027,7 +1035,14 @@ pub async fn wait_for_in_process_pair_slot(
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU32, time::Duration};
+    use std::{
+        num::NonZeroU32,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use tokio_util::sync::CancellationToken;
     use zinder_canonical_facts::{
@@ -1052,7 +1067,7 @@ mod tests {
     use super::{
         RocksDbCanonicalPrimaryReader, run_in_process_pair_publisher, wait_for_in_process_pair_slot,
     };
-    use crate::{CanonicalReader, EpochPinRetention};
+    use crate::{CanonicalReader, EpochPinRetention, StorageReadError};
 
     fn test_frontiers(height: u32) -> Result<CommitmentTreeFrontiers, Box<dyn std::error::Error>> {
         Ok(CommitmentTreeFrontiers::from_validated_parts(
@@ -1144,6 +1159,34 @@ mod tests {
             transaction_blobs: Vec::new(),
             block_blob: None,
         })
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_tree_state_lookup_stops_before_it_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let baseline = zinder_testkit::CanonicalBaseline::new(&chain);
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(&baseline, &activations)?;
+        let mut store = writer.take_canonical_primary()?;
+        let share = store.enable_primary_publication(Duration::from_secs(30))?;
+        let reader =
+            RocksDbCanonicalPrimaryReader::new(share.current_snapshot(), BoundedIoExecutor::new(1));
+        let height = BlockHeight::new(2);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wanted = reader
+            .tree_state_lookup(height, Some(Arc::clone(&cancel)))
+            .await?;
+        assert!(wanted.is_some());
+
+        cancel.store(true, Ordering::Release);
+        let abandoned = reader.tree_state_lookup(height, Some(cancel)).await;
+        assert!(
+            matches!(abandoned, Err(StorageReadError::Cancelled)),
+            "{abandoned:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
