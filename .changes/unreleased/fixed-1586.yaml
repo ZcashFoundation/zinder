@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Local pull-driven compact-block range streams (`GetBlockRange`) now yield every 512 KiB emitted instead of every 32 KiB, preventing multi-chunk dense requests from stalling behind smaller ranges under high concurrency while keeping per-chunk yields active when cold reads are waiting.'
+time: 2026-12-24T18:06:25Z
+custom:
+    Bump: patch
+    PR: "1586"
+    Upgrade: compatible
