@@ -6331,7 +6331,7 @@ dependencies = [
 
 [[package]]
 name = "zinder"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -6395,7 +6395,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-bench"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "clap",
@@ -6448,7 +6448,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-canonical-facts"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "eyre",
  "hex",
@@ -6460,7 +6460,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-cipherscan"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "axum",
  "clap",
@@ -6497,7 +6497,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-client"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6547,7 +6547,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-core"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "base16ct",
  "bech32",
@@ -6574,7 +6574,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-explorer-query"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6617,7 +6617,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-explorer-views"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "clap",
  "eyre",
@@ -6649,7 +6649,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-ingest"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6704,7 +6704,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-lightwalletd"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6768,7 +6768,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-postgres"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6808,7 +6808,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-proto"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "eyre",
  "http-body",
@@ -6823,14 +6823,14 @@ dependencies = [
 
 [[package]]
 name = "zinder-proto-codegen"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "tonic-prost-build",
 ]
 
 [[package]]
 name = "zinder-query"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6878,7 +6878,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-rocksdb-bulk-load"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "parking_lot 0.13.0",
  "rust-rocksdb",
@@ -6890,7 +6890,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-runtime"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "axum",
@@ -6959,7 +6959,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-segment-store"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6986,7 +6986,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-segments"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7007,7 +7007,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-source"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7057,7 +7057,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-store"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -7096,7 +7096,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-testkit"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "async-trait",
  "color-eyre",
@@ -7155,7 +7155,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-projection"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "blake2b_simd",
  "chacha20",
@@ -7168,7 +7168,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-projector"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "clap",
  "eyre",
@@ -7210,7 +7210,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-rocksdb"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 dependencies = [
  "arc-swap",
  "hex",

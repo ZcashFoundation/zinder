@@ -3,4 +3,5 @@ body: "Single-host RocksDB `zinder serve` runs the `light-wallet` and `wallet` p
 time: 2026-12-23T14:55:00.000000000Z
 custom:
     Bump: minor
+    PR: "1578"
     Upgrade: compatible
