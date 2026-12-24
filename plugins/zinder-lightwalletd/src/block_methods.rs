@@ -1944,7 +1944,8 @@ type ColdReadFuture<Message> =
 ///
 /// Serves resident `RWF_NOWAIT` chunks inline up to `256 KiB` without spawning
 /// a producer task or allocating an `mpsc` channel, while yielding every
-/// `32 KiB` emitted for reactor fairness. Falls back lazily to at most one
+/// `512 KiB` emitted for reactor fairness without bouncing every `32 KiB`
+/// frame to the back of the run queue. Falls back lazily to at most one
 /// spawned cold blocking read sized for sequential disk I/O (`512 KiB` to
 /// `1 MiB`). Caps consecutive inline resident chunks when cold blocking reads
 /// are waiting so warm bursts cannot starve cold streams.
@@ -4304,7 +4305,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_stream_serves_resident_32k_quanta_without_blocking_pool() -> Result<(), Status> {
+    fn pull_stream_serves_resident_512k_quanta_without_blocking_pool() -> Result<(), Status> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -4328,7 +4329,7 @@ mod tests {
 
             let mut stream = super::stream_range(
                 &reads,
-                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(20)),
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(64)),
                 false,
                 limit.open().await?,
                 source,
@@ -4337,6 +4338,7 @@ mod tests {
 
             let mut heights = Vec::new();
             let mut yields = 0_usize;
+            let mut yield_after_heights = Vec::new();
             loop {
                 let poll =
                     std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await;
@@ -4346,17 +4348,19 @@ mod tests {
                     Poll::Ready(None) => break,
                     Poll::Pending => {
                         yields += 1;
+                        yield_after_heights.push(heights.last().copied().unwrap_or(0));
                         tokio::task::yield_now().await;
                     }
                 }
             }
-            assert_eq!(heights, (1..=20).collect::<Vec<_>>());
+            assert_eq!(heights, (1..=64).collect::<Vec<_>>());
             assert_eq!(reads.cold_calls.load(Ordering::Acquire), 0);
-            assert!(
-                yields >= 8,
-                "stream must yield between 32 KiB per-poll budgets, got {yields}"
+            assert_eq!(
+                yield_after_heights,
+                vec![32],
+                "opening 256 KiB chunk must drain without 32 KiB yields and yield once at 512 KiB, got {yields} yields"
             );
-            assert_eq!(reads.resident_calls.load(Ordering::Acquire), 2);
+            assert_eq!(reads.resident_calls.load(Ordering::Acquire), 4);
             assert!(
                 reads
                     .resident_budgets
@@ -4422,7 +4426,7 @@ mod tests {
                 .lock()
                 .iter()
                 .all(|&budget| budget >= 512 * 1024),
-            "cold physical I/O budget must stay decoupled from 32 KiB steady quantum"
+            "cold physical I/O budget must stay decoupled from resident yield quantum"
         );
         assert_eq!(limit.cold_readers_waiting(), 1);
 
@@ -4493,13 +4497,13 @@ mod tests {
         let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
 
         // One 16 KiB block per resident chunk finishes each chunk below the
-        // 32 KiB per-poll budget, so cold contention must add fairness yields.
+        // 512 KiB per-poll budget, so cold contention must add fairness yields.
         let mut small_uncontended_reads = test_pull_reads(12);
         small_uncontended_reads.block_payload_bytes = 256 * 1024;
         let (small_uncontended_yields, small_uncontended_double) =
             drain_pull_stream_counting_yields(&limit, &small_uncontended_reads, 6).await?;
         assert!(!small_uncontended_double);
-        assert_eq!(small_uncontended_yields, 2);
+        assert_eq!(small_uncontended_yields, 0);
 
         let cold_guard = limit.enter_cold_read();
         let mut small_contended_reads = test_pull_reads(12);
@@ -4516,14 +4520,15 @@ mod tests {
         );
         drop(cold_guard);
 
-        // When chunk boundaries coincide with the 32 KiB per-poll yield
-        // budget (16 blocks x 16 KiB per 256 KiB chunk), that boundary yield
-        // must also clear the consecutive resident counter so cold contention
-        // does not emit a second consecutive Pending poll.
+        // When a chunk boundary coincides with the 512 KiB per-poll yield
+        // budget (32 blocks x 16 KiB across two 256 KiB chunks), that boundary
+        // yield must also clear the consecutive resident counter so cold
+        // contention does not emit a second consecutive Pending poll.
         let uncontended_reads = test_pull_reads(12);
         let (uncontended_yields, uncontended_double) =
             drain_pull_stream_counting_yields(&limit, &uncontended_reads, 48).await?;
         assert!(!uncontended_double);
+        assert_eq!(uncontended_yields, 1);
 
         let _cold_guard = limit.enter_cold_read();
         let contended_reads = test_pull_reads(12);
@@ -4533,7 +4538,7 @@ mod tests {
             !contended_double,
             "boundary poll-budget yield must not be followed by a second Pending poll under cold contention"
         );
-        assert_eq!(contended_yields, uncontended_yields);
+        assert_eq!(contended_yields, 2);
         Ok(())
     }
 }
