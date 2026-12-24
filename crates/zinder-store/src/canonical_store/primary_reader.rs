@@ -1092,7 +1092,7 @@ impl RocksDbCanonicalPrimarySnapshot {
 
     /// Attempts a non-blocking resident read of an encoded compact block range
     /// directly from immutable sealed-segment readers and the active
-    /// [`LiveTailShieldedCache`] without acquiring a `RocksDB` snapshot.
+    /// live-tail shielded cache without acquiring a `RocksDB` snapshot.
     #[must_use]
     pub fn try_read_encoded_compact_block_range_without_waiting(
         &self,
