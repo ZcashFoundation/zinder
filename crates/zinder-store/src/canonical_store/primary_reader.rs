@@ -53,10 +53,12 @@ use super::{
     TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateVerificationError,
     event_lifecycle::canonical_event_retention_floor_from_db,
     live_commit::event_fence_from_ready,
+    live_tail_cache::{LiveTailCacheBounds, LiveTailShieldedCache},
     reader::CanonicalServingRead,
     settled_segments::{
-        cache::SettledSegmentReaderCache, layout::SettledSegmentIndexEntry,
-        store_access::SegmentStoreContext,
+        cache::SettledSegmentReaderCache,
+        layout::SettledSegmentIndexEntry,
+        store_access::{SegmentStoreContext, find_sealed_segment_in_slice},
     },
 };
 
@@ -119,10 +121,17 @@ struct RetainedCanonicalEpoch {
     superseded_at: Instant,
 }
 
+/// Active published epoch paired with the single generation-scoped
+/// [`LiveTailShieldedCache`] (strictly one `24 MiB` cap under ADR-0005).
+pub(super) struct PublishedPrimaryState {
+    epoch: Arc<CanonicalPublishedEpoch>,
+    live_tail: Arc<LiveTailShieldedCache>,
+}
+
 /// Shared publication state updated by the single canonical writer.
 #[derive(Clone)]
 pub struct CanonicalPrimaryPublication {
-    current: Arc<ArcSwap<CanonicalPublishedEpoch>>,
+    current: Arc<ArcSwap<PublishedPrimaryState>>,
     retained: Arc<RwLock<VecDeque<RetainedCanonicalEpoch>>>,
     notify: Arc<watch::Sender<u64>>,
     epoch_gen: Arc<AtomicU64>,
@@ -144,9 +153,16 @@ impl CanonicalPrimaryPublication {
         let initial_gen = initial.epoch_gen;
         let initial_reorg_gen = initial.reorg_gen;
         let initial_event_floor = initial.oldest_retained_event_sequence;
+        let live_tail = Arc::new(LiveTailShieldedCache::new(LiveTailCacheBounds::from_ready(
+            &initial.ready_evidence,
+            &initial.sealed_segments,
+        )));
         let (notify, _) = watch::channel(initial_gen);
         Self {
-            current: Arc::new(ArcSwap::from_pointee(initial)),
+            current: Arc::new(ArcSwap::from_pointee(PublishedPrimaryState {
+                epoch: Arc::new(initial),
+                live_tail,
+            })),
             retained: Arc::new(RwLock::new(VecDeque::new())),
             notify: Arc::new(notify),
             epoch_gen: Arc::new(AtomicU64::new(initial_gen)),
@@ -201,8 +217,9 @@ impl CanonicalPrimaryPublication {
         })
     }
 
-    /// Publishes an ordinary append `next`, retaining the superseded epoch in
-    /// the bounded metadata ring with zero idle `RocksDB` snapshots.
+    /// Publishes an ordinary append `next`, retaining only the superseded
+    /// epoch metadata in the bounded ring while carrying settled live-tail
+    /// frames into the single active [`LiveTailShieldedCache`].
     pub(super) fn finish_epoch_append(
         &self,
         mut guard: EpochWriteGuard,
@@ -220,6 +237,14 @@ impl CanonicalPrimaryPublication {
         next.epoch_gen = next_gen;
         next.reorg_gen = current_reorg_gen;
         next.published_at = now;
+        let next_bounds =
+            LiveTailCacheBounds::from_ready(&next.ready_evidence, &next.sealed_segments);
+        // Unlike secondary catch-up, the in-process primary writer routes every
+        // suffix replacement through `finish_epoch_reorg`, so an ordinary append
+        // never replaces any block at or below `previous.visible_tip`. `follow_shared`
+        // still drops heights newly covered by `next_bounds.sealed`.
+        let keep_through = previous.epoch.ready_evidence.visible_tip.height;
+        let next_live_tail = Arc::new(previous.live_tail.follow_shared(next_bounds, keep_through));
         self.advance_oldest_retained_event_sequence(next.oldest_retained_event_sequence);
         if self.max_retained_epochs > 0 && !self.epoch_retention.is_zero() {
             let mut ring = self.retained.write();
@@ -230,7 +255,7 @@ impl CanonicalPrimaryPublication {
                 self.epoch_retention,
             );
             ring.push_back(RetainedCanonicalEpoch {
-                epoch: previous,
+                epoch: Arc::clone(&previous.epoch),
                 superseded_at: now,
             });
             while ring.len() > self.max_retained_epochs {
@@ -238,14 +263,18 @@ impl CanonicalPrimaryPublication {
             }
             drop(ring);
         }
-        self.current.store(Arc::new(next));
+        self.current.store(Arc::new(PublishedPrimaryState {
+            epoch: Arc::new(next),
+            live_tail: next_live_tail,
+        }));
         self.epoch_gen.store(next_gen, Ordering::Release);
         guard.finished = true;
         self.notify.send_replace(next_gen);
     }
 
-    /// Publishes a reorg replacement `next`, advancing `reorg_gen` and clearing
-    /// all pre-reorg retained epochs so displaced pinned reads fail closed.
+    /// Publishes a reorg replacement `next`, advancing `reorg_gen`, clearing
+    /// all pre-reorg retained epochs, and replacing the live-tail cache with
+    /// an empty cache so displaced pinned reads fail closed.
     pub(super) fn finish_epoch_reorg(
         &self,
         mut guard: EpochWriteGuard,
@@ -265,8 +294,15 @@ impl CanonicalPrimaryPublication {
         next.epoch_gen = next_gen;
         next.reorg_gen = next_reorg_gen;
         next.published_at = Instant::now();
+        let next_live_tail = Arc::new(LiveTailShieldedCache::new(LiveTailCacheBounds::from_ready(
+            &next.ready_evidence,
+            &next.sealed_segments,
+        )));
         self.advance_oldest_retained_event_sequence(next.oldest_retained_event_sequence);
-        self.current.store(Arc::new(next));
+        self.current.store(Arc::new(PublishedPrimaryState {
+            epoch: Arc::new(next),
+            live_tail: next_live_tail,
+        }));
         self.epoch_gen.store(next_gen, Ordering::Release);
         guard.finished = true;
         self.notify.send_replace(next_gen);
@@ -301,7 +337,7 @@ impl CanonicalPrimaryPublication {
             });
         }
         let current = self.current.load_full();
-        if Arc::ptr_eq(&current, epoch) {
+        if Arc::ptr_eq(&current.epoch, epoch) {
             return Ok(());
         }
         let now = Instant::now();
@@ -335,8 +371,8 @@ impl CanonicalPrimaryPublication {
         let now = Instant::now();
         let current_reorg = self.reorg_gen.load(Ordering::Acquire);
         let current = self.current.load_full();
-        if current.chain_epoch.id == epoch_id {
-            return Some(current);
+        if current.epoch.chain_epoch.id == epoch_id {
+            return Some(Arc::clone(&current.epoch));
         }
         let mut ring = self.retained.write();
         prune_retained_canonical_epochs(&mut ring, current_reorg, now, self.epoch_retention);
@@ -353,6 +389,13 @@ impl CanonicalPrimaryPublication {
     /// Returns the currently published epoch without waiting or locking.
     #[must_use]
     pub fn current(&self) -> Arc<CanonicalPublishedEpoch> {
+        Arc::clone(&self.current.load_full().epoch)
+    }
+
+    /// Returns the currently published epoch paired with its active live-tail
+    /// cache without waiting or locking.
+    #[must_use]
+    pub(super) fn current_state(&self) -> Arc<PublishedPrimaryState> {
         self.current.load_full()
     }
 
@@ -552,12 +595,12 @@ pub struct RocksDbCanonicalPrimarySnapshot {
 }
 
 /// Borrowed view binding a [`CanonicalPrimaryShare`], its captured logical
-/// epoch, and the physical storage epoch matching the acquired `RocksDB`
+/// epoch, and the physical storage state matching the acquired `RocksDB`
 /// snapshot to one active [`BoundedReadSnapshot`].
 pub(super) struct SnapshotBoundCanonicalRead<'a> {
     share: &'a CanonicalPrimaryShare,
     logical_epoch: &'a CanonicalPublishedEpoch,
-    storage_epoch: Arc<CanonicalPublishedEpoch>,
+    storage_state: Arc<PublishedPrimaryState>,
     snapshot: &'a BoundedReadSnapshot<'a, 'a>,
 }
 
@@ -580,10 +623,14 @@ impl CanonicalServingRead for SnapshotBoundCanonicalRead<'_> {
         SegmentStoreContext {
             db: &self.share.bounded_open.db,
             segment_cache: Some(&self.share.segment_cache),
-            sealed_segments: Some(&self.storage_epoch.sealed_segments),
-            sealed_raw_block_segments: Some(&self.storage_epoch.sealed_raw_block_segments),
+            sealed_segments: Some(&self.storage_state.epoch.sealed_segments),
+            sealed_raw_block_segments: Some(&self.storage_state.epoch.sealed_raw_block_segments),
             snapshot: Some(self.snapshot),
         }
+    }
+
+    fn serving_live_tail_cache(&self) -> Option<&LiveTailShieldedCache> {
+        Some(self.storage_state.live_tail.as_ref())
     }
 
     fn serving_stored_set(&self) -> CanonicalStoredSet {
@@ -621,6 +668,79 @@ impl CanonicalServingRead for SnapshotBoundCanonicalRead<'_> {
 
     fn serving_snapshot(&self) -> Option<&Snapshot<'_>> {
         Some(self.snapshot.snapshot())
+    }
+
+    fn serving_visible_tip_limit(&self) -> Option<BlockHeight> {
+        Some(self.logical_epoch.ready_evidence.visible_tip.height)
+    }
+
+    fn serving_visible_event_sequence_limit(&self) -> Option<u64> {
+        Some(self.logical_epoch.ready_evidence.visible_event_sequence)
+    }
+}
+
+/// Snapshot-free view for resident inline compact-block range reads and
+/// immutable sealed-segment unary compact-block reads.
+///
+/// Must only be used for read paths satisfied entirely from immutable
+/// `sealed_segments` files and the active [`LiveTailShieldedCache`] without
+/// touching `RocksDB` column families.
+struct ResidentPrimaryCanonicalRead<'a> {
+    share: &'a CanonicalPrimaryShare,
+    logical_epoch: &'a CanonicalPublishedEpoch,
+    storage_state: &'a PublishedPrimaryState,
+}
+
+impl CanonicalServingRead for ResidentPrimaryCanonicalRead<'_> {
+    fn serving_open(&self) -> &BoundedRocksDbOpen {
+        &self.share.bounded_open
+    }
+
+    fn serving_context(&self) -> SegmentStoreContext<'_> {
+        SegmentStoreContext {
+            db: &self.share.bounded_open.db,
+            segment_cache: Some(&self.share.segment_cache),
+            sealed_segments: Some(&self.storage_state.epoch.sealed_segments),
+            sealed_raw_block_segments: Some(&self.storage_state.epoch.sealed_raw_block_segments),
+            snapshot: None,
+        }
+    }
+
+    fn serving_live_tail_cache(&self) -> Option<&LiveTailShieldedCache> {
+        Some(self.storage_state.live_tail.as_ref())
+    }
+
+    fn serving_stored_set(&self) -> CanonicalStoredSet {
+        self.share.stored_set
+    }
+
+    fn serving_network(&self) -> Network {
+        self.share.build_plan.network()
+    }
+
+    fn serving_build_plan(&self) -> &CanonicalStoreBuildPlan {
+        &self.share.build_plan
+    }
+
+    fn serving_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
+        self.logical_epoch.ready_evidence
+    }
+
+    fn serving_first_subtree_root_index(&self, protocol: ShieldedProtocol) -> u32 {
+        self.share.stored_set.first_subtree_root_index(protocol)
+    }
+
+    fn serving_admits_activations_through(
+        &self,
+        activations: &NetworkUpgradeActivations,
+        height: BlockHeight,
+    ) -> bool {
+        super::activation_schedule::admits_activation_table_through(
+            &self.share.build_plan,
+            self.logical_epoch.activation_schedule.as_ref(),
+            activations,
+            height,
+        )
     }
 
     fn serving_visible_tip_limit(&self) -> Option<BlockHeight> {
@@ -730,11 +850,11 @@ impl RocksDbCanonicalPrimarySnapshot {
     }
 
     /// Acquires a bounded `RocksDB` snapshot paired with the exact published
-    /// `storage_epoch` matching that snapshot's physical layout, retrying a
+    /// `storage_state` matching that snapshot's physical layout, retrying a
     /// bounded number of times when an ordinary append races with acquisition.
-    fn acquire_snapshot_and_storage_epoch(
+    fn acquire_snapshot_and_storage_state(
         &self,
-    ) -> Result<(BoundedReadSnapshot<'_, '_>, Arc<CanonicalPublishedEpoch>), CanonicalStoreError>
+    ) -> Result<(BoundedReadSnapshot<'_, '_>, Arc<PublishedPrimaryState>), CanonicalStoreError>
     {
         for _ in 0..MAX_SNAPSHOT_ACQUIRE_ATTEMPTS {
             self.share
@@ -762,7 +882,7 @@ impl RocksDbCanonicalPrimarySnapshot {
                 .publication
                 .snapshots
                 .acquire(&self.share.bounded_open().db);
-            let storage_epoch = self.share.publication.current();
+            let storage_state = self.share.publication.current_state();
             let gen_after = self.share.publication.epoch_gen.load(Ordering::Acquire);
             let reorg_after = self.share.publication.reorg_gen.load(Ordering::Acquire);
             if self.share.publication.is_poisoned() {
@@ -778,8 +898,8 @@ impl RocksDbCanonicalPrimarySnapshot {
                     reason: "canonical primary reorg raced with snapshot acquisition".to_owned(),
                 });
             }
-            if gen_before == gen_after && storage_epoch.epoch_gen == gen_after {
-                return Ok((snapshot, storage_epoch));
+            if gen_before == gen_after && storage_state.epoch.epoch_gen == gen_after {
+                return Ok((snapshot, storage_state));
             }
             drop(snapshot);
             std::thread::yield_now();
@@ -796,11 +916,11 @@ impl RocksDbCanonicalPrimarySnapshot {
         &self,
         operation: impl FnOnce(&SnapshotBoundCanonicalRead<'_>) -> Result<Output, CanonicalStoreError>,
     ) -> Result<Output, CanonicalStoreError> {
-        let (snapshot, storage_epoch) = self.acquire_snapshot_and_storage_epoch()?;
+        let (snapshot, storage_state) = self.acquire_snapshot_and_storage_state()?;
         let view = SnapshotBoundCanonicalRead {
             share: &self.share,
             logical_epoch: &self.epoch,
-            storage_epoch,
+            storage_state,
             snapshot: &snapshot,
         };
         let outcome = operation(&view);
@@ -891,11 +1011,59 @@ impl RocksDbCanonicalPrimarySnapshot {
     }
 
     /// Reads one pre-encoded compact block by height.
+    ///
+    /// Serves heights covered by immutable sealed segments without acquiring a
+    /// `RocksDB` snapshot, falling back to a bounded snapshot for live-tail
+    /// heights or while a writer commit is in progress.
     pub fn encoded_compact_block_at(
         &self,
         height: BlockHeight,
         selection: CompactBlockSpliceSelection,
     ) -> Result<Option<EncodedBlock>, CanonicalStoreError> {
+        self.share
+            .publication
+            .validate_epoch_for_read(&self.epoch)?;
+        if height > self.epoch.ready_evidence.visible_tip.height {
+            return Ok(None);
+        }
+        let gen_before = self.share.publication.epoch_gen.load(Ordering::Acquire);
+        let reorg_before = self.share.publication.reorg_gen.load(Ordering::Acquire);
+        if reorg_before != self.epoch.reorg_gen {
+            return Err(CanonicalStoreError::ReaderInvalidated {
+                reason: "canonical primary epoch displaced by reorg".to_owned(),
+            });
+        }
+        if (gen_before & 1) == 0 {
+            let storage_state = self.share.publication.current_state();
+            if storage_state.epoch.reorg_gen != self.epoch.reorg_gen {
+                return Err(CanonicalStoreError::ReaderInvalidated {
+                    reason: "canonical primary epoch displaced by reorg".to_owned(),
+                });
+            }
+            if (self.share.publication.epoch_gen.load(Ordering::Acquire) & 1) == 0
+                && find_sealed_segment_in_slice(&storage_state.epoch.sealed_segments, height)
+                    .is_some()
+            {
+                let view = ResidentPrimaryCanonicalRead {
+                    share: &self.share,
+                    logical_epoch: &self.epoch,
+                    storage_state: &storage_state,
+                };
+                let outcome = super::encoded_compact_range::encoded_compact_block_at(
+                    &view, height, selection,
+                );
+                if self.share.publication.is_poisoned()
+                    || self.share.publication.reorg_gen.load(Ordering::Acquire)
+                        != self.epoch.reorg_gen
+                {
+                    return Err(CanonicalStoreError::ReaderInvalidated {
+                        reason: "canonical primary reorg or poison raced with settled block read"
+                            .to_owned(),
+                    });
+                }
+                return outcome;
+            }
+        }
         self.with_bounded_snapshot(|view| view.encoded_compact_block_at(height, selection))
     }
 
@@ -922,27 +1090,51 @@ impl RocksDbCanonicalPrimarySnapshot {
         self.with_bounded_snapshot(|view| view.encoded_compact_block_range_up_to(request, cancel))
     }
 
-    /// Attempts a non-blocking resident read of an encoded compact block range.
+    /// Attempts a non-blocking resident read of an encoded compact block range
+    /// directly from immutable sealed-segment readers and the active
+    /// [`LiveTailShieldedCache`] without acquiring a `RocksDB` snapshot.
     #[must_use]
     pub fn try_read_encoded_compact_block_range_without_waiting(
         &self,
         request: EncodedCompactBlockRangeRequest,
     ) -> Option<Result<EncodedCompactBlockRange, CanonicalStoreError>> {
-        let (snapshot, storage_epoch) = match self.acquire_snapshot_and_storage_epoch() {
-            Ok(pair) => pair,
-            Err(error) => return Some(Err(error)),
-        };
-        let view = SnapshotBoundCanonicalRead {
+        if let Err(error) = self.share.publication.validate_epoch_for_read(&self.epoch) {
+            return Some(Err(error));
+        }
+        let gen_before = self.share.publication.epoch_gen.load(Ordering::Acquire);
+        let reorg_before = self.share.publication.reorg_gen.load(Ordering::Acquire);
+        if reorg_before != self.epoch.reorg_gen {
+            return Some(Err(CanonicalStoreError::ReaderInvalidated {
+                reason: "canonical primary epoch displaced by reorg".to_owned(),
+            }));
+        }
+        if (gen_before & 1) == 1 {
+            return None;
+        }
+        let storage_state = self.share.publication.current_state();
+        if storage_state.epoch.reorg_gen != self.epoch.reorg_gen {
+            return Some(Err(CanonicalStoreError::ReaderInvalidated {
+                reason: "canonical primary epoch displaced by reorg".to_owned(),
+            }));
+        }
+        if (self.share.publication.epoch_gen.load(Ordering::Acquire) & 1) == 1 {
+            return None;
+        }
+        let view = ResidentPrimaryCanonicalRead {
             share: &self.share,
             logical_epoch: &self.epoch,
-            storage_epoch,
-            snapshot: &snapshot,
+            storage_state: &storage_state,
         };
-        let outcome = view.try_read_encoded_compact_block_range_without_waiting(request)?;
-        if let Err(elapsed) = snapshot.check_alive() {
-            return Some(Err(CanonicalStoreError::SnapshotExpired {
-                max_lifetime: self.share.publication.snapshots.max_lifetime(),
-                elapsed,
+        let outcome =
+            super::encoded_compact_range::try_read_encoded_compact_block_range_without_waiting(
+                &view, request,
+            )?;
+        if self.share.publication.is_poisoned()
+            || self.share.publication.reorg_gen.load(Ordering::Acquire) != self.epoch.reorg_gen
+        {
+            return Some(Err(CanonicalStoreError::ReaderInvalidated {
+                reason: "canonical primary reorg or poison raced with resident range read"
+                    .to_owned(),
             }));
         }
         Some(outcome)
@@ -1440,13 +1632,13 @@ impl RocksDbCanonicalPrimarySnapshot {
             next_from: from,
             source,
         };
-        let (snapshot, storage_epoch) = self
-            .acquire_snapshot_and_storage_epoch()
+        let (snapshot, storage_state) = self
+            .acquire_snapshot_and_storage_state()
             .map_err(interrupted)?;
         let view = SnapshotBoundCanonicalRead {
             share: &self.share,
             logical_epoch: &self.epoch,
-            storage_epoch,
+            storage_state,
             snapshot: &snapshot,
         };
         let outcome = super::tree_state_verification::verify_tree_state_checkpoints(
@@ -1713,10 +1905,19 @@ mod tests {
         store
             .record_spent_outputs_through_visible_tip(&mut crate::SpentOutputResolver::default())?;
         let held_snapshot = publication.snapshots.acquire(&share.bounded_open.db);
+        let state_before = std::sync::Arc::new(super::PublishedPrimaryState {
+            epoch: epoch_before.clone(),
+            live_tail: std::sync::Arc::new(super::LiveTailShieldedCache::new(
+                super::LiveTailCacheBounds::from_ready(
+                    &epoch_before.ready_evidence,
+                    &epoch_before.sealed_segments,
+                ),
+            )),
+        });
         let spent_before = SnapshotBoundCanonicalRead {
             share: &share,
             logical_epoch: &epoch_before,
-            storage_epoch: epoch_before.clone(),
+            storage_state: std::sync::Arc::clone(&state_before),
             snapshot: &held_snapshot,
         }
         .block_spent_output_values_at_heights(&[BlockHeight::new(3)])?;
@@ -1756,7 +1957,7 @@ mod tests {
         let view = SnapshotBoundCanonicalRead {
             share: &share,
             logical_epoch: &epoch_before,
-            storage_epoch: epoch_before.clone(),
+            storage_state: state_before,
             snapshot: &held_snapshot,
         };
         assert_eq!(
@@ -1984,11 +2185,12 @@ mod tests {
             .ok_or("primary publication enabled")?
             .clone();
         let epoch = share.current_epoch();
+        let state = publication.current_state();
         let snapshot = publication.snapshots.acquire(&share.bounded_open().db);
         let view = SnapshotBoundCanonicalRead {
             share: &share,
             logical_epoch: &epoch,
-            storage_epoch: epoch.clone(),
+            storage_state: state,
             snapshot: &snapshot,
         };
         let mut visited = 0_usize;

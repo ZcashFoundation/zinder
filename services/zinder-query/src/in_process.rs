@@ -1551,4 +1551,117 @@ mod tests {
         drop(canonical);
         Ok(())
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end single-blocking-thread inline live-tail cache regression test"
+    )]
+    fn warm_inline_live_tail_range_completes_with_sole_blocking_thread_occupied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let b1 = test_block(1, Network::ZcashRegtest.genesis_hash(), [0x21; 32])?;
+        let b1_id = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0x21; 32]));
+        let b2 = test_block(2, b1_id.hash, [0x22; 32])?;
+        let plan = CanonicalStoreBuildPlan::complete(
+            &activations,
+            0,
+            b1_id,
+            RawBlobRetention::None,
+            CanonicalReorgPolicy::new(2)?,
+        )?;
+        let mut builder = RocksDbCanonicalBuilder::create_fresh(
+            dir.path().join("canonical"),
+            plan,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        builder.bulk_load_blocks(&activations, [Ok::<_, std::convert::Infallible>(b1)])?;
+        builder.load_subtree_roots(std::iter::empty())?;
+        builder.confirm_source_tip_checkpoint(&CommitmentTreeCheckpoint::new(
+            b1_id,
+            1,
+            test_frontiers(1)?,
+        ))?;
+        let validated = builder.prepare_cold_certified_publication()?;
+        let pub_req = validated.prepare_baseline(CanonicalBaselinePublication::new(
+            b1_id,
+            UnixTimestampMillis::new(1),
+        ))?;
+        let mut canonical = validated.publish_baseline(pub_req)?;
+        let share = canonical.enable_primary_publication(Duration::from_secs(30))?;
+        let fence = canonical.event_fence();
+        let (canonical, _) = canonical.commit_live_append(
+            CanonicalLiveAppend::new(fence, b2, Vec::new(), b1_id, UnixTimestampMillis::new(2)),
+            &activations,
+        )?;
+        let tracker = share.publication().snapshot_tracker();
+        let io = BoundedIoExecutor::new(1);
+        let reader = RocksDbCanonicalPrimaryReader::new(share.current_snapshot(), io);
+        let request = zinder_store::EncodedCompactBlockRangeRequest {
+            range: zinder_core::BlockHeightRange::inclusive(
+                BlockHeight::new(1),
+                BlockHeight::new(2),
+            ),
+            order: zinder_store::HeightOrder::Ascending,
+            selection: zinder_store::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: false,
+            include_pq_transparent: false,
+            output: zinder_store::EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: true,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let warmed = reader
+                .encoded_compact_block_range_up_to(request, None)
+                .await?
+                .ok_or("blocking warm read must return frames")?;
+            assert_eq!(warmed.block_count, 2);
+
+            let (occupy_tx, occupy_rx) = tokio::sync::oneshot::channel::<()>();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = occupy_rx.blocking_recv();
+            });
+            entered_rx.await?;
+
+            let before_snapshots = tracker.acquired_count();
+            let inline = tokio::time::timeout(Duration::from_secs(2), async {
+                reader.try_read_cached_encoded_compact_block_range(request)
+            })
+            .await?
+            .ok_or("warm inline live-tail range must succeed without blocking pool")??;
+            assert_eq!(inline.block_count, 2);
+            let (
+                zinder_store::EncodedCompactBlockPayload::Blocks(inline_blocks),
+                zinder_store::EncodedCompactBlockPayload::Blocks(warmed_blocks),
+            ) = (&inline.payload, &warmed.payload)
+            else {
+                return Err("expected Blocks payload for encoded range".into());
+            };
+            let inline_bytes: Vec<_> = inline_blocks
+                .iter()
+                .map(zinder_proto::compat::lightwalletd::EncodedBlock::as_length_prefixed)
+                .collect();
+            let warmed_bytes: Vec<_> = warmed_blocks
+                .iter()
+                .map(zinder_proto::compat::lightwalletd::EncodedBlock::as_length_prefixed)
+                .collect();
+            assert_eq!(inline_bytes, warmed_bytes);
+            assert_eq!(tracker.acquired_count(), before_snapshots);
+            assert_eq!(tracker.active_count(), 0);
+
+            let _ = occupy_tx.send(());
+            blocker.await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        drop(canonical);
+        Ok(())
+    }
 }
