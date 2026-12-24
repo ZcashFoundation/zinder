@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Single-process `zinder serve` primary readers now reuse `LiveTailShieldedCache` across live-tail compact-block range reads and skip `RocksDB` snapshot acquisition on resident inline range reads and settled unary `GetBlock` reads.'
+time: 2026-12-24T10:57:14Z
+custom:
+    Bump: patch
+    PR: "1585"
+    Upgrade: compatible

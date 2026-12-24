@@ -12,8 +12,9 @@ use zinder_proto::compat::lightwalletd::EncodedBlock;
 use crate::{HeightOrder, settled_shielded_segment::PoolPresenceMask};
 
 use super::{
-    CanonicalStoreError, encoded_compact_range::encoded_block_from_payload,
-    live_tail::LiveTailShieldedWire,
+    CanonicalStoreError, CanonicalStoreReadyEvidence,
+    encoded_compact_range::encoded_block_from_payload, live_tail::LiveTailShieldedWire,
+    settled_segments::layout::SettledSegmentIndexEntry,
 };
 
 /// Maximum memory retained by one secondary generation's live-tail shielded
@@ -97,6 +98,17 @@ pub(super) struct LiveTailCacheBounds {
 }
 
 impl LiveTailCacheBounds {
+    pub(super) fn from_ready(
+        evidence: &CanonicalStoreReadyEvidence,
+        sealed_segments: &[SettledSegmentIndexEntry],
+    ) -> Self {
+        Self {
+            sealed: sealed_segments.last().map(|entry| entry.end_block.height),
+            settled: evidence.sequence_checkpoint.through().height,
+            visible: evidence.visible_tip.height,
+        }
+    }
+
     fn admits(&self, height: BlockHeight) -> bool {
         self.sealed.is_none_or(|sealed| height > sealed) && height <= self.visible
     }
@@ -218,6 +230,40 @@ impl LiveTailShieldedCache {
             entries.remove_through(sealed);
         }
         entries.remove_above(keep_through.min(bounds.visible));
+        debug_assert!(entries.total_bytes() <= MAX_CACHE_BYTES);
+        Self {
+            bounds,
+            entries: RwLock::new(entries),
+        }
+    }
+
+    /// Clones admitted entries at or below `keep_through` into a fresh cache
+    /// for the next published epoch without disturbing concurrent readers of
+    /// `self`. `EncodedBlock` shares ref-counted `Bytes` buffers.
+    pub(super) fn follow_shared(
+        &self,
+        bounds: LiveTailCacheBounds,
+        keep_through: BlockHeight,
+    ) -> Self {
+        let upper = keep_through.min(bounds.visible);
+        let read = self.entries.read();
+        let mut blocks = BTreeMap::new();
+        let mut frame_bytes = 0usize;
+        for (&height, block) in &read.blocks {
+            if height > upper {
+                break;
+            }
+            if !bounds.admits(height) {
+                continue;
+            }
+            frame_bytes += block.charge();
+            blocks.insert(height, block.clone());
+        }
+        drop(read);
+        let entries = CacheEntries {
+            blocks,
+            frame_bytes,
+        };
         debug_assert!(entries.total_bytes() <= MAX_CACHE_BYTES);
         Self {
             bounds,

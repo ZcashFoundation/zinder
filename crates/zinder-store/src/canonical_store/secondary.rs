@@ -387,7 +387,7 @@ impl RocksDbCanonicalSecondary {
             replay_tail,
             read_caches: Box::new(SecondaryReadCaches {
                 settled: segment_cache,
-                live_tail: Some(LiveTailShieldedCache::new(live_tail_cache_bounds(
+                live_tail: Some(LiveTailShieldedCache::new(LiveTailCacheBounds::from_ready(
                     &ready_evidence,
                     &sealed_segments,
                 ))),
@@ -682,7 +682,8 @@ impl RocksDbCanonicalSecondary {
         if let Ok((_, change)) = &outcome
             && self.read_caches.live_tail.is_none()
         {
-            let bounds = live_tail_cache_bounds(&self.ready_evidence, &self.sealed_segments);
+            let bounds =
+                LiveTailCacheBounds::from_ready(&self.ready_evidence, &self.sealed_segments);
             // Only an unchanged view keeps unsettled frames. An append keeps
             // the frames that were already settled, because no chain event
             // can replace a block at or below a settled tip. Any other
@@ -1468,17 +1469,6 @@ enum ReadyViewChange {
     /// tail was derived again in full, including its periodic full
     /// authentication, or the reader reopened.
     Rederived,
-}
-
-fn live_tail_cache_bounds(
-    evidence: &CanonicalStoreReadyEvidence,
-    sealed_segments: &[SettledSegmentIndexEntry],
-) -> LiveTailCacheBounds {
-    LiveTailCacheBounds {
-        sealed: sealed_segments.last().map(|entry| entry.end_block.height),
-        settled: evidence.sequence_checkpoint.through().height,
-        visible: evidence.visible_tip.height,
-    }
 }
 
 fn require_exact_primary_column_family_metadata(
