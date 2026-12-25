@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Single-process `zinder serve` now resumes its background tree-state densification and verification workers from their on-disk watermarks, scans in rate-paced chunks, and respects the post-construction verification cycle delay instead of re-scanning all historical checkpoints from height 0 on every startup.'
+time: 2026-12-25T20:01:54Z
+custom:
+    Bump: patch
+    PR: "1590"
+    Upgrade: compatible
