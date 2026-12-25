@@ -9,29 +9,26 @@
 //! task handles so the host [`zinder_runtime::SupervisedRuntime`] supervises
 //! every background task by name.
 
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use zinder_core::{BlockHeight, NetworkUpgradeActivations};
+use zinder_core::NetworkUpgradeActivations;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessState, StartupPhase};
 use zinder_source::{MempoolSource, NodeSource};
 use zinder_store::{
     CanonicalBuildLock, CanonicalPrimaryShare, CanonicalReorgPolicy, CanonicalStoreError,
     DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, MempoolEventRetentionConfig, SpentOutputResolver,
-    TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
-    TreeStateCheckpointRowVerification, TreeStateVerificationError,
 };
 
 use crate::{
-    CanonicalControlHandle, CanonicalStoreDamage, CanonicalStoreDamageSignal,
-    DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, HistoricalWorkGate, LiveMempoolOwner,
-    MempoolRetentionSettings, SpentOutputRunWriteError, SpentOutputRunWriter,
-    TreeStateDensificationConfig, TreeStateStrideWriteError, TreeStateStrideWriter,
+    CanonicalControlHandle, CanonicalStoreDamageSignal, DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL,
+    HistoricalWorkGate, LiveMempoolOwner, MempoolRetentionSettings, SpentOutputRunWriteError,
+    SpentOutputRunWriter, TreeStateDensificationConfig, TreeStateStrideWriter,
     TreeStateVerificationConfig, canonical_control_channel, follow_admitted_canonical_store,
     mempool_ready_channel, run_live_mempool_owner, run_mempool_retention,
     spawn_node_endpoint_monitor, spawn_runtime_memory_metrics_task,
-    tree_state_verification::{WatermarkFile, damage_readiness_cause},
+    tree_state_verification::{PassSettings, damage_readiness_cause},
 };
 
 use super::{
@@ -42,14 +39,9 @@ use super::{
 
 const WORKER_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const WORKER_GATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const DENSIFICATION_CAUGHT_UP_POLL_INTERVAL: Duration = Duration::from_mins(5);
-const DENSIFICATION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const SPENT_OUTPUT_CAUGHT_UP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SPENT_OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const SPENT_OUTPUT_REFUSED_BACKOFF: Duration = Duration::from_secs(1);
-const VERIFICATION_CYCLE_INTERVAL: Duration = Duration::from_hours(1);
-const VERIFICATION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const VERIFICATION_BATCH_ROWS: u32 = 32;
 
 /// Handles returned once the in-process canonical primary store is admitted and
 /// ready to serve reads directly with zero secondary `RocksDB` instances.
@@ -209,7 +201,6 @@ pub async fn start_in_process_ingest(
                 })
             })?
             .map_err(crate::CanonicalWriterError::from)?;
-            let predecessor_height = store.build_plan().history_predecessor().block_id.height;
             let node_source: Arc<dyn NodeSource> = Arc::new(nodes.clone());
             let mut core_tasks = Vec::new();
             let mut optional_tasks = Vec::new();
@@ -268,7 +259,7 @@ pub async fn start_in_process_ingest(
                         canonical_control.clone(),
                         Arc::clone(&network_upgrade_activations),
                         command_config.tree_state_densification,
-                        predecessor_height,
+                        command_config.runtime_config.storage_path.clone(),
                         historical_work_gate.clone(),
                         cancel.clone(),
                     ),
@@ -295,7 +286,6 @@ pub async fn start_in_process_ingest(
                         command_config.runtime_config.storage_path.clone(),
                         store_damage.clone(),
                         historical_work_gate,
-                        writer_readiness.clone(),
                         cancel.clone(),
                     ),
                 ));
@@ -365,17 +355,6 @@ async fn sleep_or_cancel(cancel: &CancellationToken, duration: Duration) -> bool
     }
 }
 
-fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn pacing_pause(units: u32, max_per_second: NonZeroU32) -> Duration {
-    Duration::from_secs_f64(f64::from(units) / f64::from(max_per_second.get()))
-}
-
 async fn wait_for_gate_or_cancel(
     gate: &HistoricalWorkGate,
     allow_while_closed: impl Fn() -> bool,
@@ -394,155 +373,32 @@ async fn wait_for_gate_or_cancel(
     }
 }
 
-async fn persist_verification_watermark(
-    watermark_file: WatermarkFile,
-    next_height: BlockHeight,
-    damage: Option<CanonicalStoreDamage>,
-    last_completed_at_unix_secs: Option<u64>,
-) {
-    let outcome = tokio::task::spawn_blocking(move || {
-        watermark_file.write(next_height, damage, last_completed_at_unix_secs)
-    })
-    .await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(
-                target: "zinder::ingest",
-                event = "in_process_verification_watermark_write_failed",
-                error = %error,
-                "failed to persist in-process tree-state verification watermark"
-            );
-        }
-        Err(join_error) => {
-            tracing::warn!(
-                target: "zinder::ingest",
-                event = "in_process_verification_watermark_join_failed",
-                error = %join_error,
-                "in-process tree-state verification watermark write task panicked"
-            );
-        }
-    }
-}
-
 /// Spawns a primary-backed tree-state densification worker that opens zero
 /// secondary `RocksDB` instances.
 #[expect(
-    clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "single background loop keeps stride lookup, densification, commit, pacing, and cancellation handling together"
+    reason = "delegating wrapper mirrors the explicit runtime dependencies of the shared pass"
 )]
 pub fn spawn_in_process_tree_state_densification<W: TreeStateStrideWriter>(
     canonical: CanonicalPrimaryShare,
     writer: W,
     activations: Arc<NetworkUpgradeActivations>,
     config: TreeStateDensificationConfig,
-    history_predecessor_height: BlockHeight,
+    canonical_primary_path: PathBuf,
     historical_work_gate: HistoricalWorkGate,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut cursor = history_predecessor_height;
-        loop {
-            if wait_for_gate_or_cancel(&historical_work_gate, || false, &cancel).await {
-                return;
-            }
-            let snap = canonical.current_snapshot();
-            let activations_ref = Arc::clone(&activations);
-            let selection = config.selection;
-            let step = tokio::task::spawn_blocking(move || {
-                let Some(stride) = snap.next_tree_state_stride(cursor, selection)? else {
-                    return Ok(None);
-                };
-                if snap.tree_state_stride_satisfied(stride.end_height(), selection)? {
-                    return Ok(Some((stride, None)));
-                }
-                let densified =
-                    snap.densify_tree_state_stride(stride, selection, &activations_ref)?;
-                Ok::<_, CanonicalStoreError>(Some((stride, Some(densified))))
-            })
-            .await;
-
-            match step {
-                Ok(Ok(Some((stride, Some(densified))))) => {
-                    let blocks = stride
-                        .end_height()
-                        .value()
-                        .saturating_sub(stride.seed_height().value());
-                    let committed = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return,
-                        outcome = writer.commit_tree_state_stride(densified) => outcome,
-                    };
-                    match committed {
-                        Ok(_) => {
-                            cursor = stride.end_height();
-                            let pause = pacing_pause(blocks, config.max_blocks_per_second);
-                            if !pause.is_zero() && sleep_or_cancel(&cancel, pause).await {
-                                return;
-                            }
-                        }
-                        Err(TreeStateStrideWriteError::Integrity { reason }) => {
-                            tracing::warn!(
-                                target: "zinder::ingest",
-                                event = "in_process_densification_integrity_skip",
-                                end_height = stride.end_height().value(),
-                                reason = %reason,
-                                "skipping tree-state stride that contradicted stored checkpoints"
-                            );
-                            cursor = stride.end_height();
-                        }
-                        Err(TreeStateStrideWriteError::Unavailable { reason }) => {
-                            tracing::debug!(
-                                target: "zinder::ingest",
-                                event = "in_process_densification_retry",
-                                reason = %reason,
-                                retry_interval_seconds = DENSIFICATION_RETRY_INTERVAL.as_secs(),
-                                "retrying tree-state stride commit"
-                            );
-                            if sleep_or_cancel(&cancel, DENSIFICATION_RETRY_INTERVAL).await {
-                                return;
-                            }
-                        }
-                    }
-                }
-                Ok(Ok(Some((stride, None)))) => {
-                    cursor = stride.end_height();
-                }
-                Ok(Ok(None)) => {
-                    if sleep_or_cancel(&cancel, DENSIFICATION_CAUGHT_UP_POLL_INTERVAL).await {
-                        return;
-                    }
-                }
-                Ok(Err(error)) if is_retryable_snapshot_error(&error) => {
-                    if sleep_or_cancel(&cancel, WORKER_RETRY_BACKOFF).await {
-                        return;
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        target: "zinder::ingest",
-                        event = "in_process_densification_failed",
-                        error = %error,
-                        retry_interval_seconds = DENSIFICATION_RETRY_INTERVAL.as_secs(),
-                        "in-process tree-state densification step failed; retrying"
-                    );
-                    if sleep_or_cancel(&cancel, DENSIFICATION_RETRY_INTERVAL).await {
-                        return;
-                    }
-                }
-                Err(join_error) => {
-                    tracing::error!(
-                        target: "zinder::ingest",
-                        event = "in_process_densification_join_failed",
-                        error = %join_error,
-                        "in-process tree-state densification task panicked"
-                    );
-                    return;
-                }
-            }
-        }
-    })
+    tokio::spawn(
+        crate::tree_state_densification::run_primary_tree_state_densification(
+            canonical,
+            canonical_primary_path,
+            writer,
+            activations,
+            config,
+            historical_work_gate,
+            cancel,
+        ),
+    )
 }
 
 /// Spawns a primary-backed spent-output recording worker that opens zero
@@ -650,12 +506,11 @@ pub fn spawn_in_process_spent_output_recording<W: SpentOutputRunWriter>(
 
 /// Spawns a primary-backed tree-state verification worker that opens zero
 /// secondary `RocksDB` instances, persists detected damage to the watermark
-/// file, and parks admission on `writer_readiness`.
+/// file, and parks admission on the gate's readiness.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "single background verification loop keeps batch checks, damage persistence, readiness parking, pacing, and cancellation together"
+    reason = "delegating wrapper mirrors the explicit runtime dependencies of the shared pass"
 )]
 pub fn spawn_in_process_tree_state_verification(
     canonical: CanonicalPrimaryShare,
@@ -664,179 +519,22 @@ pub fn spawn_in_process_tree_state_verification(
     canonical_primary_path: PathBuf,
     store_damage: CanonicalStoreDamageSignal,
     historical_work_gate: HistoricalWorkGate,
-    writer_readiness: ComposedReadiness,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let manifest_sha256 = canonical
-            .current_snapshot()
-            .ready_evidence()
-            .construction_manifest_sha256;
-        let watermark_file = WatermarkFile::new(&canonical_primary_path, manifest_sha256);
-        let mut cursor = BlockHeight::new(0);
-        let mut last_completed_at: Option<u64> = None;
-        let batch_rows =
-            NonZeroU32::new(VERIFICATION_BATCH_ROWS.min(config.max_rows_per_second.get()))
-                .unwrap_or(NonZeroU32::MIN);
-        loop {
-            if wait_for_gate_or_cancel(
-                &historical_work_gate,
-                || store_damage.current().is_some(),
-                &cancel,
-            )
-            .await
-            {
-                return;
-            }
-            let snap = canonical.current_snapshot();
-            let activations_ref = Arc::clone(&activations);
-            let recorded_damage = store_damage.current();
-            let step = tokio::task::spawn_blocking(move || {
-                if let Some(damage) = recorded_damage
-                    && let Some(height) = damage.height()
-                {
-                    let row = snap
-                        .verify_tree_state_checkpoint_at(height, &activations_ref)
-                        .map_err(|source| TreeStateVerificationError {
-                            verified_rows: 0,
-                            next_from: height,
-                            source,
-                        })?;
-                    return Ok::<_, TreeStateVerificationError>(Err(row));
-                }
-                snap.verify_tree_state_checkpoints(cursor, batch_rows, &activations_ref)
-                    .map(Ok)
-            })
-            .await;
-
-            match step {
-                Ok(Ok(Ok(report))) => {
-                    if let Some(mismatch) = report.mismatch {
-                        let damage = CanonicalStoreDamage::from(&mismatch);
-                        store_damage.report(damage);
-                        let _ = writer_readiness.park_admission_unless_parked(
-                            ReadinessState::not_ready(damage_readiness_cause(damage)),
-                        );
-                        persist_verification_watermark(
-                            watermark_file.clone(),
-                            report.next_from,
-                            Some(damage),
-                            last_completed_at,
-                        )
-                        .await;
-                        cursor = report.next_from;
-                        if sleep_or_cancel(&cancel, VERIFICATION_RETRY_INTERVAL).await {
-                            return;
-                        }
-                    } else if report.reached_settled_tip {
-                        if store_damage.current().is_some() {
-                            store_damage.clear();
-                        }
-                        let completed_at = unix_now_secs();
-                        last_completed_at = Some(completed_at);
-                        cursor = BlockHeight::new(0);
-                        persist_verification_watermark(
-                            watermark_file.clone(),
-                            cursor,
-                            None,
-                            last_completed_at,
-                        )
-                        .await;
-                        if sleep_or_cancel(&cancel, VERIFICATION_CYCLE_INTERVAL).await {
-                            return;
-                        }
-                    } else {
-                        cursor = report.next_from;
-                        let pause = pacing_pause(report.verified_rows, config.max_rows_per_second);
-                        if !pause.is_zero() && sleep_or_cancel(&cancel, pause).await {
-                            return;
-                        }
-                    }
-                }
-                Ok(Ok(Err(TreeStateCheckpointRowVerification::Mismatch(mismatch)))) => {
-                    let damage = CanonicalStoreDamage::from(&mismatch);
-                    store_damage.report(damage);
-                    let _ = writer_readiness.park_admission_unless_parked(
-                        ReadinessState::not_ready(damage_readiness_cause(damage)),
-                    );
-                    persist_verification_watermark(
-                        watermark_file.clone(),
-                        mismatch.height,
-                        Some(damage),
-                        last_completed_at,
-                    )
-                    .await;
-                    if sleep_or_cancel(&cancel, VERIFICATION_RETRY_INTERVAL).await {
-                        return;
-                    }
-                }
-                Ok(Ok(Err(TreeStateCheckpointRowVerification::Absent))) => {
-                    let height = recorded_damage
-                        .and_then(CanonicalStoreDamage::height)
-                        .unwrap_or(cursor);
-                    let mismatch = TreeStateCheckpointMismatch {
-                        height,
-                        kind: TreeStateCheckpointMismatchKind::Row,
-                        pool: recorded_damage.and_then(|damage| damage.pool),
-                        reason: "the tree-state checkpoint recorded as damaged is no longer stored"
-                            .to_owned(),
-                    };
-                    let damage = CanonicalStoreDamage::from(&mismatch);
-                    store_damage.report(damage);
-                    let _ = writer_readiness.park_admission_unless_parked(
-                        ReadinessState::not_ready(damage_readiness_cause(damage)),
-                    );
-                    persist_verification_watermark(
-                        watermark_file.clone(),
-                        height,
-                        Some(damage),
-                        last_completed_at,
-                    )
-                    .await;
-                    if sleep_or_cancel(&cancel, VERIFICATION_RETRY_INTERVAL).await {
-                        return;
-                    }
-                }
-                Ok(Ok(Err(TreeStateCheckpointRowVerification::Intact))) => {
-                    store_damage.clear();
-                    cursor = BlockHeight::new(0);
-                    persist_verification_watermark(
-                        watermark_file.clone(),
-                        cursor,
-                        None,
-                        last_completed_at,
-                    )
-                    .await;
-                }
-                Ok(Err(error)) if is_retryable_snapshot_error(&error.source) => {
-                    if sleep_or_cancel(&cancel, WORKER_RETRY_BACKOFF).await {
-                        return;
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        target: "zinder::ingest",
-                        event = "in_process_verification_failed",
-                        error = %error,
-                        retry_interval_seconds = VERIFICATION_RETRY_INTERVAL.as_secs(),
-                        "in-process tree-state verification step failed; retrying"
-                    );
-                    if sleep_or_cancel(&cancel, VERIFICATION_RETRY_INTERVAL).await {
-                        return;
-                    }
-                }
-                Err(join_error) => {
-                    tracing::error!(
-                        target: "zinder::ingest",
-                        event = "in_process_verification_join_failed",
-                        error = %join_error,
-                        "in-process tree-state verification task panicked"
-                    );
-                    return;
-                }
-            }
-        }
-    })
+    let settings = PassSettings {
+        network_upgrade_activations: activations,
+        gate: historical_work_gate,
+        store_damage,
+        config,
+    };
+    tokio::spawn(
+        crate::tree_state_verification::run_primary_tree_state_verification(
+            canonical,
+            canonical_primary_path,
+            settings,
+            cancel,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1027,7 +725,7 @@ mod tests {
             control.clone(),
             Arc::clone(&activations),
             TreeStateDensificationConfig::default(),
-            BlockHeight::new(0),
+            canonical_path.clone(),
             gate.clone(),
             cancel.clone(),
         );
@@ -1044,7 +742,6 @@ mod tests {
             canonical_path.clone(),
             damage.clone(),
             gate.clone(),
-            writer_readiness.clone(),
             cancel.clone(),
         );
 
@@ -1058,13 +755,16 @@ mod tests {
 
         // An Absent row recorded as damaged must remain damaged and persist.
         let missing_damage =
-            CanonicalStoreDamage::from(&zinder_store::TreeStateCheckpointMismatch {
+            crate::CanonicalStoreDamage::from(&zinder_store::TreeStateCheckpointMismatch {
                 height: BlockHeight::new(99),
                 kind: zinder_store::TreeStateCheckpointMismatchKind::Row,
                 pool: None,
                 reason: "seed missing damaged row".to_owned(),
             });
-        damage.report(missing_damage);
+        let manifest_sha256 = store.ready_evidence().construction_manifest_sha256;
+        crate::tree_state_verification::WatermarkFile::new(&canonical_path, manifest_sha256)
+            .write(BlockHeight::new(99), Some(missing_damage), None)?;
+        let damage = CanonicalStoreDamageSignal::recorded_in(&canonical_path);
         let recheck_cancel = CancellationToken::new();
         let recheck = spawn_in_process_tree_state_verification(
             share,
@@ -1073,12 +773,13 @@ mod tests {
             canonical_path.clone(),
             damage.clone(),
             gate,
-            writer_readiness,
             recheck_cancel.clone(),
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), recheck).await??;
         assert_eq!(
-            damage.current().and_then(CanonicalStoreDamage::height),
+            damage
+                .current()
+                .and_then(crate::CanonicalStoreDamage::height),
             Some(BlockHeight::new(99))
         );
         assert!(!readiness.report().is_ready);
@@ -1088,11 +789,11 @@ mod tests {
         ));
         let reloaded = CanonicalStoreDamageSignal::recorded_in(&canonical_path);
         assert_eq!(
-            reloaded.current().and_then(CanonicalStoreDamage::height),
+            reloaded
+                .current()
+                .and_then(crate::CanonicalStoreDamage::height),
             Some(BlockHeight::new(99))
         );
-        recheck_cancel.cancel();
-        recheck.await?;
         drop(store);
         Ok(())
     }

@@ -51,10 +51,10 @@ use zinder_core::{BlockHeight, NetworkUpgradeActivations, ShieldedProtocol};
 use zinder_postgres::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
 use zinder_runtime::{ReadinessCause, ReadinessState};
 use zinder_store::{
-    CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention, RocksDbResourceBudget,
-    RocksDbTreeStateVerifier, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch,
-    TreeStateCheckpointMismatchKind, TreeStateCheckpointRowVerification,
-    TreeStateCheckpointVerification,
+    CanonicalPrimaryShare, CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention,
+    RocksDbResourceBudget, RocksDbTreeStateVerifier, TREE_STATE_CHECKPOINT_STRIDE,
+    TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
+    TreeStateCheckpointRowVerification, TreeStateCheckpointVerification,
 };
 pub use zinder_store::{CanonicalStoreDamage, CanonicalStoreDamageSite};
 
@@ -278,6 +278,33 @@ async fn run_tree_state_verification(
         gate: context.gate,
         store_damage: context.store_damage,
         config: context.config,
+    };
+    VerificationPass::resume(store, recorded, settings)
+        .run(&cancel)
+        .await;
+}
+
+/// Runs the verification pass directly against a shared primary store without
+/// opening secondary `RocksDB` instances.
+pub(crate) async fn run_primary_tree_state_verification(
+    canonical: CanonicalPrimaryShare,
+    canonical_primary_path: PathBuf,
+    settings: PassSettings,
+    cancel: CancellationToken,
+) {
+    if !settings.config.enabled {
+        log_disabled(settings.store_damage.current());
+        return;
+    }
+    let expected_manifest = canonical
+        .current_snapshot()
+        .ready_evidence()
+        .construction_manifest_sha256;
+    let watermark_file = WatermarkFile::new(&canonical_primary_path, expected_manifest);
+    let recorded = watermark_file.recorded();
+    let store = PrimaryCheckpointStore {
+        canonical,
+        watermark_file,
     };
     VerificationPass::resume(store, recorded, settings)
         .run(&cancel)
@@ -613,13 +640,118 @@ impl CheckpointStore for RocksDbCheckpointStore {
         damage: Option<CanonicalStoreDamage>,
         last_completed_at_unix_secs: Option<u64>,
     ) -> Result<(), String> {
-        let watermark_file = self.watermark_file.clone();
+        write_watermark_file(
+            self.watermark_file.clone(),
+            next_from,
+            damage,
+            last_completed_at_unix_secs,
+        )
+        .await
+    }
+}
+
+fn is_retryable_snapshot_error(error: &CanonicalStoreError) -> bool {
+    matches!(
+        error,
+        CanonicalStoreError::ReaderInvalidated { .. } | CanonicalStoreError::SnapshotExpired { .. }
+    )
+}
+
+async fn write_watermark_file(
+    watermark_file: WatermarkFile,
+    next_from: BlockHeight,
+    damage: Option<CanonicalStoreDamage>,
+    last_completed_at_unix_secs: Option<u64>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        watermark_file.write(next_from, damage, last_completed_at_unix_secs)
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|written| written.map_err(|error| error.to_string()))
+}
+
+/// Primary-backed verifier using ephemeral bounded snapshots on the shared
+/// single-process canonical store, paired with the watermark file beside it.
+struct PrimaryCheckpointStore {
+    canonical: CanonicalPrimaryShare,
+    watermark_file: WatermarkFile,
+}
+
+impl CheckpointStore for PrimaryCheckpointStore {
+    fn record_location(&self) -> String {
+        self.watermark_file.path.display().to_string()
+    }
+
+    async fn verify_from(
+        &self,
+        from: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointVerification, StepFailure> {
+        let canonical = self.canonical.clone();
+        let activations = Arc::clone(activations);
         tokio::task::spawn_blocking(move || {
-            watermark_file.write(next_from, damage, last_completed_at_unix_secs)
+            let mut checked = canonical.current_snapshot().verify_tree_state_checkpoints(
+                from,
+                STEP_ROWS,
+                &activations,
+            );
+            if matches!(
+                &checked,
+                Err(error)
+                    if error.verified_rows == 0 && is_retryable_snapshot_error(&error.source)
+            ) {
+                checked = canonical.current_snapshot().verify_tree_state_checkpoints(
+                    from,
+                    STEP_ROWS,
+                    &activations,
+                );
+            }
+            checked.map_err(|error| StepFailure {
+                verified_rows: error.verified_rows,
+                next_from: Some(error.next_from),
+                reason: error.to_string(),
+            })
         })
         .await
-        .map_err(|error| error.to_string())
-        .and_then(|written| written.map_err(|error| error.to_string()))
+        .map_err(StepFailure::before_any_row)?
+    }
+
+    async fn verify_at(
+        &self,
+        height: BlockHeight,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<TreeStateCheckpointRowVerification, String> {
+        let canonical = self.canonical.clone();
+        let activations = Arc::clone(activations);
+        tokio::task::spawn_blocking(move || {
+            let mut checked = canonical
+                .current_snapshot()
+                .verify_tree_state_checkpoint_at(height, &activations);
+            if matches!(&checked, Err(error) if is_retryable_snapshot_error(error)) {
+                checked = canonical
+                    .current_snapshot()
+                    .verify_tree_state_checkpoint_at(height, &activations);
+            }
+            checked.map_err(|error: CanonicalStoreError| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn write_record(
+        &self,
+        next_from: BlockHeight,
+        damage: Option<CanonicalStoreDamage>,
+        last_completed_at_unix_secs: Option<u64>,
+    ) -> Result<(), String> {
+        write_watermark_file(
+            self.watermark_file.clone(),
+            next_from,
+            damage,
+            last_completed_at_unix_secs,
+        )
+        .await
     }
 }
 

@@ -50,7 +50,8 @@ use super::{
     EncodedCompactBlockRangeRequest, HeightOrder, LocatedTransactionBlob, RocksDbCanonicalStore,
     ServedTreeState, SpentOutputResolver, SpentOutputRun, TreeStateCheckpointRowVerification,
     TreeStateCheckpointSelection, TreeStateCheckpointVerification, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateVerificationError,
+    TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateStrideScan,
+    TreeStateVerificationError,
     event_lifecycle::canonical_event_retention_floor_from_db,
     live_commit::event_fence_from_ready,
     live_tail_cache::{LiveTailCacheBounds, LiveTailShieldedCache},
@@ -1547,6 +1548,25 @@ impl RocksDbCanonicalPrimarySnapshot {
     ) -> Result<bool, CanonicalStoreError> {
         self.with_bounded_snapshot(|view| {
             super::tree_state_densification::stride_ending_at_satisfied(view, end, selection)
+        })
+    }
+
+    /// Scans settled strides from `from` until `read_budget` checkpoint-row or
+    /// compact-block reads are spent or the first unsettled stride is reached,
+    /// using cache-bypassing snapshot reads.
+    pub fn scan_tree_state_strides(
+        &self,
+        from: BlockHeight,
+        selection: TreeStateCheckpointSelection,
+        read_budget: NonZeroU32,
+    ) -> Result<TreeStateStrideScan, CanonicalStoreError> {
+        self.with_bounded_snapshot(|view| {
+            super::tree_state_densification::scan_tree_state_strides(
+                view,
+                from,
+                selection,
+                read_budget,
+            )
         })
     }
 

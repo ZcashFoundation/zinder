@@ -1035,6 +1035,217 @@ async fn replays_the_writer_did_not_commit_are_charged_against_the_rate() -> eyr
     Ok(())
 }
 
+/// Primary snapshots honor the same stride-scan read budget and unsettled-tip
+/// signal as direct primary and secondary readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_snapshot_scan_tree_state_strides_honors_read_budget() -> eyre::Result<()> {
+    let harness = Harness::new()?;
+    harness
+        .run_pass_to_completion(EVERY_BLOCK, &Hooks::default())
+        .await?;
+    let budget = |reads: u32| NonZeroU32::new(reads).ok_or_else(|| eyre::eyre!("zero budget"));
+    let mut primary = harness
+        .fixture
+        .lock()
+        .as_mut()
+        .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
+        .take_canonical_primary()?;
+    let share = primary.enable_primary_publication(Duration::from_secs(30))?;
+    let snap = share.current_snapshot();
+
+    let one_stride = snap.scan_tree_state_strides(BlockHeight::new(0), EVERY_BLOCK, budget(1)?)?;
+    let direct_one =
+        primary.scan_tree_state_strides(BlockHeight::new(0), EVERY_BLOCK, budget(1)?)?;
+    eyre::ensure!(
+        one_stride.examined == 1
+            && one_stride.reads == 100
+            && one_stride.examined == direct_one.examined
+            && one_stride.reads == direct_one.reads,
+        "primary snapshot budget-1 scan returned examined={} reads={}, direct returned examined={} reads={}",
+        one_stride.examined,
+        one_stride.reads,
+        direct_one.examined,
+        direct_one.reads
+    );
+    let all = snap.scan_tree_state_strides(BlockHeight::new(0), EVERY_BLOCK, budget(10_000)?)?;
+    eyre::ensure!(
+        all.examined == 3 && all.reached_unsettled,
+        "primary snapshot full scan examined {} strides (reached_unsettled={})",
+        all.examined,
+        all.reached_unsettled
+    );
+    drop(primary);
+    Ok(())
+}
+
+/// The in-process worker resumes at a verified watermark without rescanning or
+/// densifying earlier sparse strides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_pass_resumes_from_watermark_without_rescanning_prior_strides()
+-> eyre::Result<()> {
+    let harness = Harness::new()?;
+    let activations = Arc::new(harness.activations.clone());
+    let manifest_sha256 = harness.manifest_sha256()?;
+    let primary_path = harness.primary_path()?;
+    // Densify only the third stride (200..=300) so the watermark at 300 is
+    // verifiable while strides 0..=100 and 100..=200 remain intentionally sparse.
+    harness.with_primary(|primary| {
+        let third_stride = primary
+            .next_tree_state_stride(BlockHeight::new(200), EVERY_BLOCK)?
+            .ok_or_else(|| eyre::eyre!("expected unsettled stride starting at 200"))?;
+        let densified =
+            primary.densify_tree_state_stride(third_stride, EVERY_BLOCK, &activations)?;
+        primary.commit_tree_state_stride(&densified)?;
+        Ok(())
+    })?;
+    harness.write_watermark(&serde_json::json!({
+        "version": 1,
+        "construction_manifest_sha256": manifest_sha256,
+        "selection": "every-block",
+        "through_height": DENSIFIED_THROUGH,
+        "complete": false,
+    }))?;
+
+    let mut primary = harness
+        .fixture
+        .lock()
+        .as_mut()
+        .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
+        .take_canonical_primary()?;
+    let share = primary.enable_primary_publication(Duration::from_secs(30))?;
+    let writer = UnavailableWriter::default();
+    let attempts = Arc::clone(&writer.attempts);
+    let cancel = CancellationToken::new();
+    let task = zinder_ingest::runtime::in_process::spawn_in_process_tree_state_densification(
+        share,
+        writer,
+        activations,
+        TreeStateDensificationConfig {
+            enabled: true,
+            during_construction: false,
+            selection: EVERY_BLOCK,
+            workers: NonZeroU32::new(2).ok_or_else(|| eyre::eyre!("zero workers"))?,
+            max_blocks_per_second: NonZeroU32::MAX,
+        },
+        primary_path,
+        following_tip_gate(),
+        cancel.clone(),
+    );
+
+    let finished = tokio::time::timeout(PASS_DEADLINE, async {
+        loop {
+            if harness.watermark().is_ok_and(|watermark| {
+                watermark["through_height"] == DENSIFIED_THROUGH && watermark["complete"] == true
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    task.await?;
+    finished.map_err(|_| eyre::eyre!("in-process pass did not resume and catch up in time"))?;
+
+    eyre::ensure!(
+        attempts.load(Ordering::SeqCst) == 0,
+        "in-process pass committed strides despite watermark at {DENSIFIED_THROUGH}"
+    );
+    eyre::ensure!(
+        stored_checkpoint_heights(&primary, 50, 50)?.is_empty(),
+        "stride below the verified watermark must not have been densified"
+    );
+    let watermark = harness.watermark()?;
+    eyre::ensure!(
+        watermark["through_height"] == DENSIFIED_THROUGH && watermark["complete"] == true,
+        "expected complete watermark at {DENSIFIED_THROUGH}, got {watermark}"
+    );
+    drop(primary);
+    Ok(())
+}
+
+/// Without a watermark, the in-process worker scans in bounded chunks,
+/// densifies every settled stride, and writes a complete watermark file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_pass_densifies_strides_and_writes_watermark() -> eyre::Result<()> {
+    struct PrimaryCommitWriter {
+        primary: Arc<Mutex<zinder_store::RocksDbCanonicalStore>>,
+    }
+
+    impl TreeStateStrideWriter for PrimaryCommitWriter {
+        fn commit_tree_state_stride(
+            &self,
+            stride: DensifiedTreeStateStride,
+        ) -> impl std::future::Future<
+            Output = Result<TreeStateStrideCommit, TreeStateStrideWriteError>,
+        > + Send {
+            let outcome = self
+                .primary
+                .lock()
+                .commit_tree_state_stride(&stride)
+                .map_err(|error| TreeStateStrideWriteError::Unavailable {
+                    reason: error.to_string(),
+                });
+            std::future::ready(outcome)
+        }
+    }
+
+    let harness = Harness::new()?;
+    let primary_path = harness.primary_path()?;
+    let activations = Arc::new(harness.activations.clone());
+    let mut primary = harness
+        .fixture
+        .lock()
+        .as_mut()
+        .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
+        .take_canonical_primary()?;
+    let share = primary.enable_primary_publication(Duration::from_secs(30))?;
+    let primary = Arc::new(Mutex::new(primary));
+    let cancel = CancellationToken::new();
+    let task = zinder_ingest::runtime::in_process::spawn_in_process_tree_state_densification(
+        share,
+        PrimaryCommitWriter {
+            primary: Arc::clone(&primary),
+        },
+        Arc::clone(&activations),
+        TreeStateDensificationConfig {
+            enabled: true,
+            during_construction: false,
+            selection: EVERY_BLOCK,
+            workers: NonZeroU32::new(2).ok_or_else(|| eyre::eyre!("zero workers"))?,
+            max_blocks_per_second: NonZeroU32::MAX,
+        },
+        primary_path,
+        following_tip_gate(),
+        cancel.clone(),
+    );
+
+    let completed = tokio::time::timeout(PASS_DEADLINE, async {
+        loop {
+            if harness.watermark().is_ok_and(|watermark| {
+                watermark["through_height"] == DENSIFIED_THROUGH && watermark["complete"] == true
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    task.await?;
+    completed.map_err(|_| eyre::eyre!("in-process pass did not complete and write watermark"))?;
+
+    let store = primary.lock();
+    for height in 0..=DENSIFIED_THROUGH {
+        eyre::ensure!(
+            stored_checkpoint_heights(&store, height, height)?.len() == 1,
+            "height {height} missing checkpoint after in-process densification"
+        );
+    }
+    drop(store);
+    Ok(())
+}
+
 /// A writer that never commits and counts the strides offered to it.
 #[derive(Default)]
 struct UnavailableWriter {

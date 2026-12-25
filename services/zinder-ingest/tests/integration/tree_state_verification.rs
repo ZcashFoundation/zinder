@@ -752,3 +752,117 @@ async fn recent_completion_watermark_defers_first_cycle_on_restart() -> eyre::Re
     tokio::time::timeout(PASS_DEADLINE, task).await??;
     Ok(())
 }
+
+fn open_primary_for_in_process_verification(
+    store: &PublishedStore,
+) -> eyre::Result<(
+    zinder_store::RocksDbCanonicalStore,
+    zinder_store::CanonicalPrimaryShare,
+)> {
+    let mut primary = zinder_store::RocksDbCanonicalStore::open_ready(
+        &store.primary_path,
+        &store.activations,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(TEST_REORG_WINDOW)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let share = primary.enable_primary_publication(Duration::from_secs(30))?;
+    Ok((primary, share))
+}
+
+/// A recently completed verification watermark defers the first cycle on
+/// single-process startup, matching the secondary-backed pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_verification_defers_recently_completed_cycle() -> eyre::Result<()> {
+    let store = PublishedStore::new()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    store.write_watermark(&serde_json::json!({
+        "version": 1,
+        "construction_manifest_sha256": store.manifest_sha256,
+        "next_height": 0,
+        "last_completed_at_unix_secs": now,
+    }))?;
+    store.flip_first_root_byte(DAMAGED_HEIGHT)?;
+    let (primary, share) = open_primary_for_in_process_verification(&store)?;
+    let store_damage = CanonicalStoreDamageSignal::recorded_in(&store.primary_path);
+    let cancel = CancellationToken::new();
+    let task = zinder_ingest::runtime::in_process::spawn_in_process_tree_state_verification(
+        share,
+        Arc::new(store.activations.clone()),
+        TreeStateVerificationConfig {
+            enabled: true,
+            max_rows_per_second: std::num::NonZeroU32::MAX,
+        },
+        store.primary_path.clone(),
+        store_damage.clone(),
+        following_tip_gate(),
+        cancel.clone(),
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    eyre::ensure!(
+        store_damage.current().is_none(),
+        "a recent completion watermark must defer verification instead of sweeping on startup"
+    );
+    cancel.cancel();
+    tokio::time::timeout(PASS_DEADLINE, task).await??;
+    let unchanged = store.watermark()?;
+    eyre::ensure!(
+        unchanged["next_height"] == 0 && unchanged["last_completed_at_unix_secs"] == now,
+        "deferred cycle must not overwrite watermark: {unchanged}"
+    );
+    drop(primary);
+    Ok(())
+}
+
+/// A mid-cycle verification watermark resumes single-process verification from
+/// the recorded height instead of restarting at height 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_verification_resumes_mid_cycle() -> eyre::Result<()> {
+    let store = PublishedStore::new()?;
+    store.flip_first_root_byte(100)?;
+    store.write_watermark(&serde_json::json!({
+        "version": 1,
+        "construction_manifest_sha256": store.manifest_sha256,
+        "next_height": 200,
+    }))?;
+    let (primary, share) = open_primary_for_in_process_verification(&store)?;
+    let store_damage = CanonicalStoreDamageSignal::recorded_in(&store.primary_path);
+    let cancel = CancellationToken::new();
+    let task = zinder_ingest::runtime::in_process::spawn_in_process_tree_state_verification(
+        share,
+        Arc::new(store.activations.clone()),
+        TreeStateVerificationConfig {
+            enabled: true,
+            max_rows_per_second: std::num::NonZeroU32::MAX,
+        },
+        store.primary_path.clone(),
+        store_damage.clone(),
+        following_tip_gate(),
+        cancel.clone(),
+    );
+
+    let completed = tokio::time::timeout(PASS_DEADLINE, async {
+        loop {
+            if store.watermark().is_ok_and(|watermark| {
+                watermark["next_height"] == 0 && watermark["last_completed_at_unix_secs"].is_u64()
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    tokio::time::timeout(PASS_DEADLINE, task).await??;
+    completed.map_err(|_| eyre::eyre!("resumed in-process verification did not complete"))?;
+    eyre::ensure!(
+        store_damage.current().is_none(),
+        "resumed cycle from height 200 must skip damaged row at height 100"
+    );
+    drop(primary);
+    Ok(())
+}
