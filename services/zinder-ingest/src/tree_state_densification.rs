@@ -28,10 +28,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_store::{
-    CanonicalReorgPolicy, CanonicalStoreError, DensifiedTreeStateStride,
+    CanonicalPrimaryShare, CanonicalReorgPolicy, CanonicalStoreError, DensifiedTreeStateStride,
     MAX_TREE_STATE_STRIDE_SCAN_READS, RawBlobRetention, RocksDbCanonicalSecondary,
     RocksDbCanonicalStore, RocksDbResourceBudget, TREE_STATE_CHECKPOINT_STRIDE,
-    TreeStateCheckpointSelection, TreeStateStride, TreeStateStrideCommit,
+    TreeStateCheckpointSelection, TreeStateStride, TreeStateStrideCommit, TreeStateStrideScan,
 };
 
 use crate::{
@@ -238,24 +238,98 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
     else {
         return;
     };
+    let store = SecondaryDensificationStore::new(opening, secondary);
+    run_densification_pass(
+        store,
+        context.canonical_primary_path,
+        context.writer,
+        context.network_upgrade_activations,
+        context.config,
+        context.gate,
+        coverage_complete,
+        cancel,
+    )
+    .await;
+}
+
+/// Runs the densification pass directly against a shared primary store without
+/// opening secondary `RocksDB` instances.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "primary entrypoint mirrors the explicit runtime dependencies of the shared pass"
+)]
+pub(crate) async fn run_primary_tree_state_densification<Writer: TreeStateStrideWriter>(
+    canonical: CanonicalPrimaryShare,
+    canonical_primary_path: PathBuf,
+    writer: Writer,
+    activations: Arc<NetworkUpgradeActivations>,
+    config: TreeStateDensificationConfig,
+    gate: HistoricalWorkGate,
+    cancel: CancellationToken,
+) {
+    if !config.enabled {
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "tree_state_densification_disabled",
+            "tree-state densification is disabled by configuration"
+        );
+        return;
+    }
+    let coverage_complete = metrics::gauge!(COVERAGE_COMPLETE_METRIC);
+    coverage_complete.set(0.0);
+    let store = PrimaryDensificationStore::new(canonical);
+    run_densification_pass(
+        store,
+        canonical_primary_path,
+        writer,
+        activations,
+        config,
+        gate,
+        coverage_complete,
+        cancel,
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared runner threads the store, writer, config, gate, and cancellation token into one loop"
+)]
+async fn run_densification_pass<Store: DensificationStore, Writer: TreeStateStrideWriter>(
+    store: Store,
+    canonical_primary_path: PathBuf,
+    writer: Writer,
+    activations: Arc<NetworkUpgradeActivations>,
+    config: TreeStateDensificationConfig,
+    gate: HistoricalWorkGate,
+    coverage_complete: metrics::Gauge,
+    cancel: CancellationToken,
+) {
     tracing::info!(
         target: "zinder::ingest",
         event = "tree_state_densification_started",
-        selection = ?context.config.selection,
-        workers = context.config.workers.get(),
-        max_blocks_per_second = context.config.max_blocks_per_second.get(),
+        selection = ?config.selection,
+        workers = config.workers.get(),
+        max_blocks_per_second = config.max_blocks_per_second.get(),
         "tree-state densification started"
     );
-    let mut pass = DensificationPass::resume(opening, secondary, &context, coverage_complete).await;
+    let mut pass = DensificationPass::resume(
+        store,
+        canonical_primary_path,
+        activations,
+        config,
+        coverage_complete,
+    )
+    .await;
     loop {
-        if !context.gate.is_open() {
+        if !gate.is_open() {
             pass.release_idle_reader();
         }
-        if wait_until_historical_work_or_cancelled(&context.gate, &cancel).await {
+        if wait_until_historical_work_or_cancelled(&gate, &cancel).await {
             pass.release_idle_reader();
             return;
         }
-        let pause = match pass.step(&context.writer, &cancel).await {
+        let pause = match pass.step(&writer, &cancel).await {
             Ok(StepOutcome::Progressed) => continue,
             Ok(StepOutcome::Cancelled) => {
                 pass.release_idle_reader();
@@ -286,109 +360,64 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
     }
 }
 
-enum StepOutcome {
-    Progressed,
-    CaughtUp(BlockHeight),
-    Cancelled,
+fn is_retryable_snapshot_error(error: &CanonicalStoreError) -> bool {
+    matches!(
+        error,
+        CanonicalStoreError::ReaderInvalidated { .. } | CanonicalStoreError::SnapshotExpired { .. }
+    )
 }
 
-/// Resumable state of one run of the pass.
-///
-/// A run resumes at its verified watermark, or at the first stride when there
-/// is none, and scans forward in bounded chunks. Later scans start where the
-/// previous one ended, so only newly settled strides are examined again. A
-/// stride skipped as an integrity failure holds the watermark below it, so the
-/// next run examines it again.
-struct DensificationPass {
+/// Where the densification pass verifies its watermark, scans strides, and
+/// replays incomplete strides.
+trait DensificationStore: Send + Sync + 'static {
+    fn predecessor_height(&self) -> BlockHeight;
+
+    fn expected_manifest(&self) -> [u8; 32];
+
+    fn release_idle_reader(&mut self) {}
+
+    fn verify_watermark(
+        &self,
+        file: WatermarkFile,
+    ) -> impl Future<Output = Result<Option<DensificationWatermark>, String>> + Send;
+
+    fn scan_chunk(
+        &mut self,
+        from: BlockHeight,
+        selection: TreeStateCheckpointSelection,
+        read_budget: NonZeroU32,
+    ) -> impl Future<Output = Result<(TreeStateStrideScan, BlockHeight), String>> + Send;
+
+    fn replay(
+        &mut self,
+        strides: &[TreeStateStride],
+        selection: TreeStateCheckpointSelection,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> impl Future<
+        Output = Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String>,
+    > + Send;
+}
+
+/// A `RocksDB` canonical secondary opened on demand and dropped while idle.
+struct SecondaryDensificationStore {
     opening: SecondaryOpening,
     expected_manifest: [u8; 32],
-    secondary: Option<Arc<RwLock<RocksDbCanonicalSecondary>>>,
-    activations: Arc<NetworkUpgradeActivations>,
-    config: TreeStateDensificationConfig,
-    watermark_file: WatermarkFile,
-    /// Strides found by scanning and not yet committed or skipped.
-    queue: VecDeque<TreeStateStride>,
-    /// Height the next scan chunk starts from.
-    scan_from: BlockHeight,
-    /// Settled tip observed when the scan reached the first unsettled stride.
-    scanned_settled_tip: Option<BlockHeight>,
-    /// Height of the history predecessor, below every stride end.
     predecessor_height: BlockHeight,
-    /// Lowest seed of a stride skipped as an integrity failure in this run.
-    damaged_floor: Option<BlockHeight>,
-    /// Height the watermark file records for this run's selection.
-    watermark: Option<DensificationWatermark>,
-    last_watermark_write: Instant,
-    coverage_complete: metrics::Gauge,
-    /// Whether completion was confirmed since the last discovery of incomplete coverage.
-    coverage_confirmed: bool,
+    secondary: Option<Arc<RwLock<RocksDbCanonicalSecondary>>>,
 }
 
-impl DensificationPass {
-    /// Starts a run at the recorded watermark when the stored rows confirm it.
-    async fn resume<Writer: TreeStateStrideWriter>(
-        opening: SecondaryOpening,
-        secondary: RocksDbCanonicalSecondary,
-        context: &TreeStateDensificationContext<Writer>,
-        coverage_complete: metrics::Gauge,
-    ) -> Self {
+impl SecondaryDensificationStore {
+    fn new(opening: SecondaryOpening, secondary: RocksDbCanonicalSecondary) -> Self {
         let predecessor_height = secondary.build_plan().history_predecessor().block_id.height;
         let expected_manifest = secondary.ready_evidence().construction_manifest_sha256;
-        let secondary = Arc::new(RwLock::new(secondary));
-        let watermark_file = WatermarkFile::new(
-            &context.canonical_primary_path,
-            expected_manifest,
-            context.config.selection,
-        );
-        let watermark = {
-            let secondary = Arc::clone(&secondary);
-            let watermark_file = watermark_file.clone();
-            let verified =
-                tokio::task::spawn_blocking(move || watermark_file.verified(&secondary.read()))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|verified| verified.map_err(|error| error.to_string()));
-            verified.unwrap_or_else(|reason| {
-                tracing::warn!(
-                    target: "zinder::ingest",
-                    event = "tree_state_densification_resume_failed",
-                    reason = %reason,
-                    "tree-state densification could not check its recorded progress and scans every settled stride"
-                );
-                None
-            })
-        };
-        if let Some(watermark) = watermark {
-            metrics::gauge!("zinder_ingest_tree_state_densification_watermark_height")
-                .set(f64::from(watermark.through.value()));
-        }
         Self {
             opening,
             expected_manifest,
-            secondary: Some(secondary),
-            activations: Arc::clone(&context.network_upgrade_activations),
-            config: context.config,
-            watermark_file,
-            queue: VecDeque::new(),
-            scan_from: watermark.map_or(BlockHeight::new(0), |watermark| watermark.through),
-            scanned_settled_tip: None,
             predecessor_height,
-            damaged_floor: None,
-            watermark,
-            last_watermark_write: Instant::now(),
-            coverage_complete,
-            coverage_confirmed: watermark.is_some_and(|watermark| watermark.complete),
+            secondary: Some(Arc::new(RwLock::new(secondary))),
         }
     }
 
-    /// Drops the idle secondary handle so quiet periods retain no `RocksDB`
-    /// table readers or replay memory.
-    fn release_idle_reader(&mut self) {
-        self.secondary = None;
-    }
-
-    /// Returns the open secondary handle, opening and validating it on demand
-    /// when released while idle.
     async fn ensure_secondary_caught_up(
         &mut self,
     ) -> Result<Arc<RwLock<RocksDbCanonicalSecondary>>, String> {
@@ -419,6 +448,306 @@ impl DensificationPass {
         let shared = Arc::new(RwLock::new(opened));
         self.secondary = Some(Arc::clone(&shared));
         Ok(shared)
+    }
+}
+
+impl DensificationStore for SecondaryDensificationStore {
+    fn predecessor_height(&self) -> BlockHeight {
+        self.predecessor_height
+    }
+
+    fn expected_manifest(&self) -> [u8; 32] {
+        self.expected_manifest
+    }
+
+    fn release_idle_reader(&mut self) {
+        self.secondary = None;
+    }
+
+    async fn verify_watermark(
+        &self,
+        file: WatermarkFile,
+    ) -> Result<Option<DensificationWatermark>, String> {
+        let Some(secondary) = self.secondary.as_ref().map(Arc::clone) else {
+            return Err("secondary handle missing while verifying watermark".to_owned());
+        };
+        tokio::task::spawn_blocking(move || {
+            file.verified(|end, selection| {
+                secondary.read().tree_state_stride_satisfied(end, selection)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn scan_chunk(
+        &mut self,
+        from: BlockHeight,
+        selection: TreeStateCheckpointSelection,
+        read_budget: NonZeroU32,
+    ) -> Result<(TreeStateStrideScan, BlockHeight), String> {
+        let secondary = self.ensure_secondary_caught_up().await?;
+        tokio::task::spawn_blocking(move || {
+            let admitted = secondary.read();
+            let scan = admitted.scan_tree_state_strides(from, selection, read_budget)?;
+            let settled_tip = admitted
+                .ready_evidence()
+                .sequence_checkpoint
+                .through()
+                .height;
+            drop(admitted);
+            Ok::<_, CanonicalStoreError>((scan, settled_tip))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn replay(
+        &mut self,
+        strides: &[TreeStateStride],
+        selection: TreeStateCheckpointSelection,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
+        let secondary = self.ensure_secondary_caught_up().await?;
+        let replays = strides.iter().map(|stride| {
+            let secondary = Arc::clone(&secondary);
+            let activations = Arc::clone(activations);
+            let stride = *stride;
+            tokio::task::spawn_blocking(move || {
+                let started_at = Instant::now();
+                let replay =
+                    secondary
+                        .read()
+                        .densify_tree_state_stride(stride, selection, &activations);
+                metrics::histogram!(
+                    "zinder_ingest_tree_state_densification_stride_duration_seconds"
+                )
+                .record(started_at.elapsed());
+                replay
+            })
+        });
+        futures_util::future::join_all(replays)
+            .await
+            .into_iter()
+            .map(|joined| joined.map_err(|error| error.to_string()))
+            .collect()
+    }
+}
+
+/// Primary-backed densification reader that uses ephemeral bounded snapshots
+/// on the shared single-process canonical store without opening secondaries.
+struct PrimaryDensificationStore {
+    canonical: CanonicalPrimaryShare,
+    expected_manifest: [u8; 32],
+    predecessor_height: BlockHeight,
+}
+
+impl PrimaryDensificationStore {
+    fn new(canonical: CanonicalPrimaryShare) -> Self {
+        let predecessor_height = canonical
+            .history_bounds()
+            .preceding_checkpoint()
+            .map_or(BlockHeight::new(0), |checkpoint| checkpoint.height);
+        let expected_manifest = canonical
+            .current_snapshot()
+            .ready_evidence()
+            .construction_manifest_sha256;
+        Self {
+            canonical,
+            expected_manifest,
+            predecessor_height,
+        }
+    }
+}
+
+impl DensificationStore for PrimaryDensificationStore {
+    fn predecessor_height(&self) -> BlockHeight {
+        self.predecessor_height
+    }
+
+    fn expected_manifest(&self) -> [u8; 32] {
+        self.expected_manifest
+    }
+
+    async fn verify_watermark(
+        &self,
+        file: WatermarkFile,
+    ) -> Result<Option<DensificationWatermark>, String> {
+        let canonical = self.canonical.clone();
+        tokio::task::spawn_blocking(move || {
+            file.verified(|end, selection| {
+                let first = canonical
+                    .current_snapshot()
+                    .tree_state_stride_satisfied(end, selection);
+                if matches!(&first, Err(error) if is_retryable_snapshot_error(error)) {
+                    return canonical
+                        .current_snapshot()
+                        .tree_state_stride_satisfied(end, selection);
+                }
+                first
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn scan_chunk(
+        &mut self,
+        from: BlockHeight,
+        selection: TreeStateCheckpointSelection,
+        read_budget: NonZeroU32,
+    ) -> Result<(TreeStateStrideScan, BlockHeight), String> {
+        let canonical = self.canonical.clone();
+        tokio::task::spawn_blocking(move || {
+            for attempt in 0..2 {
+                let snap = canonical.current_snapshot();
+                match snap.scan_tree_state_strides(from, selection, read_budget) {
+                    Ok(scan) => {
+                        let settled_tip =
+                            snap.ready_evidence().sequence_checkpoint.through().height;
+                        return Ok((scan, settled_tip));
+                    }
+                    Err(error) if attempt == 0 && is_retryable_snapshot_error(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(CanonicalStoreError::ReaderInvalidated {
+                reason: "tree-state stride scan exhausted snapshot retries".to_owned(),
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn replay(
+        &mut self,
+        strides: &[TreeStateStride],
+        selection: TreeStateCheckpointSelection,
+        activations: &Arc<NetworkUpgradeActivations>,
+    ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
+        let replays = strides.iter().map(|stride| {
+            let canonical = self.canonical.clone();
+            let activations = Arc::clone(activations);
+            let stride = *stride;
+            tokio::task::spawn_blocking(move || {
+                let started_at = Instant::now();
+                let mut replay = canonical.current_snapshot().densify_tree_state_stride(
+                    stride,
+                    selection,
+                    &activations,
+                );
+                if matches!(&replay, Err(error) if is_retryable_snapshot_error(error)) {
+                    replay = canonical.current_snapshot().densify_tree_state_stride(
+                        stride,
+                        selection,
+                        &activations,
+                    );
+                }
+                metrics::histogram!(
+                    "zinder_ingest_tree_state_densification_stride_duration_seconds"
+                )
+                .record(started_at.elapsed());
+                replay
+            })
+        });
+        futures_util::future::join_all(replays)
+            .await
+            .into_iter()
+            .map(|joined| joined.map_err(|error| error.to_string()))
+            .collect()
+    }
+}
+
+enum StepOutcome {
+    Progressed,
+    CaughtUp(BlockHeight),
+    Cancelled,
+}
+
+/// Resumable state of one run of the pass.
+///
+/// A run resumes at its verified watermark, or at the first stride when there
+/// is none, and scans forward in bounded chunks. Later scans start where the
+/// previous one ended, so only newly settled strides are examined again. A
+/// stride skipped as an integrity failure holds the watermark below it, so the
+/// next run examines it again.
+struct DensificationPass<Store> {
+    store: Store,
+    activations: Arc<NetworkUpgradeActivations>,
+    config: TreeStateDensificationConfig,
+    watermark_file: WatermarkFile,
+    /// Strides found by scanning and not yet committed or skipped.
+    queue: VecDeque<TreeStateStride>,
+    /// Height the next scan chunk starts from.
+    scan_from: BlockHeight,
+    /// Settled tip observed when the scan reached the first unsettled stride.
+    scanned_settled_tip: Option<BlockHeight>,
+    /// Height of the history predecessor, below every stride end.
+    predecessor_height: BlockHeight,
+    /// Lowest seed of a stride skipped as an integrity failure in this run.
+    damaged_floor: Option<BlockHeight>,
+    /// Height the watermark file records for this run's selection.
+    watermark: Option<DensificationWatermark>,
+    last_watermark_write: Instant,
+    coverage_complete: metrics::Gauge,
+    /// Whether completion was confirmed since the last discovery of incomplete coverage.
+    coverage_confirmed: bool,
+}
+
+impl<Store: DensificationStore> DensificationPass<Store> {
+    /// Starts a run at the recorded watermark when the stored rows confirm it.
+    async fn resume(
+        store: Store,
+        canonical_primary_path: PathBuf,
+        activations: Arc<NetworkUpgradeActivations>,
+        config: TreeStateDensificationConfig,
+        coverage_complete: metrics::Gauge,
+    ) -> Self {
+        let predecessor_height = store.predecessor_height();
+        let expected_manifest = store.expected_manifest();
+        let watermark_file =
+            WatermarkFile::new(&canonical_primary_path, expected_manifest, config.selection);
+        let watermark = store
+            .verify_watermark(watermark_file.clone())
+            .await
+            .unwrap_or_else(|reason| {
+                tracing::warn!(
+                    target: "zinder::ingest",
+                    event = "tree_state_densification_resume_failed",
+                    reason = %reason,
+                    "tree-state densification could not check its recorded progress and scans every settled stride"
+                );
+                None
+            });
+        if let Some(watermark) = watermark {
+            metrics::gauge!("zinder_ingest_tree_state_densification_watermark_height")
+                .set(f64::from(watermark.through.value()));
+        }
+        Self {
+            store,
+            activations,
+            config,
+            watermark_file,
+            queue: VecDeque::new(),
+            scan_from: watermark.map_or(BlockHeight::new(0), |watermark| watermark.through),
+            scanned_settled_tip: None,
+            predecessor_height,
+            damaged_floor: None,
+            watermark,
+            last_watermark_write: Instant::now(),
+            coverage_complete,
+            coverage_confirmed: watermark.is_some_and(|watermark| watermark.complete),
+        }
+    }
+
+    /// Drops any idle secondary handle so quiet periods retain no `RocksDB`
+    /// table readers or replay memory.
+    fn release_idle_reader(&mut self) {
+        self.store.release_idle_reader();
     }
 
     /// Densifies and commits up to one queued stride per worker, or scans one
@@ -458,7 +787,11 @@ impl DensificationPass {
             .queue
             .drain(..workers.min(self.queue.len()))
             .collect::<Vec<_>>();
-        let replays = match self.catch_up_and_replay(&batch).await {
+        let replays = match self
+            .store
+            .replay(&batch, self.config.selection, &self.activations)
+            .await
+        {
             Ok(replays) => replays,
             Err(reason) => {
                 for retried in batch.iter().rev() {
@@ -497,28 +830,13 @@ impl DensificationPass {
         Ok(StepOutcome::Progressed)
     }
 
-    /// Catches the secondary up and examines one chunk of settled strides, up
-    /// to [`SCAN_CHUNK_READS`] reads, on a blocking thread, returning the
-    /// reads it made.
+    /// Examines one chunk of settled strides, up to [`SCAN_CHUNK_READS`] reads,
+    /// returning the reads it made.
     async fn scan_chunk(&mut self) -> Result<u32, String> {
-        let secondary = self.ensure_secondary_caught_up().await?;
         let selection = self.config.selection;
         let from = self.scan_from;
         let read_budget = NonZeroU32::new(SCAN_CHUNK_READS).unwrap_or(NonZeroU32::MIN);
-        let (scan, settled_tip) = tokio::task::spawn_blocking(move || {
-            let admitted = secondary.read();
-            let scan = admitted.scan_tree_state_strides(from, selection, read_budget)?;
-            let settled_tip = admitted
-                .ready_evidence()
-                .sequence_checkpoint
-                .through()
-                .height;
-            drop(admitted);
-            Ok::<_, CanonicalStoreError>((scan, settled_tip))
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+        let (scan, settled_tip) = self.store.scan_chunk(from, selection, read_budget).await?;
         if !scan.incomplete.is_empty() || !scan.damaged.is_empty() {
             self.coverage_complete.set(0.0);
             self.coverage_confirmed = false;
@@ -531,46 +849,6 @@ impl DensificationPass {
         self.scanned_settled_tip = scan.reached_unsettled.then_some(settled_tip);
         record_remaining(self.queue.len());
         Ok(scan.reads)
-    }
-
-    /// Catches the secondary up to the primary, so a long queue never reads
-    /// files the primary has since compacted away, then replays `strides`.
-    async fn catch_up_and_replay(
-        &mut self,
-        strides: &[TreeStateStride],
-    ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
-        let secondary = self.ensure_secondary_caught_up().await?;
-        self.replay(&secondary, strides).await
-    }
-
-    async fn replay(
-        &self,
-        secondary: &Arc<RwLock<RocksDbCanonicalSecondary>>,
-        strides: &[TreeStateStride],
-    ) -> Result<Vec<Result<DensifiedTreeStateStride, CanonicalStoreError>>, String> {
-        let replays = strides.iter().map(|stride| {
-            let secondary = Arc::clone(secondary);
-            let activations = Arc::clone(&self.activations);
-            let selection = self.config.selection;
-            let stride = *stride;
-            tokio::task::spawn_blocking(move || {
-                let started_at = Instant::now();
-                let replay =
-                    secondary
-                        .read()
-                        .densify_tree_state_stride(stride, selection, &activations);
-                metrics::histogram!(
-                    "zinder_ingest_tree_state_densification_stride_duration_seconds"
-                )
-                .record(started_at.elapsed());
-                replay
-            })
-        });
-        futures_util::future::join_all(replays)
-            .await
-            .into_iter()
-            .map(|joined| joined.map_err(|error| error.to_string()))
-            .collect()
     }
 
     /// Commits one replayed stride, returning the rows written.
@@ -814,7 +1092,10 @@ impl WatermarkFile {
     /// selection in the stored rows.
     fn verified(
         &self,
-        secondary: &RocksDbCanonicalSecondary,
+        mut is_stride_satisfied: impl FnMut(
+            BlockHeight,
+            TreeStateCheckpointSelection,
+        ) -> Result<bool, CanonicalStoreError>,
     ) -> Result<Option<DensificationWatermark>, CanonicalStoreError> {
         let Ok(encoded) = std::fs::read(&self.path) else {
             return Ok(None);
@@ -837,7 +1118,7 @@ impl WatermarkFile {
         let height = BlockHeight::new(record.through_height);
         let satisfied = height.value().is_multiple_of(TREE_STATE_CHECKPOINT_STRIDE)
             && height.value() > 0
-            && match secondary.tree_state_stride_satisfied(height, self.selection) {
+            && match is_stride_satisfied(height, self.selection) {
                 Ok(satisfied) => satisfied,
                 Err(CanonicalStoreError::PublicationRefused { .. }) => false,
                 Err(error) => return Err(error),

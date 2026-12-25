@@ -391,7 +391,7 @@ impl RocksDbCanonicalStore {
     }
 }
 
-fn scan_tree_state_strides(
+pub(super) fn scan_tree_state_strides(
     store: &impl CanonicalServingRead,
     from: BlockHeight,
     selection: TreeStateCheckpointSelection,
