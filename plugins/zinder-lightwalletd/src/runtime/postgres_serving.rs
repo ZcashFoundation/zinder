@@ -53,6 +53,7 @@ pub(super) async fn run_postgres_wallet(
     let serving_readiness = WalletServingReadiness::for_postgres(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
+    let startup_cancel = runtime.shutdown_requested();
     let cancel = runtime.stopping();
     let mut ops_handle = spawn_ops_endpoint_for(
         crate::runtime::SERVICE.name,
@@ -67,7 +68,7 @@ pub(super) async fn run_postgres_wallet(
     let node_broadcast = build_node_broadcast(config.broadcaster.as_ref(), &config.node_fallbacks)?;
     let opening = open_initial_postgres_wallet_pair(&config, &serving_readiness);
     let opened = tokio::select! {
-        () = cancel.cancelled() => return Ok(()),
+        () = startup_cancel.cancelled() => return Ok(()),
         opened = opening => opened?,
         stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
             stopped?;
@@ -271,6 +272,7 @@ pub(super) async fn run_postgres_canonical(
     let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
+    let startup_cancel = runtime.shutdown_requested();
     let cancel = runtime.stopping();
     let mut ops_handle = spawn_ops_endpoint_for(
         crate::runtime::SERVICE.name,
@@ -284,7 +286,7 @@ pub(super) async fn run_postgres_canonical(
     let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
     let opening = open_initial_postgres_reader(&config, &serving_readiness);
     let (pg_reader, initial_snapshot, initial_fence) = tokio::select! {
-        () = cancel.cancelled() => return Ok(()),
+        () = startup_cancel.cancelled() => return Ok(()),
         opened = opening => opened?,
         stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
             stopped?;
