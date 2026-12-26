@@ -1646,7 +1646,7 @@ pub(super) fn read_recorded_through(
 ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
     let db = &store.serving_open().db;
     let family = column_family(db, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY)?;
-    let read_options = store.serving_read_options(store_access::uncached_read_options());
+    let read_options = store.serving_read_options(store_access::uncached_bounded_read_options());
     // A raw iterator reads the last key without copying its row.
     let mut rows = db.raw_iterator_cf_opt(&family, read_options);
     rows.seek_to_last();

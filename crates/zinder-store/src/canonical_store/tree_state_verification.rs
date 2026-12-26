@@ -332,7 +332,8 @@ pub(super) fn verify_tree_state_checkpoints(
         .map_err(|source| interrupted(&verification, source))?;
     let header_family = column_family(db, BLOCK_HEADER_COLUMN_FAMILY)
         .map_err(|source| interrupted(&verification, source))?;
-    let mut checkpoint_read_options = store.serving_read_options(super::uncached_read_options());
+    let mut checkpoint_read_options =
+        store.serving_read_options(super::uncached_bounded_read_options());
     checkpoint_read_options.set_verify_checksums(true);
     // A scan of heights through the settled tip ends where a scan from the
     // height above it starts, so it never reads an entry above settlement,
@@ -429,7 +430,7 @@ fn verify_checkpoint_batch(
         .filter(|(height, _)| *height != predecessor.block_id.height)
         .map(|(height, _)| encode_block_position(*height))
         .collect();
-    let mut options = store.serving_read_options(super::uncached_read_options());
+    let mut options = store.serving_read_options(super::uncached_bounded_read_options());
     options.set_verify_checksums(true);
     let mut headers = store
         .serving_open()
@@ -778,7 +779,7 @@ fn read_checksummed(
 ) -> Result<ChecksummedRead<Vec<u8>>, CanonicalStoreError> {
     let db = &store.serving_open().db;
     let family = column_family(db, family_name)?;
-    let mut read_options = store.serving_read_options(super::uncached_read_options());
+    let mut read_options = store.serving_read_options(super::uncached_bounded_read_options());
     read_options.set_verify_checksums(true);
     classify_checksummed_read(db.get_cf_opt(&family, encode_block_position(height), &read_options))
 }

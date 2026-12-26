@@ -821,6 +821,25 @@ impl ValidatedRocksDbCanonicalBuild {
                 reason: source.to_string(),
             },
         )?;
+        if !self.sealed_segments.is_empty() {
+            match self.bounded_open.db.get_db_identity() {
+                Ok(database_identity) => {
+                    super::settled_segments::verification_record::record_constructed_segments(
+                        &database_identity,
+                        &self.sealed_segments,
+                        &self.segment_cache,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "zinder::store",
+                        event = "segment_verification_record_not_written",
+                        %error,
+                        "could not read database identity after baseline publication, so the next admission verifies or defers constructed segments"
+                    );
+                }
+            }
+        }
         drop(epoch_family);
         drop(event_family);
         Ok(RocksDbCanonicalStore::from_published(

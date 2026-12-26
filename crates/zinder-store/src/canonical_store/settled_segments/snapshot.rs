@@ -950,6 +950,23 @@ struct EntryFiles {
     stamps: StrideFileStamps,
 }
 
+/// Opens every core file of `entries` under `root_dir` and returns their
+/// filesystem stamps in entry order so baseline publication can vouch for the
+/// strides it just constructed without re-streaming them.
+pub(super) fn stamp_constructed_entries(
+    root_dir: &VerifiedDir,
+    entries: &[SettledSegmentIndexEntry],
+) -> Result<Vec<StrideFileStamps>, SettledSegmentsError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dirs = open_verification_dirs(root_dir, entries.iter(), false)?;
+    entries
+        .iter()
+        .map(|entry| open_entry_files(&dirs, entry).map(|files| files.stamps))
+        .collect()
+}
+
 /// Opens every core file of `entry`, stamped from the opened descriptors so the
 /// stamps describe exactly the files admission reads.
 fn open_entry_files(

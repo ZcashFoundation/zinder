@@ -572,7 +572,7 @@ fn stored_heights_through_end(
         return Ok(Vec::new());
     };
     let start = encode_block_position(start);
-    let mut read_options = store.serving_read_options(super::uncached_read_options());
+    let mut read_options = store.serving_read_options(super::uncached_bounded_read_options());
     if let Some(above_end) = stride.end_height.next() {
         read_options.set_iterate_upper_bound(encode_block_position(above_end));
     }
@@ -728,7 +728,7 @@ impl StoredStrideRows {
         let db = &store.serving_open().db;
         let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
         let start = encode_block_position(stride.seed_height);
-        let mut read_options = store.serving_read_options(super::uncached_read_options());
+        let mut read_options = store.serving_read_options(super::uncached_bounded_read_options());
         if let Some(above_end) = stride.end_height.next() {
             read_options.set_iterate_upper_bound(encode_block_position(above_end));
         }

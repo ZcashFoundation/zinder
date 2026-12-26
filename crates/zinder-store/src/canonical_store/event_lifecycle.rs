@@ -1072,7 +1072,7 @@ pub(super) fn canonical_event_retention_floor_from_db(
 ) -> Result<u64, CanonicalStoreError> {
     canonical_event_retention_floor_from_db_opt(
         db,
-        &super::uncached_read_options(),
+        &super::uncached_bounded_read_options(),
         current_event_sequence,
     )
 }

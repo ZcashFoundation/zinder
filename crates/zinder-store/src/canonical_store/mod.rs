@@ -4,7 +4,9 @@
 //! canonical data plane. It deliberately exposes no generic database adapter
 //! and no compatibility decoder for earlier Zinder stores.
 
-pub(crate) use settled_segments::store_access::uncached_read_options;
+pub(crate) use settled_segments::store_access::{
+    uncached_bounded_read_options, uncached_read_options,
+};
 
 mod activation_schedule;
 mod admission_timing;

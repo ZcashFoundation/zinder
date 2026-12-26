@@ -83,7 +83,7 @@ const STEP_ROWS: NonZeroU32 = match NonZeroU32::new(TREE_STATE_CHECKPOINT_STRIDE
     None => NonZeroU32::MIN,
 };
 /// How long the pass waits after a cycle before it starts the next.
-const CYCLE_INTERVAL: Duration = Duration::from_hours(1);
+const CYCLE_INTERVAL: Duration = Duration::from_hours(24);
 /// How long the pass waits before retrying after a store error, and the
 /// longest it waits before writing a damage record again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -1575,14 +1575,15 @@ mod tests {
 
     #[test]
     fn remaining_cycle_delay_clamps_elapsed_and_backwards_clocks() {
-        let interval = Duration::from_hours(1);
+        let interval = CYCLE_INTERVAL;
+        assert_eq!(interval, Duration::from_hours(24));
         assert_eq!(remaining_cycle_delay(1_000, 1_000, interval), interval);
         assert_eq!(
-            remaining_cycle_delay(1_000, 1_600, interval),
-            Duration::from_mins(50)
+            remaining_cycle_delay(1_000, 1_000 + 2 * 3_600, interval),
+            Duration::from_hours(22)
         );
         assert_eq!(
-            remaining_cycle_delay(1_000, 5_000, interval),
+            remaining_cycle_delay(1_000, 1_000 + 25 * 3_600, interval),
             Duration::ZERO
         );
         assert_eq!(remaining_cycle_delay(2_000, 1_500, interval), interval);
