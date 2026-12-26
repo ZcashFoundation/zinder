@@ -343,6 +343,7 @@ async fn serve_explorer(
                 )
         },
     )?;
+    let listener = bind_unless_supplied(listener, explorer_config.listen_addr).await?;
     let ops_handle = spawn_ops_endpoint_for(
         SERVICE.name,
         explorer_config.ops_listen_addr,
@@ -387,17 +388,7 @@ async fn serve_explorer(
     );
 
     let shutdown = runtime.grpc_server_shutdown();
-    let server = async move {
-        if let Some(listener) = listener {
-            router
-                .serve_with_incoming_shutdown(listener, shutdown)
-                .await
-        } else {
-            router
-                .serve_with_shutdown(explorer_config.listen_addr, shutdown)
-                .await
-        }
-    };
+    let server = router.serve_with_incoming_shutdown(listener, shutdown);
     let supervised = runtime
         .supervise(server, tasks, || composed_readiness.publish_shutting_down())
         .await;
@@ -419,6 +410,23 @@ async fn serve_explorer(
         "explorer query gRPC server stopped"
     );
     Ok(())
+}
+
+/// Returns the listener the caller supplied, or binds `listen_addr`.
+///
+/// Both engines call this before they publish readiness, so `/readyz` never
+/// answers 200 while the gRPC port refuses connections, and a bind failure
+/// stops the role before it reports ready.
+async fn bind_unless_supplied(
+    supplied: Option<TcpListener>,
+    listen_addr: SocketAddr,
+) -> Result<TcpListener, RuntimeSupervisionError> {
+    match supplied {
+        Some(listener) => Ok(listener),
+        None => TcpListener::bind(listen_addr)
+            .await
+            .map_err(|source| RuntimeSupervisionError::GrpcServer { source }),
+    }
 }
 
 fn publish_served_epoch(
