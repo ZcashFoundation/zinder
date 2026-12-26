@@ -366,8 +366,9 @@ Before a wallet read that requires an advertised extension, the SDK allows up to
 Opening the TCP and TLS connection also has a 10-second limit. The client then sends an HTTP/2 PING every 20 seconds, even when idle, and drops a connection that does not answer within 10 seconds. A half-open connection therefore fails the call instead of hanging, and the next call reconnects. TCP keepalive is set to 60 seconds.
 
 Use `RemoteChainIndex::connect_with_options` with `RemoteClientOptions` to
-configure transport and retries. The default uses system TLS roots for HTTPS,
-a direct connection, and one attempt per RPC.
+configure transport, retries, and call deadlines. `ExplorerIndex::connect_with_options`
+takes the same options. The default uses system TLS roots for HTTPS, a direct
+connection, one attempt per RPC, and a 60-second deadline per call.
 
 - `with_tls_ca_pem` accepts a PEM bundle. `with_tls_ca_der` accepts a collection
   of DER certificates. Either replaces system roots.
@@ -391,6 +392,13 @@ a direct connection, and one attempt per RPC.
   Range and history streams can retry their opening request. The caller
   handles failures after the stream opens and resumes event subscriptions
   from a cursor. Broadcast makes one attempt.
+- `with_call_deadline` replaces the 60-second deadline on each read attempt,
+  including a `server_info` read, and each stream opening, including event
+  subscriptions. An attempt with no response by then, such as one to a server
+  that accepted the call and never answered it, fails with
+  `IndexerError::DeadlineExceeded` and `RetryPolicy::RetryWithBackoff`, so
+  `with_read_retries` retries it. The deadline does not bound a stream after
+  it opens, or a broadcast. A zero deadline fails when the handle is built.
 
 For domain types, codecs, and `ChainIndex` without the native gRPC adapter,
 depend on `zinder-client` with `default-features = false`. This configuration
