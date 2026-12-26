@@ -193,6 +193,9 @@ async fn assert_overview_and_summary_totals(
         })
         .await?
         .into_inner();
+    let overview_age_millis = overview
+        .freshness
+        .map(|freshness| freshness.snapshot_age_millis);
     let overview_mempool = overview
         .mempool
         .ok_or_else(|| eyre!("overview missing mempool summary"))?;
@@ -208,6 +211,11 @@ async fn assert_overview_and_summary_totals(
         .mempool_summary(MempoolSummaryRequest::default())
         .await?
         .into_inner();
+    let summary_age_millis = summary
+        .freshness
+        .map(|freshness| freshness.snapshot_age_millis);
+    assert!(summary_age_millis > Some(0));
+    assert_eq!(overview_age_millis, summary_age_millis);
     assert_eq!(summary.transaction_count, TOTAL_BYTE_SPLIT_ENTRIES);
     assert_eq!(summary.total_size_bytes, expected_total_bytes);
     let shape_total: u32 = summary
