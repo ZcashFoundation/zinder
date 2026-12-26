@@ -163,9 +163,9 @@ fn mined_block(event: &MempoolEvent) -> Option<BlockId> {
     None
 }
 
-/// Snapshot page read under the same gate as durable event append and index mutation.
+/// One bounded snapshot page served directly from [`LiveMempoolOwner`], read
+/// under the same gate as durable event append and index mutation.
 #[derive(Clone, Debug)]
-/// One bounded snapshot page served directly from [`LiveMempoolOwner`].
 pub struct LiveMempoolSnapshotPage {
     /// Canonical tip certified by this snapshot page.
     pub source_tip: BlockId,
@@ -729,14 +729,9 @@ impl LiveMempoolOwner {
         canonical.resolve_mempool_event_start(start).await
     }
 
-    /// Reads one durable mempool event page and encodes it for the public wire.
-    ///
-    /// Retained events replay whatever the owner's state. An empty page means
-    /// the reader has caught up, so its next event depends on live
-    /// observation: a hydrating or rebuilding owner refuses with
-    /// `NODE_UNAVAILABLE` instead, because silence would read as an unchanged
-    /// mempool while the owner no longer follows its source.
     /// Reads one durable mempool event page as typed envelopes.
+    ///
+    /// Refuses an empty page as [`Self::event_page`] does.
     pub async fn event_envelope_page(
         &self,
         canonical: &CanonicalControlHandle,
@@ -757,7 +752,13 @@ impl LiveMempoolOwner {
         Ok(events)
     }
 
-    /// Reads one durable mempool event page encoded as protobuf messages.
+    /// Reads one durable mempool event page and encodes it for the public wire.
+    ///
+    /// Retained events replay whatever the owner's state. An empty page means
+    /// the reader has caught up, so its next event depends on live
+    /// observation: a hydrating or rebuilding owner refuses with
+    /// `NODE_UNAVAILABLE` instead, because silence would read as an unchanged
+    /// mempool while the owner no longer follows its source.
     pub async fn event_page(
         &self,
         canonical: &CanonicalControlHandle,

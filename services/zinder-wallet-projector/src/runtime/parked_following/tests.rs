@@ -925,7 +925,7 @@ fn dense_canonical_block(
     Ok(block)
 }
 
-fn park_config(
+pub(in crate::runtime) fn park_config(
     root: &Path,
     canonical_control_endpoint: &str,
     projector_control_addr: SocketAddr,

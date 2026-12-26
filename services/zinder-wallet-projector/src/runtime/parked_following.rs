@@ -303,4 +303,4 @@ fn refuse_parked_command(command: ProjectorControlCommand, refused: &RefusedTran
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

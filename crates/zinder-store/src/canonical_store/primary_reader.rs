@@ -1246,6 +1246,18 @@ impl RocksDbCanonicalPrimarySnapshot {
         self.with_bounded_snapshot(|view| view.tree_state_lookup(height, activations))
     }
 
+    /// Reads a stored tree-state checkpoint or lookup outcome until cancelled.
+    pub fn tree_state_lookup_until_cancelled(
+        &self,
+        height: BlockHeight,
+        activations: &NetworkUpgradeActivations,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<TreeStateLookup>, CanonicalStoreError> {
+        self.with_bounded_snapshot(|view| {
+            view.tree_state_lookup_until_cancelled(height, activations, &cancelled)
+        })
+    }
+
     /// Reads a served tree state at `height`.
     pub fn stored_tree_state_at(
         &self,
