@@ -657,7 +657,10 @@ fn project_tx_field(
         COMPACT_TX_TAG_ACTIONS | COMPACT_TX_TAG_IRONWOOD_ACTIONS => {
             project_tx_action_field(head, cursor, selection, flags, tx_scratch)?;
         }
-        COMPACT_TX_TAG_VIN | COMPACT_TX_TAG_VOUT => {
+        COMPACT_TX_TAG_VIN
+        | COMPACT_TX_TAG_VOUT
+        | COMPACT_TX_TAG_PQ_VIN
+        | COMPACT_TX_TAG_PQ_VOUT => {
             return Err(SettledShieldedSegmentError::PayloadIntegrity(
                 "unexpected transparent field inside shielded segment".to_owned(),
             ));
