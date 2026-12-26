@@ -294,6 +294,13 @@ const VIEWING_KEY_HRPS: &[&str] = &[
     "uview",
     "uviewtest",
     "uviewregtest",
+    // ZIP 316 Revision 2 viewing keys.
+    "uvi",
+    "uvitest",
+    "uviregtest",
+    "uvf",
+    "uvftest",
+    "uvfregtest",
     "zxviews",
     "zxviewtestsapling",
     "zviews",
