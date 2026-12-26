@@ -533,9 +533,9 @@ attests the store, and ingest readiness alone reports the damage.
 
 The pass works in cycles. A cycle checks every row from the history
 predecessor through the settled tip, including rows that densification or
-live following added since the previous cycle. The next cycle starts 1
-hour after one ends. A freshly constructed store writes a completion
-watermark during publication so the first background cycle waits one hour
+live following added since the previous cycle. The next cycle starts 24
+hours after one ends. A freshly constructed store writes a completion
+watermark during publication so the first background cycle waits 24 hours
 after restart. The pass never reads an entry above the settled tip,
 including a key that is not a height just past it, so a row above the tip is
 checked in the first cycle that starts after the tip passes it.
@@ -550,8 +550,8 @@ rows a day.
 
 The rate also sets the detection bound: a damaged row is found within one
 cycle after it is written or damaged. The waits alone take the settled row
-count divided by the rate, plus 1 hour between cycles, so a Mainnet store
-with a row for each of about 3.5 million blocks needs an idealized 40 hours
+count divided by the rate, plus 24 hours between cycles, so a Mainnet store
+with a row for each of about 3.5 million blocks needs an idealized 64 hours
 per cycle at the default rate. A real cycle takes longer: checking adds up to
 4.3 ms per row, the pass waits while historical work is closed, a store error
 costs a 30-second retry, and a restart can check up to a minute of rows again.
@@ -575,7 +575,7 @@ directory, together with the store's construction manifest digest, any
 damage it found, and the completion timestamp of the last full cycle
 (`last_completed_at_unix_secs`). It writes the file at most once a minute and
 at the end of each cycle, so a restart checks again at most a minute of rows.
-When ingest starts, it defers a fresh cycle until one hour has passed since
+When ingest starts, it defers a fresh cycle until 24 hours have passed since
 `last_completed_at_unix_secs` (preserving immediate damage rechecks and
 mid-cycle resumption). If the file names another store, it logs
 `tree_state_verification_watermark_discarded` and starts a new cycle. A

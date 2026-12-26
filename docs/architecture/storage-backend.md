@@ -407,7 +407,10 @@ scan.
 
 The RocksDB primary stores the SHA-256 of each verified stride's pinned
 index entry and each file's inode, length, and modification time in
-`segments-verification-record.json` in the store root. The record omits the
+`segments-verification-record.json` in the store root. Baseline publication
+writes this record for the strides it just constructed, so the first reopen
+after construction enters the rolling rotation with zero deferred strides
+instead of re-streaming the newly built corpus. The record omits the
 device ID and inode change time so block-level restores and ownership
 changes can reuse it. A changed pin or file stamp invalidates that stride.
 A missing, unreadable, foreign, older-format, or inconsistent record

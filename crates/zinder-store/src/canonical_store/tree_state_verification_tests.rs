@@ -1187,3 +1187,36 @@ fn sparse_store_compacted_header_error_preserves_progress_after_predecessor() ->
     );
     Ok(())
 }
+
+#[test]
+fn verify_tree_state_checkpoints_avoids_multi_megabyte_readahead() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = densified_store(&temporary)?;
+    let db = &store.bounded_open.db;
+    split_rows_into_bottom_level_files(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
+    split_rows_into_bottom_level_files(db, BLOCK_HEADER_COLUMN_FAMILY)?;
+    drop(store);
+
+    let mut budget = RocksDbResourceBudget::for_local_tests();
+    budget.statistics_level = crate::RocksDbStatisticsLevel::Tickers;
+    let verifier = open_verifier_with_budget(&temporary, "verifier-readahead", budget)?;
+    let before = verifier
+        .secondary
+        .bounded_open
+        .statistics
+        .get_ticker_count(rust_rocksdb::statistics::Ticker::PrefetchBytes);
+    let checked =
+        verifier.verify_tree_state_checkpoints(BlockHeight::new(0), rows(100)?, &activations()?)?;
+    assert!(checked.verified_rows >= 100);
+    let prefetched = verifier
+        .secondary
+        .bounded_open
+        .statistics
+        .get_ticker_count(rust_rocksdb::statistics::Ticker::PrefetchBytes)
+        .saturating_sub(before);
+    assert!(
+        prefetched < 64 * 1024,
+        "bounded tree-state verification prefetched {prefetched} bytes; expected < 65536"
+    );
+    Ok(())
+}

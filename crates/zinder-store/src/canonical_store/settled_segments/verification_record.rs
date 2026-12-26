@@ -124,6 +124,54 @@ pub(in crate::canonical_store) fn verify_probe_segments_into_cache(
     .map(drop)
 }
 
+/// Records freshly constructed settled strides after baseline publication so
+/// the first reopen joins the rolling verification rotation instead of
+/// re-streaming or deferring the corpus just built.
+///
+/// A failure to stamp or persist only logs a warning; the next admission falls
+/// back to verifying or deferring those strides.
+pub(crate) fn record_constructed_segments(
+    database_identity: &[u8],
+    entries: &[SettledSegmentIndexEntry],
+    cache: &SettledSegmentReaderCache,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let all_stamps = match super::snapshot::stamp_constructed_entries(cache.root_dir(), entries) {
+        Ok(stamps) => stamps,
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segment_verification_record_not_written",
+                %error,
+                "could not stamp freshly constructed settled segments, so the next admission verifies or defers them"
+            );
+            return;
+        }
+    };
+    let mut record = SegmentVerificationRecord {
+        version: RECORD_FORMAT_VERSION,
+        database_identity_sha256: Sha256::digest(database_identity).into(),
+        admissions: 1,
+        strides: Vec::with_capacity(entries.len()),
+    };
+    for (entry, stamps) in entries.iter().zip(all_stamps) {
+        if let Some(shielded) = stamps.shielded() {
+            cache.vouch_for_payloads(entry, shielded);
+        }
+        record.record_streamed(entry, stamps);
+    }
+    if let Err(error) = record.write(cache.root_dir()) {
+        tracing::warn!(
+            target: "zinder::store",
+            event = "segment_verification_record_not_written",
+            %error,
+            "could not record constructed settled segment verification, so the next admission verifies or defers them"
+        );
+    }
+}
+
 /// Verifies the pinned segments under the cache's store root and records the
 /// admission, including the rolling checks of previously recorded strides.
 ///

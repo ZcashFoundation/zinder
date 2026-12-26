@@ -453,6 +453,15 @@ pub(crate) fn uncached_read_options() -> ReadOptions {
     read_options
 }
 
+/// `RocksDB` read options for uncached point lookups, small `MultiGet` batches,
+/// and short bounded scans that must not pollute the block cache or trigger
+/// multi-megabyte sequential readahead.
+pub(crate) fn uncached_bounded_read_options() -> ReadOptions {
+    let mut read_options = ReadOptions::default();
+    read_options.fill_cache(false);
+    read_options
+}
+
 fn live_tail_family_and_key<'db>(
     db: &'db DB,
     family_name: &'static str,

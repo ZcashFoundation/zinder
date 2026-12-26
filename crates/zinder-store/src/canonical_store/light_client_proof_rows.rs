@@ -20,7 +20,7 @@ use super::{
     reader::{CanonicalServingRead, decode_block_header, retained_compact_block_span},
     rocksdb::{BLOCK_HEADER_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY},
     settled_segments::store_access::{
-        cached_read_options, read_raw_header_source, uncached_read_options,
+        cached_read_options, read_raw_header_source, uncached_bounded_read_options,
     },
 };
 use crate::{
@@ -56,7 +56,7 @@ pub(super) fn resume_history_tree(
         db,
         LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
         seed.heights(),
-        &uncached_read_options(),
+        &uncached_bounded_read_options(),
     )?
     .into_iter()
     .map(|(height, row)| {
@@ -135,7 +135,7 @@ pub(super) fn read_consensus_header_at(
         return Ok(None);
     }
     let db = &store.serving_open().db;
-    let uncached = store.serving_read_options(uncached_read_options());
+    let uncached = store.serving_read_options(uncached_bounded_read_options());
     let header = read_rows(db, BLOCK_HEADER_COLUMN_FAMILY, &[height], &uncached)?
         .pop()
         .and_then(|(_, row)| row)
@@ -159,7 +159,7 @@ pub(super) fn read_history_leaves(
         return Ok(None);
     }
     let heights = range.into_iter().collect::<Vec<_>>();
-    let uncached = store.serving_read_options(uncached_read_options());
+    let uncached = store.serving_read_options(uncached_bounded_read_options());
     let rows = read_proof_rows(&store.serving_open().db, &heights, &uncached)?;
     rows.into_iter()
         .map(|(height, row)| {
@@ -181,7 +181,7 @@ pub(super) fn read_history_proof(
         return Ok(None);
     }
     let db = &store.serving_open().db;
-    let uncached = store.serving_read_options(uncached_read_options());
+    let uncached = store.serving_read_options(uncached_bounded_read_options());
     let headers = read_rows(
         db,
         BLOCK_HEADER_COLUMN_FAMILY,
@@ -271,7 +271,7 @@ fn read_path_rows(
     let cache = &open.block_cache;
     let capacity = cache.get_capacity();
     let free = capacity.saturating_sub(cache.get_usage());
-    let uncached = bind(uncached_read_options());
+    let uncached = bind(uncached_bounded_read_options());
     if free <= MIN_FREE_BYTES.max(capacity / 8) {
         return read_proof_rows(&open.db, plan.heights(), &uncached);
     }

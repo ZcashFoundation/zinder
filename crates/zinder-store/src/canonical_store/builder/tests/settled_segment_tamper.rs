@@ -526,6 +526,11 @@ fn check_shared_verification(
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     drop(published_sealed_store(&store_path)?);
+    fs::remove_file(
+        store_path.join(
+            crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+        ),
+    )?;
     let shielded = sealed_segment_file(&store_path, SettledSegmentKind::Shielded)?;
     replace_segment_file(&shielded, &fs::read(&shielded)?)?;
     let _verity = simulate_sealed_stride_verity(&store_path)?;
@@ -661,6 +666,11 @@ fn the_writer_scans_deferred_payloads_only_after_it_accepts_the_store() -> TestR
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     drop(published_sealed_store(&store_path)?);
+    fs::remove_file(
+        store_path.join(
+            crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+        ),
+    )?;
     let shielded = sealed_segment_file(&store_path, SettledSegmentKind::Shielded)?;
     // A file sealed with native fs-verity cannot be opened for writing.
     replace_segment_file(&shielded, &fs::read(&shielded)?)?;
@@ -721,6 +731,11 @@ fn dropping_the_writer_joins_its_background_scan_before_releasing_the_store() ->
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     drop(published_sealed_store(&store_path)?);
+    fs::remove_file(
+        store_path.join(
+            crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+        ),
+    )?;
     let _verity = simulate_sealed_stride_verity(&store_path)?;
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
@@ -732,6 +747,52 @@ fn dropping_the_writer_joins_its_background_scan_before_releasing_the_store() ->
         "the store dropped before its background scan finished"
     );
     drop(open_writer_sealed_store(&store_path)??);
+    Ok(())
+}
+
+/// Baseline publication records constructed settled strides.
+///
+/// The first writer reopen defers zero strides and skips the background
+/// payload scan, while a post-build rewrite is still refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn published_store_records_constructed_segments_so_first_writer_reopen_defers_none() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    drop(published_sealed_store(&store_path)?);
+    let record_path = store_path.join(
+        crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+    );
+    assert!(
+        record_path.is_file(),
+        "baseline publication wrote no verification record"
+    );
+
+    let shielded = sealed_segment_file(&store_path, SettledSegmentKind::Shielded)?;
+    let _verity = simulate_sealed_stride_verity(&store_path)?;
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let mut store = open_writer_sealed_store(&store_path)??;
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_admission_verified")
+            && event.field("strides") == Some("1")
+            && event.field("deferred") == Some("0")
+    }));
+    store.accept_admission();
+    drop(store);
+    assert!(
+        !logged(&capture, "settled_segment_payload_verification_started"),
+        "first writer reopen started a deferred payload scan for a freshly published store"
+    );
+
+    flip_byte(&shielded, SettledSegmentKind::Shielded, FlippedByte::Middle)?;
+    assert_segment_refusal(
+        open_writer_sealed_store(&store_path)?,
+        "first writer reopen after rewriting a constructed shielded segment",
+        (
+            "settled shielded segment error",
+            FlippedByte::Middle.refusal_fragment(),
+        ),
+    )?;
     Ok(())
 }
 
