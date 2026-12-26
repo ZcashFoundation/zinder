@@ -46,6 +46,7 @@ mod build_progress;
 mod error;
 #[cfg(test)]
 mod format_gates_tests;
+mod mount_root;
 mod primary_reader;
 mod projection_load;
 #[cfg(any(test, zinder_migration_rehearsal))]
