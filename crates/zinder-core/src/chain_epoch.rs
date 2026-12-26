@@ -364,6 +364,11 @@ impl Iterator for BlockHeightRangeIter {
 
         Some(current)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.len();
+        (remaining, Some(remaining))
+    }
 }
 
 impl ExactSizeIterator for BlockHeightRangeIter {
