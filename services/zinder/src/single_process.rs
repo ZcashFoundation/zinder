@@ -831,7 +831,15 @@ async fn run_light_wallet_branch(
             Some(writer_backend),
             false,
         )
-        .map_err(|error| SupervisorError::Setup(std::io::Error::other(error.to_string())))?;
+        .await
+        .map_err(|error| {
+            startup_signal_bridge.abort();
+            stopping.cancel();
+            SupervisorError::Setup(std::io::Error::other(format!(
+                "native-query-listener ({}): {error}",
+                query_cfg.listen_addr
+            )))
+        })?;
         supervised_tasks = supervised_tasks
             .with_fallible(
                 "epoch-publisher",
@@ -1042,7 +1050,15 @@ async fn run_wallet_branch(
             Some(writer_backend),
             true,
         )
-        .map_err(|error| SupervisorError::Setup(std::io::Error::other(error.to_string())))?;
+        .await
+        .map_err(|error| {
+            startup_signal_bridge.abort();
+            stopping.cancel();
+            SupervisorError::Setup(std::io::Error::other(format!(
+                "native-query-listener ({}): {error}",
+                query_cfg.listen_addr
+            )))
+        })?;
         supervised_tasks = supervised_tasks
             .with_fallible("native-query-listener", tokio::spawn(query_server.server))
             .with(
