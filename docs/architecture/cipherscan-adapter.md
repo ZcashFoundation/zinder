@@ -167,6 +167,8 @@ Both routes return HTTP 501 for an [opaque mempool entry](wallet-data-plane.md#o
 
 `/api/tx/:txid/raw` still serves the transaction's raw bytes.
 
+`/api/tx/:txid` and its raw, verbose, and linkability variants answer HTTP 404 only for a [proven absence](wallet-data-plane.md#absence). While Zinder cannot place a transaction, for example because the reader has not loaded the block that mined it, they answer HTTP 503 with code `upstream_unavailable`.
+
 ## Realtime WebSocket
 
 The root WebSocket is live only. A new connection receives frames from the moment it connects and gets no replay of earlier blocks or mempool events.

@@ -111,7 +111,9 @@ use zinder_proto::v1::{
     },
     wallet::{AddressLookup, address_lookup},
 };
-use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, upgrade_not_decodable_refusal};
+use zinder_proto::wire::{
+    TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, TransactionAbsence, upgrade_not_decodable_refusal,
+};
 use zinder_runtime::{
     AuthenticatedChannel, ComposedReadiness, WALLET_UPGRADE_HOLD_POLL_INTERVAL,
     follow_wallet_upgrade_hold,
@@ -2032,7 +2034,7 @@ impl CipherscanRestAdapter {
         refusal: tonic::Status,
     ) -> Result<Response, CipherscanRestError> {
         if refusal.code() != Code::FailedPrecondition {
-            return Err(refusal.into());
+            return Err(transaction_lookup_error(refusal));
         }
         let Ok(wallet_response) = self
             .chain_client()
@@ -3728,6 +3730,21 @@ fn validate_output_spend(
     Ok(())
 }
 
+fn proves_transaction_absence(status: &tonic::Status) -> bool {
+    matches!(TransactionAbsence::from_status(status), Ok(Some(_)))
+}
+
+/// Reports a failed transaction lookup.
+///
+/// A `NOT_FOUND` that proves no absence, such as from a reader one block behind
+/// the writer, says nothing about the transaction and becomes unavailable.
+fn transaction_lookup_error(status: tonic::Status) -> CipherscanRestError {
+    if status.code() == Code::NotFound && !proves_transaction_absence(&status) {
+        return tonic::Status::unavailable(status.message()).into();
+    }
+    status.into()
+}
+
 async fn raw_transaction(
     State(adapter): State<CipherscanRestAdapter>,
     Path(transaction_id): Path<String>,
@@ -3740,7 +3757,8 @@ async fn raw_transaction(
             at_visible_tip: None,
             status_only: false,
         })
-        .await?
+        .await
+        .map_err(transaction_lookup_error)?
         .into_inner();
     let raw_bytes = raw_transaction_bytes(response.location.as_ref()).ok_or(
         CipherscanRestError::MissingUpstreamField(
@@ -3817,13 +3835,13 @@ async fn verbose_transaction(
         .await
     {
         Ok(response) => response.into_inner(),
-        Err(status) if status.code() == Code::NotFound => {
+        Err(status) if proves_transaction_absence(&status) => {
             return Ok(json_response(
                 StatusCode::NOT_FOUND,
                 json!({ "error": "Transaction not found" }),
             ));
         }
-        Err(status) => return Err(CipherscanRestError::Upstream(status)),
+        Err(status) => return Err(transaction_lookup_error(status)),
     };
 
     let Some(raw_bytes) = raw_transaction_bytes(response.location.as_ref()) else {
@@ -9311,8 +9329,8 @@ impl CipherscanRestAdapter {
                 .await
             {
                 Ok(response) => response.into_inner(),
-                Err(status) if status.code() == Code::NotFound => return Ok(None),
-                Err(status) => return Err(status.into()),
+                Err(status) if proves_transaction_absence(&status) => return Ok(None),
+                Err(status) => return Err(transaction_lookup_error(status)),
             };
             let detail_epoch = explorer_chain_epoch_id(detail.freshness.as_ref()).ok_or(
                 CipherscanRestError::MissingUpstreamField(
@@ -9445,7 +9463,8 @@ impl CipherscanRestAdapter {
                     transaction_id: candidate.flow.transaction_id.clone(),
                     at_epoch_id: Some(chain_epoch_id),
                 })
-                .await?
+                .await
+                .map_err(transaction_lookup_error)?
                 .into_inner();
             if explorer_chain_epoch_id(detail.freshness.as_ref()) != Some(chain_epoch_id) {
                 return Err(CipherscanRestError::InvalidUpstreamField(
