@@ -457,7 +457,7 @@ pub(crate) fn uncached_read_options() -> ReadOptions {
 /// and short bounded scans that must not pollute the block cache or trigger
 /// multi-megabyte sequential readahead.
 pub(crate) fn uncached_bounded_read_options() -> ReadOptions {
-    let mut read_options = ReadOptions::default();
+    let mut read_options = cached_read_options();
     read_options.fill_cache(false);
     read_options
 }
