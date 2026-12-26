@@ -20,7 +20,8 @@ use zinder_wallet_projection::{
 use crate::PostgresStoreError;
 use crate::wallet_store::codec::{
     ChunkRangeFilter, PhysicalUnspentRow, decode_address_balance, decode_chunk_entries_in_range,
-    decode_physical_unspent_row, i16_to_input_kind, i64_to_u32, slice_to_32, u32_to_i64,
+    decode_physical_unspent_row, find_spend_in_bucket, i16_to_input_kind, i32_to_u32,
+    output_bucket_i32, slice_to_32, u32_to_i32, u32_to_i64,
 };
 use crate::wallet_store::read::{
     CachedPinnedFork, ForkPrefixBindings, ForkQuery, ReadTxnContext, fork_statement_check_sql,
@@ -67,7 +68,7 @@ pub(super) async fn read_unspent_outputs_page_from_height_in_txn(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let lock_bytes = lock_hash.as_bytes();
     let lock_slice = lock_bytes.as_slice();
-    let start_h = u32_to_i64(start_height.value());
+    let start_h = u32_to_i32(start_height.value(), "start_height")?;
     let page_limit = i64::from(page_size.get()) + 1;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -77,22 +78,24 @@ pub(super) async fn read_unspent_outputs_page_from_height_in_txn(
     let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(11);
     prefix.push_to(&mut params);
     params.push((&lock_slice, Type::BYTEA));
-    params.push((&start_h, Type::INT8));
+    params.push((&start_h, Type::INT4));
     params.push((&page_limit, Type::INT8));
 
-    let after_parts = after.map(|key| {
-        let outpoint = key.outpoint();
-        (
-            u32_to_i64(key.creation_height().value()),
-            outpoint.transaction_id.as_bytes(),
-            u32_to_i64(outpoint.output_index),
-        )
-    });
+    let after_parts = after
+        .map(|key| {
+            let outpoint = key.outpoint();
+            Ok::<_, PostgresStoreError>((
+                u32_to_i32(key.creation_height().value(), "after.creating_height")?,
+                outpoint.transaction_id.as_bytes(),
+                u32_to_i32(outpoint.output_index, "after.output_index")?,
+            ))
+        })
+        .transpose()?;
     if let Some((after_h, after_txid, after_idx)) = &after_parts {
         let after_txid_slice = after_txid.as_slice();
-        params.push((after_h, Type::INT8));
+        params.push((after_h, Type::INT4));
         params.push((&after_txid_slice, Type::BYTEA));
-        params.push((after_idx, Type::INT8));
+        params.push((after_idx, Type::INT4));
         return execute_unspent_outputs_page(ctx, &sql, &params, lock_hash, page_size).await;
     }
 
@@ -413,16 +416,16 @@ fn decode_unspent_page_row(
     let stored = decode_physical_unspent_row(PhysicalUnspentRow {
         txid_bytes,
         output_index_raw: row
-            .get::<_, Option<i64>>("output_index")
+            .get::<_, Option<i32>>("output_index")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing output_index"))?,
         encoded_lock: row
             .get::<_, Option<&[u8]>>("encoded_lock")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing encoded_lock"))?,
         creating_height_raw: row
-            .get::<_, Option<i64>>("creating_height")
+            .get::<_, Option<i32>>("creating_height")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing creating_height"))?,
         creating_tx_index_raw: row
-            .get::<_, Option<i64>>("creating_tx_index")
+            .get::<_, Option<i32>>("creating_tx_index")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing creating_tx_index"))?,
         value_zat_raw: row
             .get::<_, Option<i64>>("value_zat")
@@ -618,7 +621,7 @@ async fn read_settled_history_entries(
     filter: ChunkRangeFilter,
 ) -> Result<Vec<(WalletAddressTransactionKey, TransactionId)>, PostgresStoreError> {
     let mut entries_out = Vec::with_capacity(filter.max_take.min(256));
-    let mut chunk_cursor: Option<(i64, i64)> = None;
+    let mut chunk_cursor: Option<(i32, i32)> = None;
     let batch_limit_usize = filter.max_take.min(SETTLED_CHUNK_BATCH_LIMIT);
     let batch_limit = i64::try_from(batch_limit_usize)
         .map_err(|_| PostgresStoreError::wallet_corrupt("chunk batch limit overflow"))?;
@@ -626,10 +629,10 @@ async fn read_settled_history_entries(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let lock_bytes = filter.lock_hash.as_bytes();
     let lock_slice = lock_bytes.as_slice();
-    let min_h = u32_to_i64(filter.min_pos.0);
-    let min_tx = u32_to_i64(filter.min_pos.1);
-    let max_h = u32_to_i64(filter.max_pos.0);
-    let max_tx = u32_to_i64(filter.max_pos.1);
+    let min_h = u32_to_i32(filter.min_pos.0, "min_height")?;
+    let min_tx = u32_to_i32(filter.min_pos.1, "min_tx_index")?;
+    let max_h = u32_to_i32(filter.max_pos.0, "max_height")?;
+    let max_tx = i32::try_from(filter.max_pos.1).unwrap_or(i32::MAX);
 
     loop {
         let sql =
@@ -642,14 +645,14 @@ async fn read_settled_history_entries(
         let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(13);
         prefix.push_to(&mut params);
         params.push((&lock_slice, Type::BYTEA));
-        params.push((&min_h, Type::INT8));
-        params.push((&min_tx, Type::INT8));
-        params.push((&max_h, Type::INT8));
-        params.push((&max_tx, Type::INT8));
+        params.push((&min_h, Type::INT4));
+        params.push((&min_tx, Type::INT4));
+        params.push((&max_h, Type::INT4));
+        params.push((&max_tx, Type::INT4));
         params.push((&batch_limit, Type::INT8));
         if let Some((cursor_h, cursor_tx)) = &chunk_cursor {
-            params.push((cursor_h, Type::INT8));
-            params.push((cursor_tx, Type::INT8));
+            params.push((cursor_h, Type::INT4));
+            params.push((cursor_tx, Type::INT4));
         }
 
         let rows = ctx
@@ -675,19 +678,19 @@ fn collect_settled_chunk_rows(
     rows: &[Row],
     filter: ChunkRangeFilter,
     entries_out: &mut Vec<(WalletAddressTransactionKey, TransactionId)>,
-) -> Result<(usize, Option<(i64, i64)>), PostgresStoreError> {
+) -> Result<(usize, Option<(i32, i32)>), PostgresStoreError> {
     let mut chunks_seen = 0_usize;
-    let mut last_chunk_key: Option<(i64, i64)> = None;
+    let mut last_chunk_key: Option<(i32, i32)> = None;
     for row in rows {
         let Some(entries): Option<&[u8]> = row.get("entries") else {
             continue;
         };
         chunks_seen += 1;
-        let first_h: i64 = row
-            .get::<_, Option<i64>>("first_height")
+        let first_h: i32 = row
+            .get::<_, Option<i32>>("first_height")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing chunk first_height"))?;
-        let first_tx: i64 = row
-            .get::<_, Option<i64>>("first_tx_index")
+        let first_tx: i32 = row
+            .get::<_, Option<i32>>("first_tx_index")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing chunk first_tx_index"))?;
         let entry_count: i16 = row
             .get::<_, Option<i16>>("entry_count")
@@ -713,15 +716,15 @@ async fn resolve_settled_block_hashes_in_txn(
              sbh.height, sbh.block_hash
          FROM fork_valid AS fv
          LEFT JOIN {schema}.settled_block_hash AS sbh
-             ON fv.is_valid AND sbh.height = ANY($6::int8[])",
+             ON fv.is_valid AND sbh.height = ANY($6::int4[])",
         fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
-    let height_params: Vec<i64> = heights
+    let height_params: Vec<i32> = heights
         .iter()
-        .map(|height| u32_to_i64(height.value()))
-        .collect();
+        .map(|height| u32_to_i32(height.value(), "settled_block_hash.height"))
+        .collect::<Result<_, _>>()?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -729,7 +732,7 @@ async fn resolve_settled_block_hashes_in_txn(
     };
     let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(6);
     prefix.push_to(&mut params);
-    params.push((&height_params, Type::INT8_ARRAY));
+    params.push((&height_params, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("resolving settled block hashes", &sql, &params)
@@ -741,10 +744,10 @@ async fn resolve_settled_block_hashes_in_txn(
 
     let mut resolved = BTreeMap::new();
     for row in &rows {
-        let Some(height_raw): Option<i64> = row.get("height") else {
+        let Some(height_raw): Option<i32> = row.get("height") else {
             continue;
         };
-        let height = BlockHeight::new(i64_to_u32(height_raw, "settled_block_hash.height")?);
+        let height = BlockHeight::new(i32_to_u32(height_raw, "settled_block_hash.height")?);
         let hash_bytes = slice_to_32(
             row.get::<_, Option<&[u8]>>("block_hash").ok_or_else(|| {
                 PostgresStoreError::wallet_corrupt("missing settled_block_hash.block_hash")
@@ -793,10 +796,10 @@ async fn read_live_history_entries(
     let lock_bytes = lock_hash.as_bytes();
     let lock_slice = lock_bytes.as_slice();
     let ((min_h, min_tx), (max_h, max_tx)) = bounds;
-    let min_h_i64 = u32_to_i64(min_h);
-    let min_tx_i64 = u32_to_i64(min_tx);
-    let max_h_i64 = u32_to_i64(max_h);
-    let max_tx_i64 = u32_to_i64(max_tx);
+    let min_h_i32 = u32_to_i32(min_h, "min_height")?;
+    let min_tx_i32 = u32_to_i32(min_tx, "min_tx_index")?;
+    let max_h_i32 = u32_to_i32(max_h, "max_height")?;
+    let max_tx_i32 = i32::try_from(max_tx).unwrap_or(i32::MAX);
     let limit_i64 = i64::try_from(limit)
         .map_err(|_| PostgresStoreError::wallet_corrupt("live history limit overflow"))?;
 
@@ -808,10 +811,10 @@ async fn read_live_history_entries(
     let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(11);
     prefix.push_to(&mut params);
     params.push((&lock_slice, Type::BYTEA));
-    params.push((&min_h_i64, Type::INT8));
-    params.push((&min_tx_i64, Type::INT8));
-    params.push((&max_h_i64, Type::INT8));
-    params.push((&max_tx_i64, Type::INT8));
+    params.push((&min_h_i32, Type::INT4));
+    params.push((&min_tx_i32, Type::INT4));
+    params.push((&max_h_i32, Type::INT4));
+    params.push((&max_tx_i32, Type::INT4));
     params.push((&limit_i64, Type::INT8));
 
     let rows = ctx
@@ -836,12 +839,12 @@ fn decode_live_history_row(
     fork: &CachedPinnedFork,
     lock_hash: TransparentLockHash,
 ) -> Result<Option<WalletAddressTransaction>, PostgresStoreError> {
-    let Some(height_raw): Option<i64> = row.get("block_height") else {
+    let Some(height_raw): Option<i32> = row.get("block_height") else {
         return Ok(None);
     };
-    let height = BlockHeight::new(i64_to_u32(height_raw, "live_address_transaction.height")?);
-    let tx_index = i64_to_u32(
-        row.get::<_, Option<i64>>("tx_index_in_block")
+    let height = BlockHeight::new(i32_to_u32(height_raw, "live_address_transaction.height")?);
+    let tx_index = i32_to_u32(
+        row.get::<_, Option<i32>>("tx_index_in_block")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing tx_index_in_block"))?,
         "live_address_transaction.tx_index_in_block",
     )?;
@@ -934,6 +937,11 @@ pub(super) async fn read_address_balances_in_txn(
     Ok(balances)
 }
 
+enum DecodedOutpointSpend {
+    Resolved(TransparentOutpointSpendStatus),
+    SettledSpend(zinder_wallet_projection::StoredWalletSpentOutput),
+}
+
 pub(super) async fn read_outpoint_spend_statuses_in_txn(
     ctx: ReadTxnContext<'_>,
     fork: &CachedPinnedFork,
@@ -950,10 +958,14 @@ pub(super) async fn read_outpoint_spend_statuses_in_txn(
         .iter()
         .map(|outpoint| encode_internal_transaction_id(outpoint.transaction_id).to_vec())
         .collect();
-    let idx_params: Vec<i64> = unique
+    let idx_params: Vec<i32> = unique
         .iter()
-        .map(|outpoint| u32_to_i64(outpoint.output_index))
-        .collect();
+        .map(|outpoint| u32_to_i32(outpoint.output_index, "output_index"))
+        .collect::<Result<_, _>>()?;
+    let bucket_params: Vec<i32> = unique
+        .iter()
+        .map(|outpoint| output_bucket_i32(outpoint.output_index))
+        .collect::<Result<_, _>>()?;
 
     let sql = outpoint_spend_statuses_sql(ctx.schema, ctx.expected_build_state);
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -962,10 +974,11 @@ pub(super) async fn read_outpoint_spend_statuses_in_txn(
         pinned_hash: &pinned_hash,
         fork: ForkQuery::Cached(fork),
     };
-    let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(7);
+    let mut params: Vec<(&'_ (dyn ToSql + Sync), Type)> = Vec::with_capacity(8);
     prefix.push_to(&mut params);
     params.push((&txid_params, Type::BYTEA_ARRAY));
-    params.push((&idx_params, Type::INT8_ARRAY));
+    params.push((&idx_params, Type::INT4_ARRAY));
+    params.push((&bucket_params, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("reading wallet outpoint spend statuses", &sql, &params)
@@ -977,23 +990,59 @@ pub(super) async fn read_outpoint_spend_statuses_in_txn(
     })?;
     let _ = ctx.validate_row(first)?;
 
-    let mut status_map = HashMap::with_capacity(unique.len());
+    let mut decoded_map = HashMap::with_capacity(unique.len());
+    let mut settled_heights = BTreeSet::new();
     for row in &rows {
-        let Some((outpoint, status)) = decode_outpoint_spend_status_row(row, fork)? else {
+        let Some((outpoint, decoded)) = decode_outpoint_spend_status_row(row, fork)? else {
             continue;
         };
-        if status_map.insert(outpoint, status).is_some() {
+        if let DecodedOutpointSpend::SettledSpend(spent) = decoded {
+            settled_heights.insert(spent.spent_at.block_height);
+        }
+        if decoded_map.insert(outpoint, decoded).is_some() {
             return Err(PostgresStoreError::wallet_corrupt(
                 "duplicate outpoint row along pinned fork",
             ));
         }
     }
 
+    let settled_hashes = if settled_heights.is_empty() {
+        BTreeMap::new()
+    } else {
+        resolve_settled_block_hashes_in_txn(ctx, fork, &settled_heights).await?
+    };
+    finalize_outpoint_spend_statuses(outpoints, &decoded_map, &settled_hashes)
+}
+
+fn finalize_outpoint_spend_statuses(
+    outpoints: &[TransparentOutPoint],
+    decoded_map: &HashMap<TransparentOutPoint, DecodedOutpointSpend>,
+    settled_hashes: &BTreeMap<BlockHeight, BlockHash>,
+) -> Result<Vec<TransparentOutpointSpendStatus>, PostgresStoreError> {
     let mut ordered = Vec::with_capacity(outpoints.len());
     for outpoint in outpoints {
-        let status = status_map.get(outpoint).copied().ok_or_else(|| {
+        let decoded = decoded_map.get(outpoint).ok_or_else(|| {
             PostgresStoreError::wallet_corrupt("missing outpoint spend status row")
         })?;
+        let status = match *decoded {
+            DecodedOutpointSpend::Resolved(status) => status,
+            DecodedOutpointSpend::SettledSpend(spent) => {
+                let block_hash = settled_hashes
+                    .get(&spent.spent_at.block_height)
+                    .copied()
+                    .ok_or_else(|| {
+                        PostgresStoreError::wallet_corrupt(
+                            "missing settled_block_hash for settled_tx_spends entry",
+                        )
+                    })?;
+                TransparentOutpointSpendStatus::SpentBy {
+                    transaction_id: spent.spent_at.transaction_id,
+                    input_kind: spent.input_kind,
+                    input_index: spent.input_index,
+                    block: BlockId::new(spent.spent_at.block_height, block_hash),
+                }
+            }
+        };
         ordered.push(status);
     }
     Ok(ordered)
@@ -1010,21 +1059,19 @@ fn outpoint_spend_statuses_sql(
              req.idx,
              req.creating_txid,
              req.output_index,
+             req.output_bucket,
              (suo.creating_txid IS NOT NULL) AS has_settled_unspent,
              (lco.creating_txid IS NOT NULL) AS has_live_created,
-             sso.spending_txid AS s_txid,
-             sso.spending_height AS s_height,
-             sso.input_index AS s_input_index,
-             sso.input_kind AS s_input_kind,
-             sbh.block_hash AS s_block_hash,
+             sts.entry_count AS s_entry_count,
+             sts.spends AS s_spends,
              lso.spending_txid AS l_txid,
              lso.spending_height AS l_height,
              lso.input_index AS l_input_index,
              lso.input_kind AS l_input_kind,
              lso.block_hash AS l_block_hash
          FROM fork_valid AS fv
-         LEFT JOIN unnest($6::bytea[], $7::int8[]) WITH ORDINALITY
-             AS req(creating_txid, output_index, idx) ON fv.is_valid
+         LEFT JOIN unnest($6::bytea[], $7::int4[], $8::int4[]) WITH ORDINALITY
+             AS req(creating_txid, output_index, output_bucket, idx) ON fv.is_valid
          LEFT JOIN {schema}.settled_unspent_output AS suo
              ON suo.creating_txid = req.creating_txid
             AND suo.output_index = req.output_index
@@ -1032,11 +1079,9 @@ fn outpoint_spend_statuses_sql(
              ON lco.block_hash = ANY($3)
             AND lco.creating_txid = req.creating_txid
             AND lco.output_index = req.output_index
-         LEFT JOIN {schema}.settled_spent_output AS sso
-             ON sso.creating_txid = req.creating_txid
-            AND sso.output_index = req.output_index
-         LEFT JOIN {schema}.settled_block_hash AS sbh
-             ON sbh.height = sso.spending_height
+         LEFT JOIN {schema}.settled_tx_spends AS sts
+             ON sts.creating_txid = req.creating_txid
+            AND sts.output_bucket = req.output_bucket
          LEFT JOIN {schema}.live_spent_output AS lso
              ON lso.block_hash = ANY($3)
             AND lso.creating_txid = req.creating_txid
@@ -1049,16 +1094,20 @@ fn outpoint_spend_statuses_sql(
 fn decode_outpoint_spend_status_row(
     row: &Row,
     fork: &CachedPinnedFork,
-) -> Result<Option<(TransparentOutPoint, TransparentOutpointSpendStatus)>, PostgresStoreError> {
+) -> Result<Option<(TransparentOutPoint, DecodedOutpointSpend)>, PostgresStoreError> {
     let Some(txid_bytes): Option<&[u8]> = row.get("creating_txid") else {
         return Ok(None);
     };
     let output_index_raw = row
-        .get::<_, Option<i64>>("output_index")
+        .get::<_, Option<i32>>("output_index")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing requested output_index"))?;
+    let output_bucket = row
+        .get::<_, Option<i32>>("output_bucket")
+        .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing requested output_bucket"))?;
+    let output_index = i32_to_u32(output_index_raw, "output_index")?;
     let outpoint = TransparentOutPoint::new(
         TransactionId::from_bytes(slice_to_32(txid_bytes, "creating_txid")?),
-        i64_to_u32(output_index_raw, "output_index")?,
+        output_index,
     );
 
     let has_settled_unspent: bool = row.get("has_settled_unspent");
@@ -1069,21 +1118,34 @@ fn decode_outpoint_spend_status_row(
         ));
     }
 
-    let s_txid: Option<&[u8]> = row.get("s_txid");
+    let settled_spent = match (
+        row.get::<_, Option<&[u8]>>("s_spends"),
+        row.get::<_, Option<i16>>("s_entry_count"),
+    ) {
+        (Some(spends), Some(count)) => {
+            find_spend_in_bucket(spends, count, output_bucket, output_index)?
+        }
+        (None, None) => None,
+        _ => {
+            return Err(PostgresStoreError::wallet_corrupt(
+                "partial settled_tx_spends row columns",
+            ));
+        }
+    };
     let l_txid: Option<&[u8]> = row.get("l_txid");
-    if s_txid.is_some() && l_txid.is_some() {
+    if settled_spent.is_some() && l_txid.is_some() {
         return Err(PostgresStoreError::wallet_corrupt(
-            "outpoint exists in both settled_spent_output and pinned live_spent_output",
+            "outpoint exists in both settled_tx_spends and pinned live_spent_output",
         ));
     }
-    if s_txid.is_some() && (has_settled_unspent || has_live_created) {
+    if settled_spent.is_some() && (has_settled_unspent || has_live_created) {
         return Err(PostgresStoreError::wallet_corrupt(
-            "outpoint exists in both unspent/live_created and settled_spent_output",
+            "outpoint exists in both unspent/live_created and settled_tx_spends",
         ));
     }
 
-    let status = if let Some(spending_txid_bytes) = l_txid {
-        let spent = decode_spend_cols(row, spending_txid_bytes, "l")?;
+    let decoded = if let Some(spending_txid_bytes) = l_txid {
+        let spent = decode_live_spend_cols(row, spending_txid_bytes)?;
         if let TransparentOutpointSpendStatus::SpentBy { block, .. } = spent
             && fork.hash_at(block.height) != Some(block.hash.as_bytes().as_slice())
         {
@@ -1091,61 +1153,39 @@ fn decode_outpoint_spend_status_row(
                 "live_spent_output block_hash disagrees with pinned fork",
             ));
         }
-        spent
-    } else if let Some(spending_txid_bytes) = s_txid {
-        decode_spend_cols(row, spending_txid_bytes, "s")?
+        DecodedOutpointSpend::Resolved(spent)
+    } else if let Some(spent) = settled_spent {
+        DecodedOutpointSpend::SettledSpend(spent)
     } else if has_settled_unspent || has_live_created {
-        TransparentOutpointSpendStatus::Unspent
+        DecodedOutpointSpend::Resolved(TransparentOutpointSpendStatus::Unspent)
     } else {
-        TransparentOutpointSpendStatus::NotFound
+        DecodedOutpointSpend::Resolved(TransparentOutpointSpendStatus::NotFound)
     };
 
-    Ok(Some((outpoint, status)))
+    Ok(Some((outpoint, decoded)))
 }
 
-fn decode_spend_cols(
+fn decode_live_spend_cols(
     row: &Row,
     spending_txid_bytes: &[u8],
-    prefix: &str,
 ) -> Result<TransparentOutpointSpendStatus, PostgresStoreError> {
-    let height_col = if prefix == "l" {
-        "l_height"
-    } else {
-        "s_height"
-    };
-    let idx_col = if prefix == "l" {
-        "l_input_index"
-    } else {
-        "s_input_index"
-    };
-    let kind_col = if prefix == "l" {
-        "l_input_kind"
-    } else {
-        "s_input_kind"
-    };
-    let hash_col = if prefix == "l" {
-        "l_block_hash"
-    } else {
-        "s_block_hash"
-    };
-
     let height_raw = row
-        .get::<_, Option<i64>>(height_col)
+        .get::<_, Option<i32>>("l_height")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing spending_height"))?;
     let input_idx_raw = row
-        .get::<_, Option<i64>>(idx_col)
+        .get::<_, Option<i32>>("l_input_index")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing input_index"))?;
     let input_kind_raw = row
-        .get::<_, Option<i16>>(kind_col)
+        .get::<_, Option<i16>>("l_input_kind")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing input_kind"))?;
     let block_hash_bytes = row
-        .get::<_, Option<&[u8]>>(hash_col)
+        .get::<_, Option<&[u8]>>("l_block_hash")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing spend block_hash"))?;
 
     let transaction_id =
         TransactionId::from_bytes(slice_to_32(spending_txid_bytes, "spending_txid")?);
-    let height = BlockHeight::new(i64_to_u32(height_raw, "spending_height")?);
-    let input_index = i64_to_u32(input_idx_raw, "input_index")?;
+    let height = BlockHeight::new(i32_to_u32(height_raw, "spending_height")?);
+    let input_index = i32_to_u32(input_idx_raw, "input_index")?;
     let input_kind = i16_to_input_kind(input_kind_raw)?;
     let block_hash = BlockHash::from_bytes(slice_to_32(block_hash_bytes, "spend block_hash")?);
 

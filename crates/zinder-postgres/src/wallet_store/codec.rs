@@ -25,8 +25,8 @@ use crate::PostgresStoreError;
 use crate::wallet_schema::{
     BUILD_STATE_BUILDING, BUILD_STATE_READY, INPUT_KIND_POST_QUANTUM, INPUT_KIND_SCRIPT,
     WALLET_ACCUMULATOR_LEN, WALLET_ACCUMULATOR_VERSION, WALLET_EVENT_CURSOR_LEN,
-    WALLET_PACKED_ENTRY_BYTES, WALLET_SCHEMA_FORMAT_VERSION, WALLET_STORE_IDENTITY_STR,
-    WALLET_VALUE_ENCODING_VERSION,
+    WALLET_PACKED_ENTRY_BYTES, WALLET_PACKED_SPEND_ENTRY_BYTES, WALLET_SCHEMA_FORMAT_VERSION,
+    WALLET_SPEND_BUCKET_OUTPUTS, WALLET_STORE_IDENTITY_STR, WALLET_VALUE_ENCODING_VERSION,
 };
 
 pub(crate) const SEQUENCE_DIGEST_ENCODED_LEN: usize = 42;
@@ -34,6 +34,23 @@ pub(crate) const OUTPOINT_KEY_ENCODED_LEN: usize = 36;
 
 pub(crate) fn u32_to_i64(value_u32: u32) -> i64 {
     i64::from(value_u32)
+}
+
+pub(crate) fn u32_to_i32(raw_u32: u32, label: &'static str) -> Result<i32, PostgresStoreError> {
+    i32::try_from(raw_u32).map_err(|_| PostgresStoreError::InvalidRequest {
+        reason: format!("{label} exceeds PostgreSQL INT4 bounds: {raw_u32}"),
+    })
+}
+
+pub(crate) fn i32_to_u32(raw: i32, label: &'static str) -> Result<u32, PostgresStoreError> {
+    u32::try_from(raw)
+        .map_err(|_| PostgresStoreError::wallet_corrupt(format!("{label} out of u32 range: {raw}")))
+}
+
+pub(crate) fn output_bucket_i32(output_index: u32) -> Result<i32, PostgresStoreError> {
+    let idx_i32 = u32_to_i32(output_index, "output_index")?;
+    let bucket_size = i32::try_from(WALLET_SPEND_BUCKET_OUTPUTS).unwrap_or(32);
+    Ok(idx_i32 / bucket_size)
 }
 
 pub(crate) fn u64_to_i64(value_u64: u64, label: &'static str) -> Result<i64, PostgresStoreError> {
@@ -106,10 +123,10 @@ pub(crate) fn encode_physical_lock(
 #[derive(Clone, Copy)]
 pub(crate) struct PhysicalUnspentRow<'a> {
     pub(crate) txid_bytes: &'a [u8],
-    pub(crate) output_index_raw: i64,
+    pub(crate) output_index_raw: i32,
     pub(crate) encoded_lock: &'a [u8],
-    pub(crate) creating_height_raw: i64,
-    pub(crate) creating_tx_index_raw: i64,
+    pub(crate) creating_height_raw: i32,
+    pub(crate) creating_tx_index_raw: i32,
     pub(crate) value_zat_raw: i64,
 }
 
@@ -117,9 +134,9 @@ pub(crate) fn decode_physical_unspent_row(
     row: PhysicalUnspentRow<'_>,
 ) -> Result<StoredWalletUnspentOutput, PostgresStoreError> {
     let txid = TransactionId::from_bytes(slice_to_32(row.txid_bytes, "creating_txid")?);
-    let output_index = i64_to_u32(row.output_index_raw, "output_index")?;
-    let creating_height = i64_to_u32(row.creating_height_raw, "creating_height")?;
-    let creating_tx_index = i64_to_u32(row.creating_tx_index_raw, "creating_tx_index")?;
+    let output_index = i32_to_u32(row.output_index_raw, "output_index")?;
+    let creating_height = i32_to_u32(row.creating_height_raw, "creating_height")?;
+    let creating_tx_index = i32_to_u32(row.creating_tx_index_raw, "creating_tx_index")?;
     let value_zat = i64_to_u64(row.value_zat_raw, "value_zat")?;
     let Some((&kind, lock_body)) = row.encoded_lock.split_first() else {
         return Err(PostgresStoreError::wallet_corrupt("empty encoded_lock"));
@@ -141,21 +158,212 @@ pub(crate) fn decode_physical_unspent_row(
 
 pub(crate) fn decode_physical_spent_row(
     spending_txid_bytes: &[u8],
-    spending_height_raw: i64,
-    spending_tx_index_raw: i64,
-    input_index_raw: i64,
+    spending_height_raw: i32,
+    spending_tx_index_raw: i32,
+    input_index_raw: i32,
     input_kind_raw: i16,
 ) -> Result<StoredWalletSpentOutput, PostgresStoreError> {
     let txid = TransactionId::from_bytes(slice_to_32(spending_txid_bytes, "spending_txid")?);
-    let height = BlockHeight::new(i64_to_u32(spending_height_raw, "spending_height")?);
-    let tx_index = i64_to_u32(spending_tx_index_raw, "spending_tx_index")?;
-    let input_index = i64_to_u32(input_index_raw, "input_index")?;
+    let height = BlockHeight::new(i32_to_u32(spending_height_raw, "spending_height")?);
+    let tx_index = i32_to_u32(spending_tx_index_raw, "spending_tx_index")?;
+    let input_index = i32_to_u32(input_index_raw, "input_index")?;
     let input_kind = i16_to_input_kind(input_kind_raw)?;
     Ok(StoredWalletSpentOutput::new(
         WalletStoredTransactionPosition::new(txid, tx_index, height),
         input_kind,
         input_index,
     ))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PackedSpendEntry {
+    pub(crate) output_index: u32,
+    pub(crate) spent: StoredWalletSpentOutput,
+}
+
+fn input_kind_to_u8(kind: TransparentInputKind) -> u8 {
+    match kind {
+        TransparentInputKind::Script => 0,
+        TransparentInputKind::PostQuantum => 1,
+    }
+}
+
+fn u8_to_input_kind(raw: u8) -> Result<TransparentInputKind, PostgresStoreError> {
+    match raw {
+        0 => Ok(TransparentInputKind::Script),
+        1 => Ok(TransparentInputKind::PostQuantum),
+        other => Err(PostgresStoreError::wallet_corrupt(format!(
+            "unknown packed transparent input_kind {other}"
+        ))),
+    }
+}
+
+pub(crate) fn encode_packed_spend_entry(
+    entry: &PackedSpendEntry,
+    out: &mut Vec<u8>,
+) -> Result<(), PostgresStoreError> {
+    let _ = u32_to_i32(entry.output_index, "output_index")?;
+    let _ = u32_to_i32(entry.spent.spent_at.block_height.value(), "spending_height")?;
+    let _ = u32_to_i32(entry.spent.spent_at.tx_index_in_block, "spending_tx_index")?;
+    let _ = u32_to_i32(entry.spent.input_index, "input_index")?;
+    out.extend_from_slice(&entry.output_index.to_be_bytes());
+    out.extend_from_slice(&entry.spent.spent_at.transaction_id.as_bytes());
+    out.extend_from_slice(&entry.spent.spent_at.block_height.value().to_be_bytes());
+    out.extend_from_slice(&entry.spent.spent_at.tx_index_in_block.to_be_bytes());
+    out.extend_from_slice(&entry.spent.input_index.to_be_bytes());
+    out.push(input_kind_to_u8(entry.spent.input_kind));
+    Ok(())
+}
+
+pub(crate) fn decode_packed_spend_entry(
+    bytes: &[u8; WALLET_PACKED_SPEND_ENTRY_BYTES],
+) -> Result<PackedSpendEntry, PostgresStoreError> {
+    let output_index = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let txid = TransactionId::from_bytes(slice_to_32(&bytes[4..36], "packed spending_txid")?);
+    let height_u32 = u32::from_be_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+    let tx_index = u32::from_be_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    let input_index = u32::from_be_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+    let input_kind = u8_to_input_kind(bytes[48])?;
+    let _ = u32_to_i32(output_index, "output_index").map_err(|_| {
+        PostgresStoreError::wallet_corrupt(format!(
+            "packed spend output_index exceeds INT4 bounds: {output_index}"
+        ))
+    })?;
+    let _ = u32_to_i32(height_u32, "spending_height").map_err(|_| {
+        PostgresStoreError::wallet_corrupt(format!(
+            "packed spend spending_height exceeds INT4 bounds: {height_u32}"
+        ))
+    })?;
+    Ok(PackedSpendEntry {
+        output_index,
+        spent: StoredWalletSpentOutput::new(
+            WalletStoredTransactionPosition::new(txid, tx_index, BlockHeight::new(height_u32)),
+            input_kind,
+            input_index,
+        ),
+    })
+}
+
+fn spend_bucket_slices(
+    spends: &[u8],
+    entry_count: i16,
+) -> Result<&[[u8; WALLET_PACKED_SPEND_ENTRY_BYTES]], PostgresStoreError> {
+    let count = usize::try_from(entry_count).map_err(|_| {
+        PostgresStoreError::wallet_corrupt(format!(
+            "negative settled_tx_spends entry_count {entry_count}"
+        ))
+    })?;
+    let max_entries = usize::try_from(WALLET_SPEND_BUCKET_OUTPUTS).unwrap_or(32);
+    if count == 0 || count > max_entries {
+        return Err(PostgresStoreError::wallet_corrupt(format!(
+            "settled_tx_spends entry_count {count} outside 1..={max_entries}"
+        )));
+    }
+    let expected_len = count
+        .checked_mul(WALLET_PACKED_SPEND_ENTRY_BYTES)
+        .ok_or_else(|| PostgresStoreError::wallet_corrupt("spend bucket byte length overflow"))?;
+    if spends.len() != expected_len {
+        return Err(PostgresStoreError::wallet_corrupt(format!(
+            "settled_tx_spends bytes {} != {expected_len}",
+            spends.len()
+        )));
+    }
+    let (entries, _) = spends.as_chunks::<WALLET_PACKED_SPEND_ENTRY_BYTES>();
+    Ok(entries)
+}
+
+pub(crate) fn find_spend_in_bucket(
+    spends: &[u8],
+    entry_count: i16,
+    expected_bucket: i32,
+    target_output_index: u32,
+) -> Result<Option<StoredWalletSpentOutput>, PostgresStoreError> {
+    let entries = spend_bucket_slices(spends, entry_count)?;
+    let found = entries.binary_search_by_key(&target_output_index, |entry| {
+        u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]])
+    });
+    match found {
+        Ok(idx) => {
+            let decoded = decode_packed_spend_entry(&entries[idx])?;
+            let actual_bucket = output_bucket_i32(decoded.output_index).map_err(|_| {
+                PostgresStoreError::wallet_corrupt("packed spend output_index exceeds INT4 bounds")
+            })?;
+            if actual_bucket != expected_bucket {
+                return Err(PostgresStoreError::wallet_corrupt(format!(
+                    "settled_tx_spends entry output_index {} belongs to bucket {actual_bucket}, not {expected_bucket}",
+                    decoded.output_index
+                )));
+            }
+            Ok(Some(decoded.spent))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn merge_spend_bucket_bytes(
+    existing: Option<(&[u8], i16)>,
+    incoming: &[PackedSpendEntry],
+    expected_bucket: i32,
+) -> Result<(i16, Vec<u8>), PostgresStoreError> {
+    if incoming.is_empty() {
+        return Err(PostgresStoreError::wallet_transition_rejected(
+            "cannot merge an empty spend batch into settled_tx_spends",
+        ));
+    }
+    let mut merged = Vec::with_capacity(
+        incoming.len() + existing.map_or(0, |(_, cnt)| usize::try_from(cnt).unwrap_or(0)),
+    );
+    if let Some((spends, entry_count)) = existing {
+        let mut prev_output: Option<u32> = None;
+        for slice in spend_bucket_slices(spends, entry_count)? {
+            let decoded = decode_packed_spend_entry(slice)?;
+            if output_bucket_i32(decoded.output_index)? != expected_bucket {
+                return Err(PostgresStoreError::wallet_corrupt(
+                    "existing settled_tx_spends row contains out-of-bucket output_index",
+                ));
+            }
+            if prev_output.is_some_and(|prev| decoded.output_index <= prev) {
+                return Err(PostgresStoreError::wallet_corrupt(
+                    "existing settled_tx_spends entries are not strictly ascending",
+                ));
+            }
+            prev_output = Some(decoded.output_index);
+            merged.push(decoded);
+        }
+    }
+    for &entry in incoming {
+        let bucket = output_bucket_i32(entry.output_index)?;
+        if bucket != expected_bucket {
+            return Err(PostgresStoreError::wallet_transition_rejected(format!(
+                "incoming spend output_index {} targets bucket {bucket}, not {expected_bucket}",
+                entry.output_index
+            )));
+        }
+        merged.push(entry);
+    }
+    merged.sort_by_key(|entry| entry.output_index);
+    for pair in merged.windows(2) {
+        if pair[0].output_index == pair[1].output_index {
+            return Err(PostgresStoreError::wallet_corrupt(format!(
+                "duplicate settled spend for output_index {}",
+                pair[0].output_index
+            )));
+        }
+    }
+    let max_entries = usize::try_from(WALLET_SPEND_BUCKET_OUTPUTS).unwrap_or(32);
+    if merged.is_empty() || merged.len() > max_entries {
+        return Err(PostgresStoreError::wallet_corrupt(format!(
+            "merged settled_tx_spends bucket count {} outside 1..={max_entries}",
+            merged.len()
+        )));
+    }
+    let count_i16 = i16::try_from(merged.len())
+        .map_err(|_| PostgresStoreError::wallet_corrupt("spend bucket entry_count overflow"))?;
+    let mut encoded = Vec::with_capacity(merged.len() * WALLET_PACKED_SPEND_ENTRY_BYTES);
+    for entry in &merged {
+        encode_packed_spend_entry(entry, &mut encoded)?;
+    }
+    Ok((count_i16, encoded))
 }
 
 pub(crate) fn encode_sequence_digest_42(
@@ -773,5 +981,138 @@ fn skip_varint(
             .ok_or_else(|| {
                 PostgresStoreError::wallet_corrupt(format!("varint overflow for '{label}'"))
             })?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn sample_spend(
+        output_index: u32,
+        height: u32,
+        tx_index: u32,
+        input_index: u32,
+        kind: TransparentInputKind,
+    ) -> PackedSpendEntry {
+        let mut txid = [0_u8; 32];
+        txid[0..4].copy_from_slice(&height.to_be_bytes());
+        txid[4..8].copy_from_slice(&output_index.to_be_bytes());
+        PackedSpendEntry {
+            output_index,
+            spent: StoredWalletSpentOutput::new(
+                WalletStoredTransactionPosition::new(
+                    TransactionId::from_bytes(txid),
+                    tx_index,
+                    BlockHeight::new(height),
+                ),
+                kind,
+                input_index,
+            ),
+        }
+    }
+
+    #[test]
+    fn packed_spend_single_output_and_post_quantum_round_trip() -> Result<(), PostgresStoreError> {
+        let script_entry = sample_spend(7, 100, 2, 1, TransparentInputKind::Script);
+        let pq_entry = sample_spend(31, 200, 5, 9, TransparentInputKind::PostQuantum);
+        let (count, bytes) = merge_spend_bucket_bytes(None, &[pq_entry, script_entry], 0)?;
+        assert_eq!(count, 2);
+        assert_eq!(bytes.len(), 2 * WALLET_PACKED_SPEND_ENTRY_BYTES);
+        assert_eq!(
+            find_spend_in_bucket(&bytes, count, 0, 7)?,
+            Some(script_entry.spent)
+        );
+        assert_eq!(
+            find_spend_in_bucket(&bytes, count, 0, 31)?,
+            Some(pq_entry.spent)
+        );
+        assert_eq!(find_spend_in_bucket(&bytes, count, 0, 8)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_spend_high_fanout_spans_multiple_toast_free_buckets() -> Result<(), PostgresStoreError>
+    {
+        let mut buckets: BTreeMap<i32, (i16, Vec<u8>)> = BTreeMap::new();
+        // 70 outputs across buckets 0 (32), 1 (32), and 2 (6), arriving across two blocks.
+        for output_index in (0_u32..70).step_by(2) {
+            let bucket = output_bucket_i32(output_index)?;
+            let entry = sample_spend(
+                output_index,
+                500,
+                1,
+                output_index,
+                TransparentInputKind::Script,
+            );
+            let existing = buckets
+                .get(&bucket)
+                .map(|(cnt, raw)| (raw.as_slice(), *cnt));
+            let merged = merge_spend_bucket_bytes(existing, &[entry], bucket)?;
+            buckets.insert(bucket, merged);
+        }
+        // Second block spends the odd outputs out-of-order.
+        for output_index in (1_u32..70).step_by(2).rev() {
+            let bucket = output_bucket_i32(output_index)?;
+            let entry = sample_spend(
+                output_index,
+                505,
+                3,
+                output_index,
+                TransparentInputKind::PostQuantum,
+            );
+            let existing = buckets
+                .get(&bucket)
+                .map(|(cnt, raw)| (raw.as_slice(), *cnt));
+            let merged = merge_spend_bucket_bytes(existing, &[entry], bucket)?;
+            buckets.insert(bucket, merged);
+        }
+
+        assert_eq!(buckets.len(), 3);
+        let logical_count: i64 = buckets.values().map(|(cnt, _)| i64::from(*cnt)).sum();
+        assert_eq!(logical_count, 70);
+        for (bucket, (cnt, raw)) in &buckets {
+            assert!(raw.len() <= 32 * 49);
+            assert_eq!(raw.len(), usize::try_from(*cnt).unwrap_or(0) * 49);
+            assert!(
+                raw.len() <= 1_568,
+                "bucket {bucket} exceeded TOAST-free cap"
+            );
+        }
+        for output_index in 0_u32..70 {
+            let bucket = output_bucket_i32(output_index)?;
+            let (cnt, raw) = &buckets[&bucket];
+            let found = find_spend_in_bucket(raw, *cnt, bucket, output_index)?;
+            let expected_height = if output_index % 2 == 0 { 500 } else { 505 };
+            assert_eq!(
+                found.map(|s| s.spent_at.block_height.value()),
+                Some(expected_height)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_spend_rejects_duplicates_bucket_mismatches_and_int4_overflow()
+    -> Result<(), PostgresStoreError> {
+        let entry = sample_spend(32, 10, 0, 0, TransparentInputKind::Script);
+        assert_eq!(output_bucket_i32(32)?, 1);
+        assert!(merge_spend_bucket_bytes(None, &[entry], 0).is_err());
+
+        let (cnt, raw) = merge_spend_bucket_bytes(None, &[entry], 1)?;
+        assert!(merge_spend_bucket_bytes(Some((&raw, cnt)), &[entry], 1).is_err());
+
+        let max_valid = i32::MAX as u32;
+        assert_eq!(u32_to_i32(max_valid, "height")?, i32::MAX);
+        assert_eq!(output_bucket_i32(max_valid)?, i32::MAX / 32);
+
+        let overflow = max_valid + 1;
+        assert!(u32_to_i32(overflow, "height").is_err());
+        assert!(output_bucket_i32(overflow).is_err());
+        let overflow_spend = sample_spend(0, overflow, 0, 0, TransparentInputKind::Script);
+        assert!(merge_spend_bucket_bytes(None, &[overflow_spend], 0).is_err());
+        Ok(())
     }
 }
