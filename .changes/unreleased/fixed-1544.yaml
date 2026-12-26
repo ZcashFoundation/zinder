@@ -1,0 +1,7 @@
+kind: fixed
+body: 'The startup error for a malformed `ingest_control.addr` no longer repeats the address, which could contain a password.'
+time: 2026-12-22T18:53:46Z
+custom:
+    Bump: patch
+    PR: "1544"
+    Upgrade: compatible
