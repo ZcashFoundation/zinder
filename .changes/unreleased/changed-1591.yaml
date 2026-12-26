@@ -1,0 +1,7 @@
+kind: changed
+body: 'Background tree-state verification and post-construction segment verification now generate much less read I/O during warm serving. Bounded uncached RocksDB lookups and short scans omit the 2 MiB sequential readahead, the inter-cycle verification wait increases from 1 hour to 24 hours, and canonical baseline publication writes `segments-verification-record.json` so the first reopen enters the rolling rotation instead of deferring all newly built strides. On-disk and wire formats are unchanged, and rollback is a binary redeploy.'
+time: 2026-12-26T04:45:58Z
+custom:
+    Bump: patch
+    PR: "1591"
+    Upgrade: compatible
