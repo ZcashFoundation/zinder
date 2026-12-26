@@ -58,7 +58,7 @@ spec:
       containers:
         - name: zinder-migrate
           # Pin the exact immutable release tag or @sha256 digest matching the target writer and readers' release.
-          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.2
+          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.3
           args:
             - migrate
             - apply
