@@ -1,0 +1,7 @@
+kind: added
+body: PostgreSQL wallet serving now advertises and serves canonical single-receiver post-quantum transparent address lookups when READY at the served tip with NU8 in the activation schedule and history covering NU8 activation, matching RocksDB wallet serving. PostgreSQL light-wallet remains compact-scans-only with no forwarded post-quantum lookups, and v1.0.0-beta.1 or newer PostgreSQL stores covering NU8 activation require no schema migration, rebuild, or backfill.
+time: 2026-12-27T12:28:31Z
+custom:
+    Bump: minor
+    Upgrade: compatible
+    PR: "1593"

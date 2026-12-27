@@ -64,7 +64,7 @@ A wallet can scan for a post-quantum payment without revealing an address. Askin
 
 | Server | Compact scan | Direct address lookup |
 | --- | --- | --- |
-| [Zinder](post-quantum.md#choose-a-server-setup) | Yes | RocksDB `wallet` and `explorer` answer locally. RocksDB `light-wallet` needs a compatible node. Both PostgreSQL presets offer scans only. |
+| [Zinder](post-quantum.md#choose-a-server-setup) | Yes | RocksDB `wallet` and `explorer` and PostgreSQL `wallet` answer from the wallet index. RocksDB `light-wallet` needs a compatible node. PostgreSQL `light-wallet` offers scans only. |
 | [Go lightwalletd](https://github.com/zcash/lightwalletd/releases/tag/v0.7.0) | Yes | Depends on the node’s address support. |
 | [Zaino](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0/docs/rpc_api.md#nu8-v7-transactions-and-pq-transparent-coins) | Yes | Yes |
 | [Zingod](https://github.com/zingolabs/zingod/blob/v1.3.0/book/src/wallets/methods.md#transparent-addresses) | With the compact block index | With the address index, for ZIP 273 format 0. |

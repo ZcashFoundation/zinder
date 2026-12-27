@@ -11,7 +11,7 @@ Both wallet presets serve lightwalletd on port `9067` and the native `ChainIndex
 - Choose **`light-wallet`** to keep only the chain index. Zinder forwards transparent address lookups to your node.
 - Choose **`wallet`** (the default) to serve transparent balances, unspent outputs, and history from PostgreSQL. Zinder runs a wallet projector to build the address index in a second schema and serves `WalletIndex` on port `9102`.
 
-Both use the node for broadcasts and missing transaction bodies. On PostgreSQL, lightwalletd clients can [scan compact blocks for post-quantum payments](../reference/post-quantum.md#scan-without-sending-an-address) but cannot look up those addresses.
+Both use the node for broadcasts and missing transaction bodies. On PostgreSQL, `wallet` serves indexed [post-quantum address lookups](../reference/post-quantum.md#choose-a-server-setup) when history covers NU8 activation through the served tip, while `light-wallet` supports [compact scans](../reference/post-quantum.md#scan-without-sending-an-address) only.
 
 Neither PostgreSQL preset has completed [performance testing](../adrs/0004-storage-and-deployment-topologies.md). For production `WalletIndex` traffic, [run `wallet` on one RocksDB host](../features.md#deployment-profiles).
 

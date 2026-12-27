@@ -731,6 +731,10 @@ impl WalletProjectionReader for PostgresWalletReader {
         &self.ready_evidence
     }
 
+    fn serves_post_quantum_addresses(&self) -> bool {
+        true
+    }
+
     fn prefers_batched_unspent_first_pages(&self) -> bool {
         true
     }

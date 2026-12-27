@@ -58,6 +58,8 @@ Check each [upgrade class](../../.changes/README.md#upgrade-classes) in the rele
 
 If the chain index reports `REBUILD_REQUIRED`, check the reason before proceeding. A store missing its required header needs a [fresh chain index and projections](initial-sync.md#when-the-canonical-schema-changes). A backup or edge snapshot with the same incompatible format can’t seed that rebuild.
 
+Enabling PostgreSQL `wallet` [post-quantum address lookups](../reference/post-quantum.md#choose-a-server-setup) is `compatible` and needs no schema migration, rebuild, or backfill on `v1.0.0-beta.1+` stores whose history covers NU8 activation.
+
 ### Who runs a migration?
 
 - **RocksDB.** [Verify your backup](private-backups.md) before restarting. At startup, ingest applies supported schema steps to the chain index and the wallet projector applies them to the wallet store.

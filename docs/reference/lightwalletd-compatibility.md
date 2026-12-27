@@ -687,9 +687,9 @@ The same decision sets the flag and admits each lookup:
 
 | Serving | `pqTransparentSupport` is true when |
 | --- | --- |
-| RocksDB `wallet` and `explorer` | The admitted schedule includes NU8, the wallet projection is READY at the served tip, and history starts at or below the NU8 activation height. The index then covers every post-quantum coin. |
+| RocksDB `wallet` and `explorer`, and PostgreSQL `wallet` | The admitted schedule includes NU8, the wallet projection is READY at the served tip, and history starts at or below the NU8 activation height. The index then covers every post-quantum coin. |
 | RocksDB `light-wallet` | The admitted schedule includes NU8 and the node answered the last support probe with a balance. Zinder forwards the lookups to that node. |
-| PostgreSQL `light-wallet` and `wallet` | Never. The first forwards only ordinary transparent addresses. The second indexes ordinary addresses but cannot answer post-quantum lookups. |
+| PostgreSQL `light-wallet` | Never. It forwards only ordinary transparent addresses and does not answer or forward post-quantum lookups. |
 
 One `GetLightdInfo` reply takes the schedule and the wallet index behind
 `pqTransparentSupport` from the same served state, so a change during the call

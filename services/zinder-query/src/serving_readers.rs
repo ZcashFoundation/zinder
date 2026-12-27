@@ -704,8 +704,10 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// Returns whether balance, history, and unspent-output reads answer for
     /// post-quantum locks as they do for script locks.
     ///
-    /// The default is `false`. [`PostgresWalletReader`](crate::PostgresWalletReader)
-    /// keeps it until it serves the same lookups as [`RocksDbWalletReader`](crate::RocksDbWalletReader).
+    /// Both [`RocksDbWalletReader`](crate::RocksDbWalletReader) and
+    /// [`PostgresWalletReader`](crate::PostgresWalletReader) serve post-quantum
+    /// lookups. The default stays `false` for mock or custom readers that do
+    /// not declare post-quantum support.
     fn serves_post_quantum_addresses(&self) -> bool {
         false
     }
