@@ -40,7 +40,7 @@ A wallet can [scan for post-quantum payments](reference/post-quantum.md) without
 | `wallet` (default) | Lightwalletd, `ChainIndex`, and `WalletIndex` on both engines. |
 | `explorer` | RocksDB adds explorer queries, analytics, and Cipherscan to the `wallet` APIs. PostgreSQL serves only [selected explorer queries](reference/integration-surfaces.md#explorer-and-analytics-backends). |
 
-With `light-wallet`, Zinder asks the node for transparent address history. With `wallet`, it indexes that history itself. To serve [post-quantum address lookups](reference/post-quantum.md#choose-a-server-setup) over lightwalletd, use RocksDB.
+With `light-wallet`, Zinder asks the node for transparent address history, and PostgreSQL `light-wallet` serves only compact scans for [post-quantum payments](reference/post-quantum.md#choose-a-server-setup). With `wallet`, Zinder indexes transparent and post-quantum address history itself on both engines.
 
 For production workloads that need the wallet index, use RocksDB while [PostgreSQL performance testing](runbooks/shared-index.md#choose-a-preset) continues.
 

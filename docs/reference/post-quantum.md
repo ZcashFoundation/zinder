@@ -52,8 +52,8 @@ To record which blocks you’ve checked, choose an explicit end height. Wait for
 
 | Lightwalletd setup | How it answers post-quantum address requests |
 | --- | --- |
-| RocksDB `wallet` or `explorer` | Uses the wallet index when it covers NU8 activation through the served tip. |
+| RocksDB `wallet` or `explorer`, or PostgreSQL `wallet` | Uses the wallet index when it covers NU8 activation through the served tip. |
 | RocksDB `light-wallet` | Forwards the lookup when the node passes the support check. |
-| PostgreSQL `light-wallet` or `wallet` | Supports compact scans only. Neither preset answers these address requests. |
+| PostgreSQL `light-wallet` | Serves only compact scans. Does not answer or forward these address requests. |
 
 See [when Zinder advertises address support](lightwalletd-compatibility.md#post-quantum-addresses).
