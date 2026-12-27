@@ -106,7 +106,8 @@ pub mod wallet_serving_store_fixture;
 
 pub use block_fixtures::{
     BLOCK_FIXTURES, ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000,
-    ZCASH_MAINNET_NU8_COINBASE_ONLY_BLOCK_3685003, fixture_block_bytes,
+    ZCASH_MAINNET_NU8_COINBASE_ONLY_BLOCK_3685003,
+    ZCASH_MAINNET_NU8_TRANSPARENT_SPEND_BLOCK_3685001, fixture_block_bytes,
 };
 
 /// Post-quantum lookup-string vectors: ZIP 316 Revision 2 `tu` addresses

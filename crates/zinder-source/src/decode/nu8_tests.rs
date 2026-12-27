@@ -2376,6 +2376,91 @@ fn nu8_mainnet_activation() -> Result<(), Box<dyn Error>> {
     assert_mainnet_nu8_fixture(&fixture, &schedule)
 }
 
+/// Mainnet NU8 transparent-spend block 3,685,001.
+///
+/// Checks versions `[7, 7, 7, 6, 6]`, a version-7 non-coinbase legacy
+/// transparent spend at position 1 with mixed legacy script outputs (`n = 0, 1`)
+/// and a post-quantum output (`n = 2`) in one index space, eight Ironwood
+/// actions across positions `2..=4`, and `chainhistoryroot` independently
+/// reconstructed from the single NU8 activation leaf `3,685,000`.
+///
+/// Mainnet post-quantum transparent spends (`pqvin`) remain uncovered by
+/// Mainnet fixtures and are currently covered only by the NU8 Regtest chain
+/// fixture.
+#[test]
+fn nu8_mainnet_v7_transparent_spend() -> Result<(), Box<dyn Error>> {
+    let schedule = zinder_testkit::mainnet_upgrade_activations()?;
+    let fixture = zinder_testkit::Nu8MainnetBlockFixture::load_transparent_spend_3685001()?;
+    assert_eq!(fixture.height, BlockHeight::new(3_685_001));
+    assert_eq!(
+        fixture.history_root_status,
+        zinder_testkit::Nu8MainnetHistoryRootStatus::VerifiedFromNu8Leaves
+    );
+    let active = schedule
+        .active_at(fixture.height)
+        .ok_or("Mainnet schedule lacks active upgrade at 3,685,001")?;
+    assert_eq!(active.name, "NU8");
+    assert_eq!(
+        active.branch_id,
+        zinder_core::ConsensusBranchId::new(0x42E1_3092)
+    );
+
+    let versions: Vec<u32> = fixture.transactions.iter().map(|tx| tx.version).collect();
+    assert_eq!(versions, vec![7, 7, 7, 6, 6]);
+    let spend = fixture
+        .transactions
+        .get(1)
+        .ok_or("block 3,685,001 lacks position 1 transaction")?;
+    assert!(!spend.is_coinbase);
+    assert_eq!(spend.version, 7);
+    assert_eq!(spend.explicit_fee_zat, Some(5_000));
+    assert_eq!(spend.script_inputs.len(), 1);
+    assert_eq!(
+        spend.script_inputs[0],
+        TransparentOutPoint::new(
+            decode_rpc_transaction_id_hex(
+                "5c9ec1f97bf3942d1890178b709854c4e084c349d9f5def08b525e39ea93215d"
+            )?,
+            1
+        )
+    );
+    assert_eq!(spend.script_outputs.len(), 2);
+    assert_eq!(spend.post_quantum_inputs.len(), 0);
+    assert_eq!(spend.post_quantum_outputs.len(), 1);
+    assert_eq!(spend.post_quantum_outputs[0].output_index, 2);
+
+    let ironwood_by_pos: Vec<usize> = fixture
+        .transactions
+        .iter()
+        .map(|tx| tx.ironwood_actions.len())
+        .collect();
+    assert_eq!(ironwood_by_pos, vec![0, 0, 2, 4, 2]);
+    let pq_indices_by_pos: Vec<Vec<u32>> = fixture
+        .transactions
+        .iter()
+        .map(|tx| {
+            tx.post_quantum_outputs
+                .iter()
+                .map(|output| output.output_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        pq_indices_by_pos,
+        vec![vec![], vec![2], vec![0], vec![], vec![]]
+    );
+
+    // Independently reconstruct 3,685,001's parent NU8 history tree root from
+    // the single NU8 activation leaf 3,685,000.
+    assert_eq!(fixture.nu8_history_leaves.len(), 1);
+    let branch_id = active.branch_id.value();
+    let leaf_0 = Zip221V3Node::from_leaf(&fixture.nu8_history_leaves[0])?;
+    let root_0 = leaf_0.hash(branch_id)?;
+    assert_eq!(root_0, fixture.chain_history_root);
+
+    assert_mainnet_nu8_fixture(&fixture, &schedule)
+}
+
 /// Mainnet NU8 coinbase-only block 3,685,003.
 ///
 /// Checks one version-7 coinbase, zero Ironwood actions, and zero post-quantum

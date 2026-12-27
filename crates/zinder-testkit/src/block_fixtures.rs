@@ -55,6 +55,16 @@ pub const ZEBRA_REGTEST_NU7_BLOCK_159: &str =
 pub const ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000: &str =
     include_str!("../fixtures/zcash-mainnet-nu8-block-3685000.json");
 
+/// Mainnet NU8 transparent-spend block 3,685,001.
+///
+/// Holds a version-7 coinbase, a version-7 non-coinbase legacy transparent
+/// spend with mixed legacy script outputs (`n = 0, 1`) and a post-quantum
+/// output (`n = 2`), a version-7 Ironwood+`pqvout` transaction, and two
+/// version-6 transparent spends into Ironwood. Kept out of [`BLOCK_FIXTURES`],
+/// whose consumers assume pre-NU8 versions.
+pub const ZCASH_MAINNET_NU8_TRANSPARENT_SPEND_BLOCK_3685001: &str =
+    include_str!("../fixtures/zcash-mainnet-nu8-block-3685001.json");
+
 /// Mainnet NU8 coinbase-only block 3,685,003.
 ///
 /// Holds one version-7 coinbase transaction and no Ironwood actions or

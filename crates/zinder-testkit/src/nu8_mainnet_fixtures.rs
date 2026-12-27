@@ -2,9 +2,9 @@
 //!
 //! Each fixture pairs raw Mainnet block bytes with node-decoded block and
 //! transaction records captured from Blockchair's raw block and raw
-//! transaction APIs and cross-checked against `zcashexplorer.app`. Expected
-//! compact scan fields are read from those independent verbose records, never
-//! from Zinder's decoder.
+//! transaction APIs and cross-checked against an independent public explorer
+//! (`zcashexplorer.app` or `ZecBlock`). Expected compact scan fields are read
+//! from those independent verbose records, never from Zinder's decoder.
 
 use eyre::{Result, eyre};
 use serde_json::Value;
@@ -20,6 +20,7 @@ use crate::{
     ZEBRA_MAINNET_BLOCKCHAIN_INFO,
     block_fixtures::{
         ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000, ZCASH_MAINNET_NU8_COINBASE_ONLY_BLOCK_3685003,
+        ZCASH_MAINNET_NU8_TRANSPARENT_SPEND_BLOCK_3685001,
     },
     nu8_regtest_chain::Nu8PostQuantumOutput,
 };
@@ -194,6 +195,16 @@ impl Nu8MainnetBlockFixture {
     /// does not match the decoded `raw_block_hex`.
     pub fn load_activation_3685000() -> Result<Self> {
         Self::parse(ZCASH_MAINNET_NU8_ACTIVATION_BLOCK_3685000)
+    }
+
+    /// Loads the Mainnet NU8 transparent-spend block fixture (height 3,685,001).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the JSON fixture is malformed or its `raw_sha256`
+    /// does not match the decoded `raw_block_hex`.
+    pub fn load_transparent_spend_3685001() -> Result<Self> {
+        Self::parse(ZCASH_MAINNET_NU8_TRANSPARENT_SPEND_BLOCK_3685001)
     }
 
     /// Loads the Mainnet NU8 coinbase-only block fixture (height 3,685,003).
