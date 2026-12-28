@@ -1,0 +1,255 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Zinder public servers",
+    "version": "1.0.0",
+    "summary": "Find the Zcash Foundation's public Zcash servers and check that they are ready.",
+    "description": "Use these HTTP endpoints to choose a server and check its health. They need no account or key.\n\nThey provide only the server list and each server's status. To read blocks, look up transactions or transparent addresses, or broadcast a transaction, use gRPC or gRPC-Web. Start with https://zinder.zfnd.org/docs/reference/integration-surfaces.md.\n\nPaths under `/api/v1` keep their meaning. New fields can appear, so ignore the ones you don't know. A breaking change gets a new version prefix, and the release notes announce when an old version is deprecated.",
+    "contact": {
+      "name": "Zinder maintainers",
+      "url": "https://zinder.zfnd.org/docs/contact"
+    },
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    }
+  },
+  "externalDocs": {
+    "description": "Connect a wallet or app",
+    "url": "https://zinder.zfnd.org/docs/reference/public-endpoints"
+  },
+  "servers": [
+    {
+      "url": "https://zinder.zfnd.org/api/v1",
+      "description": "Server list"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/servers.json": {
+      "get": {
+        "operationId": "listServers",
+        "summary": "List the public servers",
+        "description": "Returns every public server with its network, its API, and the address of its status page. Choose `lightwalletd` for a wallet that already uses lightwalletd. Choose `native` for an app that calls `ChainIndex` or `WalletIndex`.",
+        "responses": {
+          "200": {
+            "description": "The public servers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerList"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/status": {
+      "servers": [
+        {
+          "url": "https://lwd.zfnd.org",
+          "description": "Lightwalletd on Mainnet"
+        },
+        {
+          "url": "https://testnet.lwd.zfnd.org",
+          "description": "Lightwalletd on Testnet"
+        },
+        {
+          "url": "https://wallet.zfnd.org",
+          "description": "Native API on Mainnet"
+        },
+        {
+          "url": "https://testnet.wallet.zfnd.org",
+          "description": "Native API on Testnet"
+        }
+      ],
+      "get": {
+        "operationId": "getServerStatus",
+        "summary": "Check one server",
+        "description": "Returns the server's network, release, readiness, and the block height it serves. The server answers HTTP 200 even when `status` is `not_ready`, so read `status` instead of the HTTP code.",
+        "responses": {
+          "200": {
+            "description": "The current status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "NotFound": {
+        "description": "The requested URL does not exist.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Network": {
+        "type": "string",
+        "enum": [
+          "zcash-mainnet",
+          "zcash-testnet"
+        ],
+        "description": "The Zcash network the server follows."
+      },
+      "ServerList": {
+        "type": "object",
+        "required": [
+          "servers"
+        ],
+        "properties": {
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Server"
+            }
+          }
+        }
+      },
+      "Server": {
+        "type": "object",
+        "required": [
+          "url",
+          "network",
+          "api",
+          "grpc_services",
+          "status_url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "The gRPC and gRPC-Web address. It uses TLS on port 443."
+          },
+          "network": {
+            "$ref": "#/components/schemas/Network"
+          },
+          "api": {
+            "type": "string",
+            "enum": [
+              "lightwalletd",
+              "native"
+            ],
+            "description": "The API the server offers."
+          },
+          "grpc_services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Full names of the gRPC services an app calls."
+          },
+          "status_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "The address that `getServerStatus` reads."
+          }
+        }
+      },
+      "ServerStatus": {
+        "type": "object",
+        "required": [
+          "status",
+          "service",
+          "version",
+          "git_commit",
+          "network",
+          "cause"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "not_ready"
+            ],
+            "description": "Whether the server accepts requests."
+          },
+          "cause": {
+            "type": "string",
+            "description": "Why the server is or isn't ready. https://zinder.zfnd.org/docs/reference/readiness.md lists the causes."
+          },
+          "service": {
+            "type": "string",
+            "description": "The server role: `lightwalletd`, or `query` for the native API."
+          },
+          "version": {
+            "type": "string",
+            "description": "The Zinder release, without a leading `v`."
+          },
+          "git_commit": {
+            "type": "string",
+            "description": "The commit the server was built from."
+          },
+          "network": {
+            "$ref": "#/components/schemas/Network"
+          },
+          "served_visible_tip_height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The newest block height the server returns. Absent until the server has a chain to serve."
+          },
+          "served_settled_tip_height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The newest block height outside the server's reorg window. Absent until the server has a chain to serve."
+          },
+          "served_epoch_age_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Seconds since the writer committed the chain state this server serves. Absent when unknown."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "An error in the RFC 9457 format.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "detail"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "not_found"
+            ],
+            "description": "A stable name for the error."
+          },
+          "detail": {
+            "type": "string",
+            "description": "What went wrong and where to look next."
+          }
+        }
+      }
+    }
+  }
+}

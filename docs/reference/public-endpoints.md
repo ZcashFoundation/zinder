@@ -46,6 +46,8 @@ Connect over TLS on port `443`. Use `ChainIndex` for blocks and events or `Walle
 
 <pre data-copy-label="Copy Testnet native address"><code class="language-text">https://testnet.wallet.zfnd.org</code></pre>
 
+To read all four server addresses from a program, use the [server list](https://zinder.zfnd.org/api/v1/servers.json). The [OpenAPI file](https://zinder.zfnd.org/openapi.json) describes the list and the status response. To read chain data, use gRPC or gRPC-Web.
+
 <a id="confirm-what-a-host-runs"></a>
 
 <a id="check-server-status"></a>

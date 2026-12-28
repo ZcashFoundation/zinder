@@ -7,6 +7,8 @@
 - [Connect a wallet or app](reference/public-endpoints.md)
 - [Why choose Zinder?](features.md)
 - [Compare indexers](reference/indexer-comparison.md)
+- [About Zinder](about.md)
+- [Contact the maintainers](contact.md)
 
 # Wallet privacy
 

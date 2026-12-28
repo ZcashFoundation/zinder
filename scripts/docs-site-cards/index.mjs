@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 
@@ -16,6 +16,7 @@ const local = path => new URL(path, import.meta.url);
 const publisher = {
   "@type": "Organization",
   name: "Zcash Foundation",
+  description: "A nonprofit that builds privacy software for Zcash, including the Zinder indexer and the Zebra node.",
   url: "https://zfnd.org/",
   sameAs: ["https://x.com/zcashfoundation", "https://bsky.app/profile/zfnd.org", "https://github.com/ZcashFoundation"],
 };
@@ -72,14 +73,14 @@ function head({ path, title, description, image, alt }) {
   const twitter = { card: "summary_large_image", site: "@ZcashFoundation", ...shared };
   const tags = ['<meta name="description" content="' + escape(description) + '">'];
   if (origin) tags.push('<link rel="canonical" href="' + escape(url) + '">');
-  if (!home) tags.push('<link rel="alternate" type="text/markdown" href="' + escape("/" + path.replace(/\.html$/, ".md")) + '">');
+  tags.push('<link rel="alternate" type="text/markdown" href="' + escape("/" + path.replace(/\.html$/, ".md")) + '">');
   for (const [prefix, attribute, data] of [["og", "property", graph], ["twitter", "name", twitter]]) {
     for (const [key, value] of Object.entries(data)) {
       tags.push('<meta ' + attribute + '="' + prefix + ':' + key + '" content="' + escape(value) + '">');
     }
   }
   if (home) {
-    const siteData = { "@context": "https://schema.org", "@type": "WebSite", name: "Zinder", url, publisher };
+    const siteData = { "@context": "https://schema.org", "@type": "WebSite", name: "Zinder", url, description, keywords: "Zcash indexer, lightwalletd server, Zcash gRPC API", publisher };
     tags.push('<script type="application/ld+json">' + JSON.stringify(siteData) + '</script>');
   }
   return tags.join("\n  ");
@@ -171,10 +172,14 @@ const sitemap = paths.map(path => "  <url><loc>" + escape(pageUrl(path)) + "</lo
 await writeFile(join(site, "sitemap.xml"),
   '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + sitemap + "</urlset>\n");
 console.log("sitemap.xml");
-for (const [file, link] of [["llms.txt", /(?<=\]\()(?=\/)/g], ["robots.txt", /(?<=^Sitemap: )(?=\/)/m]]) {
+const markdownLink = /(?<=\]\()(?=\/)/g;
+for (const [file, link] of [["llms.txt", markdownLink], ["404.md", markdownLink], ["robots.txt", /(?<=^Sitemap: )(?=\/)/m]]) {
   const text = await readFile(join(site, file), "utf8");
   await writeFile(join(site, file), text.replace(link, origin));
 }
+// The homepage's Markdown copy is llms.txt, which covers the same servers and guides.
+await copyFile(join(site, "llms.txt"), join(site, "index.md"));
+console.log("index.md");
 await mkdir(asset("social"));
 const browser = await chromium.launch();
 try {

@@ -1,0 +1,32 @@
+{
+  "servers": [
+    {
+      "url": "https://lwd.zfnd.org",
+      "network": "zcash-mainnet",
+      "api": "lightwalletd",
+      "grpc_services": ["cash.z.wallet.sdk.rpc.CompactTxStreamer"],
+      "status_url": "https://lwd.zfnd.org/status"
+    },
+    {
+      "url": "https://testnet.lwd.zfnd.org",
+      "network": "zcash-testnet",
+      "api": "lightwalletd",
+      "grpc_services": ["cash.z.wallet.sdk.rpc.CompactTxStreamer"],
+      "status_url": "https://testnet.lwd.zfnd.org/status"
+    },
+    {
+      "url": "https://wallet.zfnd.org",
+      "network": "zcash-mainnet",
+      "api": "native",
+      "grpc_services": ["zinder.v1.chain.ChainIndex", "zinder.v1.wallet.WalletIndex"],
+      "status_url": "https://wallet.zfnd.org/status"
+    },
+    {
+      "url": "https://testnet.wallet.zfnd.org",
+      "network": "zcash-testnet",
+      "api": "native",
+      "grpc_services": ["zinder.v1.chain.ChainIndex", "zinder.v1.wallet.WalletIndex"],
+      "status_url": "https://testnet.wallet.zfnd.org/status"
+    }
+  ]
+}
