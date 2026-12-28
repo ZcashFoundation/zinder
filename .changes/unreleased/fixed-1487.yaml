@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Explorer search now answers ZIP 316 Revision 2 unified viewing keys (the `uvi` and `uvf` encodings) with the typed `NotPubliclyIndexable` refusal instead of an unclassified result.'
+time: 2026-12-20T12:52:24Z
+custom:
+    Bump: patch
+    PR: "1487"
+    Upgrade: compatible
