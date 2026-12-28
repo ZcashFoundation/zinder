@@ -6,7 +6,7 @@ Zinder is an open-source Zcash indexer from the [Zcash Foundation](https://zfnd.
 
 ## What you can use
 
-You can connect to the Foundation's [public servers](reference/public-endpoints.md) on Mainnet and Testnet for free and without an account. They serve wallets that use lightwalletd and apps that use Zinder's native gRPC API.
+You can connect to the Foundation's [public servers](reference/public-endpoints.md) on Mainnet and Testnet without an account. They serve wallets that use lightwalletd and apps that use Zinder's native gRPC API.
 
 You can also [run your own server](runbooks/deploying.md). Zinder reads blocks from a [Zebra](https://github.com/ZcashFoundation/zebra) or [Zakura](https://github.com/zakura-core/zakura) node that you control. Block explorers need their own server, because the public servers don't answer explorer queries.
 

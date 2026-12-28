@@ -5,7 +5,7 @@
 ## When to use Zinder
 
 - **Sync a Zcash wallet.** Point a wallet or SDK that uses lightwalletd at a public server.
-- **Track payments or deposits.** Use the native API to import past payments, follow new blocks, and undo credits after a fork.
+- **Track payments or deposits.** Use the native API to import past payments, follow new blocks, and learn where to rewind after a fork.
 - **Read blocks, transactions, or transparent addresses.** Use the native API from Rust, or from any language with a gRPC client.
 - **Build a block explorer.** Run your own server, because the public servers don't answer explorer queries.
 
@@ -22,7 +22,7 @@ If your wallet or SDK uses lightwalletd, choose a lightwalletd host. For other a
 | `wallet.zfnd.org:443` | Mainnet | Native: `ChainIndex` and `WalletIndex` |
 | `testnet.wallet.zfnd.org:443` | Testnet | Native: `ChainIndex` and `WalletIndex` |
 
-[servers.json](/api/v1/servers.json) has the same list for programs. To check a server, send `GET /status` to its host and look for `"status":"ready"`. The [OpenAPI file](/openapi.json) describes both requests. Chain data is available only over gRPC.
+[servers.json](/api/v1/servers.json) has the same list for programs. To check a server, send `GET /status` to its host and look for `"status":"ready"`. The [OpenAPI file](/openapi.json) describes both requests. To read chain data, use gRPC or gRPC-Web.
 
 All four accept gRPC and gRPC-Web over TLS. The server sees your IP address and any transparent addresses you look up. [See what a wallet can hide](/docs/reference/wallet-privacy.md).
 

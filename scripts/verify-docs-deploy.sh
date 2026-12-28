@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Usage: scripts/verify-docs-deploy.sh BASE_URL
+#
+# Previews serve static files only. Set DOCS_SITE_HOSTNAME to the host in
+# BASE_URL to also check the responses that depend on the Accept header.
 set -euo pipefail
 [[ $# == 1 ]] || { echo >&2 "usage: verify-docs-deploy.sh BASE_URL"; exit 2; }
 base="${1%/}"
@@ -79,4 +82,27 @@ check /api/v1/servers.json 200 'https://testnet.wallet.zfnd.org/status'
 grep -Fqi 'access-control-allow-origin: *' "$scratch/headers" || { echo >&2 "browsers cannot read the server list"; exit 1; }
 check /docs-site-missing-page 404 'Page not found'
 check /docs/docs-site-missing-page 404 'Guide not found'
+
+check_accept() {
+  local path=$1 accept=$2 expected=$3 response header
+  response=$(curl --silent --show-error --max-time 25 --header "Accept: $accept" \
+    --output "$scratch/body" --dump-header "$scratch/headers" \
+    --write-out '%{http_code} %{content_type}' "$base$path")
+  if [[ "${response%%;*}" != "$expected" ]]; then
+    echo >&2 "$path with Accept: $accept returned $response, expected $expected"
+    exit 1
+  fi
+  for header in 'vary:(.*,)?[[:space:]]*accept[[:space:]]*(,|$)' "${@:4}"; do
+    grep -Eqi -- "^$header" "$scratch/headers" || { echo >&2 "$path with Accept: $accept has no header matching $header"; exit 1; }
+  done
+}
+
+if [[ -n "${DOCS_SITE_HOSTNAME:-}" && "$base" == "https://$DOCS_SITE_HOSTNAME" ]]; then
+  check_accept / text/html '200 text/html'
+  check_accept / text/markdown '200 text/markdown'
+  check_accept /docs/about text/markdown '200 text/markdown'
+  check_accept /docs-site-missing-page text/markdown '404 text/markdown'
+  check_accept /docs-site-missing-page application/json '404 application/problem+json'
+  check_accept /api/v1/missing.json '*/*' '404 application/problem+json' 'access-control-allow-origin: \*'
+fi
 echo "verified $base"

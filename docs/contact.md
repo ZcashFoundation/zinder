@@ -6,11 +6,16 @@ The Zinder maintainers work on GitHub. Choose the option that matches what you n
 
 ## Ask a question or report a bug
 
-[Open an issue](https://github.com/ZcashFoundation/zinder/issues/new). Include the output of `zinder --version`, your network, and the steps that cause the problem. Issues are public, so leave out seed phrases, keys, passwords, and any address you want to keep private.
+[Open an issue](https://github.com/ZcashFoundation/zinder/issues/new). Include your network, the steps that cause the problem, and the output of `zinder --version` if you run Zinder. Issues are public, so leave out seed phrases, keys, passwords, and any address you want to keep private.
 
 ## Report a problem with a public server
 
-First, open the server's status page, such as [Mainnet](https://lwd.zfnd.org/status) or [Testnet](https://testnet.lwd.zfnd.org/status). If `status` is `not_ready`, the server is still catching up or has lost its node. If it stays that way, or if `status` is `ready` and your request still fails, [open an issue](https://github.com/ZcashFoundation/zinder/issues/new). Include the server address, the time, and the error your app received.
+First, open the status page of the server you use:
+
+- **Lightwalletd:** [Mainnet](https://lwd.zfnd.org/status) or [Testnet](https://testnet.lwd.zfnd.org/status)
+- **Native API:** [Mainnet](https://wallet.zfnd.org/status) or [Testnet](https://testnet.wallet.zfnd.org/status)
+
+If `status` is `not_ready`, the `cause` field says why. If it stays that way, or if the server is `ready` and your request still fails, [open an issue](https://github.com/ZcashFoundation/zinder/issues/new). Include the server address, the time, the `cause`, and the error your app received.
 
 The [error guide](reference/error-vocabulary.md) explains which errors you can retry.
 

@@ -49,15 +49,15 @@ Add the page to the contents. The build lists it in `/sitemap.xml` and publishes
 
 Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when the install command or the best guide for a common job changes. The build also publishes it as `/index.md`, the Markdown copy of the homepage.
 
-When a public host changes, update `llms.txt`, [the server list](../site/api/v1/servers.json), and [the OpenAPI file](../site/openapi.json) together. The site tests fail if they name different servers. In the OpenAPI file, describe only requests that someone can send to a public host today.
+When a public host changes, update `llms.txt`, [the server list](../site/api/v1/servers.json), [the OpenAPI file](../site/openapi.json), and [the server guide](../docs/reference/public-endpoints.md) together. The site tests fail if they name different servers. In the OpenAPI file, describe only requests that someone can send to a public host today.
 
 In `llms.txt`, link to Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
 
 Don’t set `Content-Type` in [the response headers](../site/_headers). The host chooses it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
 
-The host serves the Markdown copies to clients that ask for `text/markdown`. It answers a missing page with [404.json](../site/404.json) or [404.md](../site/404.md) when the client asks for JSON or Markdown. Missing paths under `/api/` always get the JSON error. A local preview and a pull request preview serve these files but don’t choose between them.
+The host serves the Markdown copies to clients that ask for `text/markdown`. It answers a missing page with [404.json](../site/404.json) or [404.md](../site/404.md) when the client asks for JSON or Markdown. Missing JSON files under `/api/` always get the JSON error. A local preview and a pull request preview serve these files but don’t choose between them.
 
-Paths under `/api/v1` are public. Add fields freely, but publish a new version for any other change.
+Paths under `/api/v1` are public. You can add fields or endpoints. A breaking change needs a new version prefix.
 
 ## Keep the site consistent
 
@@ -85,7 +85,7 @@ The [site workflow](../.github/workflows/docs-site.yml) builds and checks the si
 2. Have the platform team grant its source reader access and provide `PUBLISH_DISPATCH_APP_ID` and `PUBLISH_DISPATCH_APP_PRIVATE_KEY` as Actions secrets. Keep Cloudflare credentials out of this repository.
 3. Set the repository variable `DOCS_SITE_HOSTNAME` to the enrolled hostname without a scheme or path. The build uses it for canonical URLs, link previews, `llms.txt`, and the sitemap. Run the workflow on `main`.
 4. Confirm the platform verified the attestation and deployed the Worker. For the first release, have the DNS owner bind the approved hostname to that Worker. Keep the wallet servers and performance dashboard on their own hostnames.
-5. Run `scripts/verify-docs-deploy.sh "https://$DOCS_SITE_HOSTNAME"` with the hostname exported locally. Check a changed page as well.
+5. Run `scripts/verify-docs-deploy.sh "https://$DOCS_SITE_HOSTNAME"` with the hostname exported locally. The exported hostname also turns on the checks for Markdown and JSON responses. Check a changed page as well.
 
 ## Diagnose a failed release
 

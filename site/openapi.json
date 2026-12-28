@@ -4,7 +4,7 @@
     "title": "Zinder public servers",
     "version": "1.0.0",
     "summary": "Find the Zcash Foundation's public Zcash servers and check that they are ready.",
-    "description": "Use these HTTP endpoints to choose a server and check its health. They need no account or key.\n\nBlocks, transactions, addresses, and broadcast are not available as JSON. Read them over gRPC or gRPC-Web from the servers this API lists. Start with https://zinder.zfnd.org/docs/reference/integration-surfaces.md.\n\nPaths under `/api/v1` keep their meaning. New fields can appear, so ignore the ones you don't know. A breaking change gets a new version prefix, and the release notes announce when an old version is deprecated.",
+    "description": "Use these HTTP endpoints to choose a server and check its health. They need no account or key.\n\nThey provide only the server list and each server's status. To read blocks, look up transactions or transparent addresses, or broadcast a transaction, use gRPC or gRPC-Web. Start with https://zinder.zfnd.org/docs/reference/integration-surfaces.md.\n\nPaths under `/api/v1` keep their meaning. New fields can appear, so ignore the ones you don't know. A breaking change gets a new version prefix, and the release notes announce when an old version is deprecated.",
     "contact": {
       "name": "Zinder maintainers",
       "url": "https://zinder.zfnd.org/docs/contact"
@@ -70,7 +70,7 @@
       "get": {
         "operationId": "getServerStatus",
         "summary": "Check one server",
-        "description": "Returns the server's network, release, readiness, and the block height it serves. The server answers HTTP 200 while it catches up, so read `status` instead of the HTTP code.",
+        "description": "Returns the server's network, release, readiness, and the block height it serves. The server answers HTTP 200 even when `status` is `not_ready`, so read `status` instead of the HTTP code.",
         "responses": {
           "200": {
             "description": "The current status.",
@@ -89,7 +89,7 @@
   "components": {
     "responses": {
       "NotFound": {
-        "description": "The address does not exist.",
+        "description": "The requested URL does not exist.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -208,12 +208,12 @@
           "served_settled_tip_height": {
             "type": "integer",
             "minimum": 0,
-            "description": "The newest height the server treats as final. Absent until the server has a chain to serve."
+            "description": "The newest block height outside the server's reorg window. Absent until the server has a chain to serve."
           },
           "served_epoch_age_seconds": {
             "type": "integer",
             "minimum": 0,
-            "description": "Seconds since the index last advanced. Absent when unknown."
+            "description": "Seconds since the writer committed the chain state this server serves. Absent when unknown."
           }
         }
       },
