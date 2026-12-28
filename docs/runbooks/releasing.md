@@ -180,7 +180,8 @@ package or dependency graph runs the full packaging, node, and Darkside checks.
 2. Set `[workspace.package].version` in `Cargo.toml` to that version without
    the `v`. Update every versioned first-party path dependency in the root,
    `zinder-proto`, and `zinder-client` manifests, including `zinder-segments`.
-   Use the new tag in `deploy/kubernetes/` and `deploy/profiles/` too.
+   Use the new tag in `deploy/kubernetes/`, `deploy/profiles/`, and
+   [the deployment guide](deploying.md) too.
    `scripts/test-release-tag.sh` fails if these versions differ.
 
 3. Batch the fragments into `CHANGELOG.md` and check the result:

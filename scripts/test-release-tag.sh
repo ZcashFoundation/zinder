@@ -69,6 +69,12 @@ mapfile -t version_pins < <(
     "$repository_root"/deploy/kubernetes/*.yaml "$repository_root"/deploy/profiles/*/deploy.env
 )
 [[ ${#version_pins[@]} -gt 0 ]] || fail "deployment examples pin no Zinder version"
+deployment_guide="$repository_root/docs/runbooks/deploying.md"
+mapfile -t -O "${#version_pins[@]}" version_pins < <(
+  grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+[-.0-9a-z]*' "$deployment_guide" | sed "s|^|$deployment_guide:|"
+)
+grep -Fq "download/v${workspace_version}" "$deployment_guide" \
+  || fail "docs/runbooks/deploying.md must download v${workspace_version}"
 for version_pin in "${version_pins[@]}"; do
   [[ "${version_pin##*[:=]}" == "v${workspace_version}" ]] \
     || fail "${version_pin#"$repository_root"/} must use v${workspace_version}"
