@@ -87,6 +87,14 @@ fn block_height_range_empty_at_iterates_no_heights() {
 }
 
 #[test]
+fn block_height_range_iterator_reports_its_exact_size() {
+    let heights = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(4)).into_iter();
+    assert_eq!(heights.size_hint(), (4, Some(4)));
+    // Adapters such as skip take their length from size_hint.
+    assert_eq!(heights.skip(1).len(), 3);
+}
+
+#[test]
 fn every_supported_network_has_the_authoritative_genesis_hash() {
     let expected = [
         (
