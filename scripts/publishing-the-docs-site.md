@@ -47,11 +47,17 @@ Set `DOCS_SITE_HOSTNAME` before building for a public host. Check the page sourc
 
 Add the page to the contents. The build lists it in `/sitemap.xml` and publishes a Markdown copy. For example, the copy of `/docs/use-cases` is `/docs/use-cases.md`.
 
-Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when a public host, the install command, or the best guide for a common job changes.
+Agents start from [llms.txt](../site/llms.txt), which you edit by hand. Update it when the install command or the best guide for a common job changes. The build also publishes it as `/index.md`, the Markdown copy of the homepage.
+
+When a public host changes, update `llms.txt`, [the server list](../site/api/v1/servers.json), and [the OpenAPI file](../site/openapi.json) together. The site tests fail if they name different servers. In the OpenAPI file, describe only requests that someone can send to a public host today.
 
 In `llms.txt`, link to Markdown copies with paths that start with `/docs/`. For a `README.md`, link to `index.md` in the same folder. The build adds the hostname, and the link check fails if a page or heading is missing.
 
 Don’t set `Content-Type` in [the response headers](../site/_headers). The host chooses it from the file extension. A rule for `/*.md` would also label HTML 404 pages as Markdown.
+
+The host serves the Markdown copies to clients that ask for `text/markdown`. It answers a missing page with [404.json](../site/404.json) or [404.md](../site/404.md) when the client asks for JSON or Markdown. Missing paths under `/api/` always get the JSON error. A local preview and a pull request preview serve these files but don’t choose between them.
+
+Paths under `/api/v1` are public. Add fields freely, but publish a new version for any other change.
 
 ## Keep the site consistent
 

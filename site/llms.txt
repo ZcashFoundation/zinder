@@ -2,7 +2,18 @@
 
 > Zinder is a Zcash indexer. It serves wallets, payment apps, and block explorers from one index over gRPC. Use the public Zcash Foundation servers without an account, or run your own.
 
-If your wallet or SDK uses lightwalletd, choose a lightwalletd host. For other apps, choose a native host. Explorer queries need your own server.
+## When to use Zinder
+
+- **Sync a Zcash wallet.** Point a wallet or SDK that uses lightwalletd at a public server.
+- **Track payments or deposits.** Use the native API to import past payments, follow new blocks, and undo credits after a fork.
+- **Read blocks, transactions, or transparent addresses.** Use the native API from Rust, or from any language with a gRPC client.
+- **Build a block explorer.** Run your own server, because the public servers don't answer explorer queries.
+
+Zinder doesn't hold keys, create wallets, or sign transactions. It can't show shielded balances, because a wallet finds those on the user's device.
+
+## Choose a server
+
+If your wallet or SDK uses lightwalletd, choose a lightwalletd host. For other apps, choose a native host.
 
 | Host | Network | API |
 | --- | --- | --- |
@@ -10,6 +21,8 @@ If your wallet or SDK uses lightwalletd, choose a lightwalletd host. For other a
 | `testnet.lwd.zfnd.org:443` | Testnet | lightwalletd: `CompactTxStreamer` |
 | `wallet.zfnd.org:443` | Mainnet | Native: `ChainIndex` and `WalletIndex` |
 | `testnet.wallet.zfnd.org:443` | Testnet | Native: `ChainIndex` and `WalletIndex` |
+
+[servers.json](/api/v1/servers.json) has the same list for programs. To check a server, send `GET /status` to its host and look for `"status":"ready"`. The [OpenAPI file](/openapi.json) describes both requests. Chain data is available only over gRPC.
 
 All four accept gRPC and gRPC-Web over TLS. The server sees your IP address and any transparent addresses you look up. [See what a wallet can hide](/docs/reference/wallet-privacy.md).
 
@@ -52,6 +65,8 @@ cargo add zinder-client
 ## Optional
 
 - [All guides](/docs/index.md)
+- [About Zinder](/docs/about.md): Who runs it and how stable it is
+- [Contact](/docs/contact.md): Questions, bugs, and private security reports
 - [Lightwalletd compatibility](/docs/reference/lightwalletd-compatibility.md): Supported methods and differences from Go lightwalletd
 - [How Zinder works](/docs/architecture/overview.md): Processes, storage, and data flow
 - [Source code](https://github.com/ZcashFoundation/zinder)

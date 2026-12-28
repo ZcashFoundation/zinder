@@ -1,0 +1,7 @@
+{
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "code": "not_found",
+  "detail": "Nothing exists at this address. /openapi.json lists the HTTP endpoints, and /llms.txt lists the guides."
+}

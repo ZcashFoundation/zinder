@@ -3,6 +3,20 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+# The server list, the OpenAPI file, and the pages must name the same servers.
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+servers = json.loads(Path("site/api/v1/servers.json").read_text())["servers"]
+status = json.loads(Path("site/openapi.json").read_text())["paths"]["/status"]["servers"]
+assert [server["url"] for server in servers] == [server["url"] for server in status]
+for server in servers:
+    assert server["status_url"] == server["url"] + "/status"
+    host = server["url"].removeprefix("https://")
+    for page in ("site/llms.txt", "docs/reference/public-endpoints.md"):
+        assert host in Path(page).read_text(), f"{page} does not name {host}"
+PY
 mkdir -p .tmp
 fixture="$(mktemp -d "$PWD/.tmp/docs-fixture.XXXXXX")"
 trap 'rm -rf -- "$fixture"' EXIT
@@ -21,6 +35,7 @@ printf '# Summary\n\n[Home](README.md)\n\n- [Example](architecture/block-index.m
 printf '# Missing guide\n' > docs/404.md
 printf '# Title\n' > README.md
 printf '# Zinder\n\n- [Example](/docs/architecture/block-index.md)\n' > site/llms.txt
+printf '[Guides](/docs/index.md)\n' > site/404.md
 mkdir -p docs/architecture
 cat > docs/architecture/block-index.md <<'MARKDOWN'
 # Blocks & `<outputs>`
@@ -136,9 +151,14 @@ https://docs.example.org/docs/
 https://docs.example.org/
 URLS
 diff <(cd .tmp/out && find . -name '*.md' | sort) - <<'PAGES'
+./404.md
 ./docs/architecture/block-index.md
 ./docs/index.md
+./index.md
 PAGES
+cmp .tmp/out/llms.txt .tmp/out/index.md
+grep -Fq '](https://docs.example.org/docs/index.md)' .tmp/out/404.md
+grep -Fq 'type="text/markdown" href="/index.md"' .tmp/out/index.html
 grep -Fq '[Source](https://github.com/ZcashFoundation/zinder/blob/main/README.md#title)' .tmp/out/docs/index.md
 grep -Fq '[Home](../index.md#home)' .tmp/out/docs/architecture/block-index.md
 grep -Fq 'type="text/markdown" href="/docs/architecture/block-index.md"' .tmp/out/docs/architecture/block-index.html
