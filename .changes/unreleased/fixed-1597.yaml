@@ -1,0 +1,7 @@
+kind: fixed
+body: '`CompactTxStreamer/GetTransaction` now returns `Transaction not found in mempool or best chain` for unknown transactions in both `wallet` and `light-wallet` serving, preserving `NOT_FOUND`, history-floor errors, and cross-epoch `UNAVAILABLE` responses so wallet SDKs that check for the `Transaction not found` substring handle absent transactions consistently.'
+time: 2026-12-29T22:37:18Z
+custom:
+    Bump: patch
+    PR: "1597"
+    Upgrade: compatible
