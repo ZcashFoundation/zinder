@@ -609,6 +609,10 @@ async fn lightwalletd_get_transaction_reports_not_found_without_a_mempool_surfac
         .err()
         .ok_or_else(|| eyre!("without a mempool surface an unmined transaction must miss"))?;
     assert_eq!(outcome.code(), Code::NotFound);
+    assert!(
+        outcome.message().contains("Transaction not found"),
+        "{outcome:?}"
+    );
     Ok(())
 }
 

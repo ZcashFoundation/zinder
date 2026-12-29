@@ -648,9 +648,11 @@ async fn get_transaction_without_retention_reads_node_bytes_only_for_the_served_
         assert_eq!((reply.height, reply.data), (height, bytes));
     }
     let missing = TransactionId::from_bytes([3; 32]);
-    assert_eq!(
-        refusal(fixture.adapter.get_transaction(transaction(missing)).await)?.code(),
-        Code::NotFound
+    let missing_status = refusal(fixture.adapter.get_transaction(transaction(missing)).await)?;
+    assert_eq!(missing_status.code(), Code::NotFound);
+    assert!(
+        missing_status.message().contains("Transaction not found"),
+        "{missing_status:?}"
     );
     assert_eq!(fixture.node.requests_for("getrawtransaction")?.len(), 3);
     drop(fixture.node);
@@ -661,9 +663,14 @@ async fn get_transaction_without_retention_reads_node_bytes_only_for_the_served_
         .await?
         .into_inner();
     assert_eq!((reply.height, reply.data), (0, vec![0x22]));
-    assert_eq!(
-        refusal(fixture.adapter.get_transaction(transaction(missing)).await)?.code(),
-        Code::NotFound
+    let missing_without_node =
+        refusal(fixture.adapter.get_transaction(transaction(missing)).await)?;
+    assert_eq!(missing_without_node.code(), Code::NotFound);
+    assert!(
+        missing_without_node
+            .message()
+            .contains("Transaction not found"),
+        "{missing_without_node:?}"
     );
     control.shutdown().await?;
     Ok(())
