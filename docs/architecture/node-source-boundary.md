@@ -207,7 +207,7 @@ The source sends each receiver's canonical text: the `Base58Check` address,
 or the lowercase lookup string that holds the post-quantum receiver alone.
 TEX addresses are refused, because the index holds the P2PKH address a TEX
 address encodes; Zebra refuses one and Zakura matches nothing for it. Zebra
-8.0.1 and Zakura 1.10.2 answer differently, and the source gives both the
+8.0.1 and Zakura 1.11.0 answer differently, and the source gives both the
 same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a

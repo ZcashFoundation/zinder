@@ -9,13 +9,13 @@ Use a node that can follow the chain beyond the height you plan to serve. These 
 | Node | Last supported Mainnet block |
 | --- | ---: |
 | [Zebra 8.0.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.1) | 3,777,123 |
-| [Zakura 1.10.2](https://github.com/zakura-core/zakura/releases/tag/v1.10.2) | 3,728,739 |
+| [Zakura 1.11.0](https://github.com/zakura-core/zakura/releases/tag/v1.11.0) | 3,752,904 |
 
 Mainnet activated NU8 at block **3,685,000**. A node that stopped before activation can still answer requests for older blocks. Compare its tip with an independent source before you start indexing.
 
 ## Public Testnet after NU8
 
-Two nodes can report the same height while following different forks. Check your node’s block hashes before you index Testnet. Use Zebra 8.0.1 or Zakura 1.10.2.
+Two nodes can report the same height while following different forks. Check your node’s block hashes before you index Testnet. Use Zebra 8.0.1 or Zakura 1.11.0.
 
 | Testnet height | Expected block hash |
 | --- | --- |

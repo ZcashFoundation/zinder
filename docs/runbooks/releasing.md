@@ -298,7 +298,7 @@ operator upgrade and rollback steps.
 
 ## Confirm both node runtimes
 
-Zinder certifies Zebra 8.0.1 and Zakura 1.10.2. A failure against either node
+Zinder certifies Zebra 8.0.1 and Zakura 1.11.0. A failure against either node
 blocks the release. On the release-preparation commit, these five jobs must
 be green:
 
