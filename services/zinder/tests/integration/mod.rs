@@ -1,6 +1,7 @@
 mod browser_transport;
 mod cli_and_config;
 mod cli_arguments;
+mod compat_check_cli;
 mod compat_lightwalletd_browser_transport;
 mod compat_lightwalletd_cli;
 mod compat_lightwalletd_light_wallet;

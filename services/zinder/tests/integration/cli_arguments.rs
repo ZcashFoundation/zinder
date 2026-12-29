@@ -7,7 +7,7 @@
 use std::panic::catch_unwind;
 
 use clap::{Arg, CommandFactory, Parser, error::ErrorKind};
-use zinder::cli::{Cli, Command, PirCommand, Preset};
+use zinder::cli::{Cli, Command, CompatCommand, CompatNetwork, PirCommand, Preset};
 use zinder_core::Network;
 use zinder_wallet_projector::runtime::recovery::RecoveryCommand;
 
@@ -299,6 +299,51 @@ fn doctor_reads_preset_readers_only_data_dir_config_ops_addr_and_json() -> eyre:
     );
     assert_eq!(args.ops_addr, Some("127.0.0.1:9108".parse()?));
     assert!(args.json);
+    Ok(())
+}
+
+#[test]
+fn compat_check_reads_all_flags_and_defaults() -> eyre::Result<()> {
+    let Command::Compat(CompatCommand::Check(defaults)) =
+        parse_unified_cli(&["compat", "check", "--candidate", "http://127.0.0.1:9067"])??.command
+    else {
+        eyre::bail!("expected compat check command");
+    };
+    assert_eq!(defaults.candidate, "http://127.0.0.1:9067");
+    assert_eq!(defaults.reference, None);
+    assert_eq!(defaults.network, None);
+    assert_eq!(defaults.timeout_ms, 10_000);
+    assert!(!defaults.allow_plaintext_non_loopback);
+    assert!(!defaults.json);
+
+    let Command::Compat(CompatCommand::Check(explicit)) = parse_unified_cli(&[
+        "compat",
+        "check",
+        "--candidate",
+        "https://cand.example.org:9067",
+        "--reference",
+        "https://ref.example.org:9067",
+        "--network",
+        "regtest",
+        "--ca-cert",
+        "/etc/ssl/ca.pem",
+        "--timeout-ms",
+        "2500",
+        "--allow-plaintext-non-loopback",
+        "--json",
+    ])??
+    .command
+    else {
+        eyre::bail!("expected compat check command");
+    };
+    assert_eq!(explicit.network, Some(CompatNetwork::Regtest));
+    assert_eq!(explicit.timeout_ms, 2_500);
+    assert!(explicit.allow_plaintext_non_loopback);
+    assert!(explicit.json);
+    assert_eq!(
+        explicit.ca_cert.as_deref(),
+        Some(std::path::Path::new("/etc/ssl/ca.pem"))
+    );
     Ok(())
 }
 

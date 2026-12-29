@@ -1,6 +1,7 @@
 //! Unified `zinder` library, CLI dispatcher, and multi-role runtime supervisor.
 
 pub mod cli;
+mod compat;
 pub mod config;
 mod darkside;
 mod doctor;
@@ -31,6 +32,7 @@ async fn dispatch_cli(cli: Cli) -> ExitCode {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
         Command::Migrate(command) => migrate::run(command).await,
         Command::Doctor(args) => doctor::run(&args).await,
+        Command::Compat(cli::CompatCommand::Check(args)) => compat::check(&args).await,
         Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),
         Command::Run(args) => run_single_role(args).await,

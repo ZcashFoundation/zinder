@@ -65,6 +65,9 @@ pub enum Command {
     Migrate(MigrateCommand),
     /// Run read-only preflight checks against config, storage, and upstream nodes.
     Doctor(DoctorArgs),
+    /// Check read-only `CompactTxStreamer` compatibility of one or two endpoints.
+    #[command(subcommand)]
+    Compat(CompatCommand),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
     #[command(subcommand)]
     Pir(PirCommand),
@@ -149,6 +152,63 @@ pub struct DoctorArgs {
     /// Print one JSON report on stdout.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Compatibility verification commands under `zinder compat`.
+#[derive(Debug, Subcommand)]
+pub enum CompatCommand {
+    /// Run read-only `CompactTxStreamer` checks against a candidate endpoint
+    /// and an optional reference endpoint.
+    Check(CompatCheckArgs),
+}
+
+/// Options for `zinder compat check`.
+#[derive(Clone, Debug, Args)]
+pub struct CompatCheckArgs {
+    /// Candidate lightwalletd-compatible gRPC endpoint origin (`http://` or `https://`).
+    #[arg(long, value_name = "URL")]
+    pub candidate: String,
+    /// Optional reference lightwalletd-compatible gRPC endpoint origin to compare against.
+    #[arg(long, value_name = "URL")]
+    pub reference: Option<String>,
+    /// Expected network (`mainnet`, `testnet`, or `regtest`).
+    #[arg(long, value_enum)]
+    pub network: Option<CompatNetwork>,
+    /// Optional PEM CA certificate file for `https://` endpoints.
+    #[arg(long = "ca-cert", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+    /// Per-call and connect timeout in milliseconds (must be greater than zero).
+    #[arg(long = "timeout-ms", default_value = "10000")]
+    pub timeout_ms: u64,
+    /// Allow plaintext `http://` connections to non-loopback hosts.
+    #[arg(long = "allow-plaintext-non-loopback")]
+    pub allow_plaintext_non_loopback: bool,
+    /// Print one JSON report on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Network selector accepted by `zinder compat check --network`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CompatNetwork {
+    /// Zcash Mainnet (`chainName = "main"`).
+    Mainnet,
+    /// Zcash Testnet (`chainName = "test"`).
+    Testnet,
+    /// Zcash Regtest (`chainName = "test"` or `"regtest"`).
+    Regtest,
+}
+
+impl CompatNetwork {
+    /// Returns the lowercase CLI name for this network.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+            Self::Regtest => "regtest",
+        }
+    }
 }
 
 /// Read-only checks for an independently operated PIR service.
