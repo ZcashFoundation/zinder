@@ -7,7 +7,7 @@
 use std::panic::catch_unwind;
 
 use clap::{Arg, CommandFactory, Parser, error::ErrorKind};
-use zinder::cli::{Cli, Command, PirCommand};
+use zinder::cli::{Cli, Command, PirCommand, Preset};
 use zinder_core::Network;
 use zinder_wallet_projector::runtime::recovery::RecoveryCommand;
 
@@ -265,6 +265,40 @@ fn pir_check_defaults_to_local_services_and_mainnet() -> eyre::Result<()> {
     assert_eq!(args.lightwalletd, "http://127.0.0.1:9067");
     assert_eq!(args.server, "http://127.0.0.1:8090");
     assert!(!args.json);
+    Ok(())
+}
+
+#[test]
+fn doctor_reads_preset_readers_only_data_dir_config_ops_addr_and_json() -> eyre::Result<()> {
+    let Command::Doctor(args) = parse_unified_cli(&[
+        "doctor",
+        "--preset",
+        "light-wallet",
+        "--readers-only",
+        "--data-dir",
+        "/var/lib/zinder",
+        "--config",
+        "/etc/zinder.toml",
+        "--ops-addr",
+        "127.0.0.1:9108",
+        "--json",
+    ])??
+    .command
+    else {
+        eyre::bail!("expected doctor command");
+    };
+    assert_eq!(args.preset, Some(Preset::LightWallet));
+    assert!(args.readers_only);
+    assert_eq!(
+        args.data_dir.as_deref(),
+        Some(std::path::Path::new("/var/lib/zinder"))
+    );
+    assert_eq!(
+        args.config_path.as_deref(),
+        Some(std::path::Path::new("/etc/zinder.toml"))
+    );
+    assert_eq!(args.ops_addr, Some("127.0.0.1:9108".parse()?));
+    assert!(args.json);
     Ok(())
 }
 

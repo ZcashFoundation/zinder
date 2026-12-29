@@ -96,6 +96,16 @@ Run `zinder config validate` with the environment, file, and flags you plan to u
 - `ZINDER_TEST_*` variables are reserved for tests. Use `RUST_LOG` to set a log filter. It defaults to `info` when blank or unset.
 - Zinder derives unset paths from `storage.data_dir`, which defaults to `/var/lib/zinder`. See [single-volume deployment](../runbooks/deploying-single-volume.md).
 
+### `zinder doctor`
+
+Run `zinder doctor` before starting or upgrading a deployment to run read-only preflight checks against effective configuration, local `RocksDB` storage paths and schema headers, the upstream `[node]` endpoint, and an optional live `/readyz` endpoint. It never mutates stores or prints raw passwords, cookies, or tokens.
+
+- `--preset <light-wallet|wallet|explorer>`, `--data-dir <path>`, and `--config <path>` select the configuration scope.
+- `--readers-only` validates a reader-only deployment (`zinder serve --readers-only`), skips write-permission and ingest-only node checks, and skips `[node]` probes when the active reader topology omits `[node]`.
+- `--ops-addr <host:port>` probes `/readyz` on a running Zinder operational listener, verifies network agreement and required role readiness, and reports tip lag.
+- `--json` writes one JSON document containing `ok`, a redacted `summary`, and per-check `status` (`pass`, `warn`, `fail`, or `skip`) and `detail` entries.
+- Exit status is `0` when no check reports `fail`, and non-zero otherwise. Warnings (such as a pruned node paired with an existing or PostgreSQL store whose recovery floor was not verified read-only) exit `0`.
+
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
 <a id="renamed-keys"></a>
