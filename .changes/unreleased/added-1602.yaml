@@ -1,0 +1,7 @@
+kind: added
+body: 'Added `zinder doctor`, a read-only preflight command that validates effective configuration, local RocksDB directory accessibility and schema headers, upstream node connectivity, genesis network match, archive versus pruned storage mode, required `rpc.discover` capabilities, optional indexer gRPC reachability, and optional live supervisor or single-role `/readyz` and `/healthz` endpoints without mutating stores or exposing secrets. Use `--readers-only` for reader-only deployments and `--json` for structured output.'
+time: 2026-12-29T23:28:58Z
+custom:
+    Bump: minor
+    PR: "1602"
+    Upgrade: compatible
