@@ -14,6 +14,7 @@ Usage:
   validate-deployment-admission.sh --kubernetes-migrate-job PATH
   validate-deployment-admission.sh --nginx-config PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
+  validate-deployment-admission.sh --personal-compose-contract RESOLVED_COMPOSE_JSON
   validate-deployment-admission.sh --pir-compose-contract RESOLVED_COMPOSE_JSON
 
 CLASS is one of production, canary, or diagnostic.
@@ -40,6 +41,7 @@ kubernetes_manifest=""
 kubernetes_migrate_job=""
 nginx_config=""
 compose_contract=""
+personal_compose=false
 pir_compose=false
 
 while [[ $# -gt 0 ]]; do
@@ -127,8 +129,9 @@ while [[ $# -gt 0 ]]; do
       nginx_config="$2"
       shift 2
       ;;
-    --compose-contract|--pir-compose-contract)
+    --compose-contract|--personal-compose-contract|--pir-compose-contract)
       [[ $# -ge 2 && -z "$compose_contract" ]] || usage
+      if [[ "$1" == --personal-compose-contract ]]; then personal_compose=true; fi
       if [[ "$1" == --pir-compose-contract ]]; then pir_compose=true; fi
       compose_contract="$2"
       shift 2
@@ -167,6 +170,8 @@ validate_compose_open_file_limits() {
     [
       "zinder-index",
       "zinder-serve",
+      "zinder",
+      "zebra",
       "pir"
     ] as $store_services
     | .services as $services
@@ -174,7 +179,7 @@ validate_compose_open_file_limits() {
         $services[.].ulimits.nofile
         | [.soft, .hard] | all(type == "number" and . >= 65536))
   ' "$contract_file" >/dev/null || {
-    echo "release admission rejected: Zinder store services and PIR replicas require soft and hard open-file limits of at least 65536" >&2
+    echo "release admission rejected: Zinder store services, Zebra, and PIR replicas require soft and hard open-file limits of at least 65536" >&2
     exit 1
   }
 }
@@ -341,6 +346,30 @@ if [[ -n "$compose_contract" ]]; then
 
   validate_compose_open_file_limits "$compose_contract"
 
+  if [[ "$personal_compose" == true ]]; then
+    jq -e '
+      (.services | keys | sort == ["zebra", "zinder"])
+      and (.volumes | has("zebra-auth") | not)
+      and (.services.zebra.environment.ZEBRA_RPC__RPC_USER == "zinder")
+      and (.services.zebra.environment.ZEBRA_RPC__RPC_PASSWORD_FILE == "/run/secrets/zebra-rpc-password")
+      and (.services.zebra.environment | has("ZEBRA_RPC__RPC_PASSWORD") | not)
+      and (.services.zebra.environment | has("ZEBRA_RPC__ENABLE_COOKIE_AUTH") | not)
+      and (.services.zebra.environment | has("ZEBRA_RPC__COOKIE_DIR") | not)
+      and (.services.zebra.environment.ZEBRA_RPC__INDEXER_LISTEN_ADDR | type == "string" and length > 0)
+      and ((.services.zebra.secrets | map(.source)) == ["zebra-rpc-password"])
+      and (.secrets["zebra-rpc-password"].environment == "ZINDER_NODE__AUTH__PASSWORD")
+      and (.services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "basic")
+      and (.services.zinder.environment.ZINDER_NODE__AUTH__USERNAME == "zinder")
+      and (.services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD | type == "string" and length > 0)
+      and (.services.zinder.environment | has("ZINDER_NODE__AUTH__PATH") | not)
+      and (.services.zinder.environment.ZINDER_NODE__INDEXER_GRPC_ADDR | type == "string" and length > 0)
+    ' "$compose_contract" >/dev/null || {
+      echo "personal Compose admission rejected: require HTTP Basic auth with Compose secret and indexer gRPC" >&2
+      exit 1
+    }
+    exit 0
+  fi
+
   if [[ "$pir_compose" == true ]]; then
     jq -e '
       (.services | keys == ["pir"])
@@ -368,7 +397,8 @@ if [[ -n "$compose_contract" ]]; then
   fi
 
   jq -e '
-    .services as $services
+    . as $root
+    | .services as $services
     |
     def exact_healthcheck($args):
       .test == (["CMD", "/usr/local/bin/zinder", "healthcheck"] + $args)
@@ -378,7 +408,7 @@ if [[ -n "$compose_contract" ]]; then
     def volume_mounts_at($service; $target):
       [ $services[$service].volumes[]? | select(.type == "volume" and .target == $target) ];
     def resolved_volume_name($source):
-      (.volumes[$source].name // $source);
+      ($root.volumes[$source].name // $source);
     def exact_read_only_bind($service; $target; $source_suffix):
       ([ $services[$service].volumes[]?
         | select(
@@ -389,9 +419,63 @@ if [[ -n "$compose_contract" ]]; then
           )
       ] | length) == 1;
     def has_checkpoint_secret_source($service):
-      [ $services[$service].volumes[]?
-        | select(.type == "bind" and (.source | endswith("/checkpoint.token")))
+      ([
+        (if ($root.volumes | has("control-checkpoint"))
+         then resolved_volume_name("control-checkpoint")
+         else empty end),
+        (volume_mounts_at("state-init"; "/var/run/zinder-checkpoint")[]
+         | resolved_volume_name(.source))
+      ] | unique) as $checkpoint_volumes
+      | [ $services[$service].volumes[]?
+        | select(
+            (.type == "bind" and (.source | endswith("/checkpoint.token")))
+            or (.type == "volume" and (
+              .source == "control-checkpoint"
+              or (resolved_volume_name(.source) as $vol | ($checkpoint_volumes | index($vol) != null))
+            ))
+          )
       ] | length > 0;
+    def control_mounts_valid($state_data; $state_checkpoint):
+      volume_mounts_at("state-init"; "/var/run/zinder-control") as $si_ingest
+      | volume_mounts_at("state-init"; "/var/run/zinder-checkpoint") as $si_cp
+      | volume_mounts_at("zinder-index"; "/var/run/zinder-control") as $idx_ingest_vol
+      | volume_mounts_at("zinder-index"; "/var/run/zinder-checkpoint") as $idx_cp_vol
+      | volume_mounts_at("zinder-serve"; "/var/run/zinder-control") as $srv_ingest_vol
+      | volume_mounts_at("zinder-serve"; "/var/run/zinder-checkpoint") as $srv_cp_vol
+      | (
+          ($si_ingest | length == 1)
+          and ($si_ingest[0].read_only != true)
+          and ($si_cp | length == 1)
+          and ($si_cp[0].read_only != true)
+          and ($si_ingest[0].source != $si_cp[0].source)
+          and (resolved_volume_name($si_ingest[0].source) != resolved_volume_name($si_cp[0].source))
+          and (resolved_volume_name($si_ingest[0].source) != resolved_volume_name($state_data[0].source))
+          and (resolved_volume_name($si_cp[0].source) != resolved_volume_name($state_data[0].source))
+          and (resolved_volume_name($si_ingest[0].source) != resolved_volume_name($state_checkpoint[0].source))
+          and (resolved_volume_name($si_cp[0].source) != resolved_volume_name($state_checkpoint[0].source))
+          and ($idx_ingest_vol | length == 1) and ($idx_ingest_vol[0].read_only == true)
+          and ($idx_ingest_vol[0].source == $si_ingest[0].source)
+          and ($idx_cp_vol | length == 1) and ($idx_cp_vol[0].read_only == true)
+          and ($idx_cp_vol[0].source == $si_cp[0].source)
+          and ($srv_ingest_vol | length == 1) and ($srv_ingest_vol[0].read_only == true)
+          and ($srv_ingest_vol[0].source == $si_ingest[0].source)
+          and ($srv_cp_vol | length == 0)
+          and all($services["zinder-serve"].volumes[]? | select(.type == "volume");
+            resolved_volume_name(.source) != resolved_volume_name($si_cp[0].source))
+        )
+      or (
+          ($si_ingest | length == 0)
+          and ($si_cp | length == 0)
+          and exact_read_only_bind("zinder-index"; "/var/run/zinder-control/ingest.token"; "/ingest.token")
+          and exact_read_only_bind("zinder-index"; "/var/run/zinder-checkpoint/checkpoint.token"; "/checkpoint.token")
+          and exact_read_only_bind("zinder-serve"; "/var/run/zinder-control/ingest.token"; "/ingest.token")
+        );
+    def state_init_command_valid:
+      $services["state-init"].command == [
+        "sh",
+        "-ec",
+        "mkdir -p /var/lib/zinder/secondary /var/lib/zinder/checkpoints && chown -R 10001:10001 /var/lib/zinder && for pair in /var/run/zinder-control/ingest.token /var/run/zinder-checkpoint/checkpoint.token; do dir=\"$${pair%/*}\"; [ -d \"$$dir\" ] || continue; if [ ! -e \"$$pair\" ]; then umask 077; token=\"$$(head -c 32 /dev/urandom | od -An -tx1 | tr -d '\'' \\n'\'')\"; [ \"$${#token}\" -eq 64 ]; case \"$$token\" in *[!0-9a-f]*) exit 1 ;; esac; printf '\''%s'\'' \"$$token\" > \"$$pair.tmp\"; chown 10001:10001 \"$$pair.tmp\"; chmod 0440 \"$$pair.tmp\"; mv -f \"$$pair.tmp\" \"$$pair\"; fi; chown 10001:10001 \"$$dir\" \"$$pair\"; chmod 0750 \"$$dir\"; chmod 0440 \"$$pair\"; done"
+      ];
     def allowed_profile($value):
       ($value == "light-wallet" or $value == "wallet" or $value == "explorer");
     def profile_matches($index_env; $serve_env):
@@ -408,6 +492,11 @@ if [[ -n "$compose_contract" ]]; then
           and ($auth.ZINDER_NODE__AUTH__PASSWORD | type == "string" and length > 0)
           and ($auth | has("ZINDER_NODE__AUTH__COOKIE") or has("ZINDER_NODE__AUTH__PATH") | not)
           and all($services["zinder-index","zinder-serve"].volumes[]?; .target != "/var/run/auth")
+        elif $auth.ZINDER_NODE__AUTH__METHOD == "cookie" then
+          ($auth.ZINDER_NODE__AUTH__PATH == "/var/run/auth/.cookie")
+          and ($auth | has("ZINDER_NODE__AUTH__PASSWORD") or has("ZINDER_NODE__AUTH__COOKIE") | not)
+          and all($services["zinder-index","zinder-serve"];
+            any(.volumes[]?; .type == "volume" and .source == "node-cookie" and .target == "/var/run/auth" and .read_only == true))
         else true end);
     def clean_runtime_env($env):
       (($env // {}) | keys | all((startswith("DEPLOY_") | not) and . != "ZINDER_PRESET"));
@@ -442,11 +531,7 @@ if [[ -n "$compose_contract" ]]; then
     and ($services["state-init"].user == "0:0")
     and ($services["state-init"].network_mode == "none")
     and ($services["state-init"].restart == "no")
-    and ($services["state-init"].command == [
-      "sh",
-      "-c",
-      "mkdir -p /var/lib/zinder/secondary /var/lib/zinder/checkpoints && chown -R 10001:10001 /var/lib/zinder"
-    ])
+    and state_init_command_valid
     and ($state_data | length == 1)
     and ($state_checkpoint | length == 1)
     and ($index_checkpoint | length == 1)
@@ -465,13 +550,10 @@ if [[ -n "$compose_contract" ]]; then
     and (($services["zinder-index"].ports | map(.target) | sort) == [9067, 9068, 9070, 9102, 9105, 9108])
     and ([ $services[] | (.ports // [])[] ] | all(.host_ip == "127.0.0.1"))
     and ([ $services[] | (.ports // [])[] | .target ] | index(9100) == null and index(9101) == null)
-    and (($services["zinder-index"].volumes // [])
-      | any(.target == "/var/run/zinder-checkpoint/checkpoint.token" and .read_only == true))
     and (($services["zinder-serve"].volumes // [])
-      | all(.target != "/var/run/zinder-checkpoint/checkpoint.token"))
+      | all(.target != "/var/run/zinder-checkpoint/checkpoint.token" and .target != "/var/run/zinder-checkpoint"))
     and (has_checkpoint_secret_source("zinder-serve") | not)
-    and exact_read_only_bind("zinder-index"; "/var/run/zinder-control/ingest.token"; "/ingest.token")
-    and exact_read_only_bind("zinder-serve"; "/var/run/zinder-control/ingest.token"; "/ingest.token")
+    and control_mounts_valid($state_data; $state_checkpoint)
     and ($services["zinder-index"].command == ["index"])
     and ($services["zinder-serve"].command == ["serve", "--readers-only"])
     and clean_runtime_env($services["zinder-index"].environment)

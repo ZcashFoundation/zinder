@@ -25,9 +25,6 @@ networks:
     name: ${DEPLOY_OBSERVABILITY_NETWORK:-zinder-${DEPLOY_NETWORK}-observability}
 
 x-zinder-image: &zinder-image
-  extends:
-    file: ./profiles/node-mounts.yml
-    service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
   image: ${DEPLOY_IMAGE:-ghcr.io/zcashfoundation/zinder:${DEPLOY_VERSION:-local}}
   stop_grace_period: 30s
   build:
@@ -40,6 +37,9 @@ x-zinder-image: &zinder-image
 
 services:
   state-init:
+    extends:
+      file: ./control-mounts.yml
+      service: state-init${DEPLOY_CONTROL_SECRETS_DIR:+-bind}
     image: debian:bookworm-slim
     user: "0:0"
     network_mode: none
@@ -47,8 +47,8 @@ services:
     command:
       [
         "sh",
-        "-c",
-        "mkdir -p /var/lib/zinder/secondary /var/lib/zinder/checkpoints && chown -R 10001:10001 /var/lib/zinder",
+        "-ec",
+        "mkdir -p /var/lib/zinder/secondary /var/lib/zinder/checkpoints && chown -R 10001:10001 /var/lib/zinder && for pair in /var/run/zinder-control/ingest.token /var/run/zinder-checkpoint/checkpoint.token; do dir=\"$${pair%/*}\"; [ -d \"$$dir\" ] || continue; if [ ! -e \"$$pair\" ]; then umask 077; token=\"$$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"; [ \"$${#token}\" -eq 64 ]; case \"$$token\" in *[!0-9a-f]*) exit 1 ;; esac; printf '%s' \"$$token\" > \"$$pair.tmp\"; chown 10001:10001 \"$$pair.tmp\"; chmod 0440 \"$$pair.tmp\"; mv -f \"$$pair.tmp\" \"$$pair\"; fi; chown 10001:10001 \"$$dir\" \"$$pair\"; chmod 0750 \"$$dir\"; chmod 0440 \"$$pair\"; done",
       ]
     volumes:
       - type: volume
@@ -64,6 +64,9 @@ services:
 
   zinder-index:
     <<: *zinder-image
+    extends:
+      file: ./control-mounts.yml
+      service: index${DEPLOY_CONTROL_SECRETS_DIR:+-bind}
     mem_limit: ${DEPLOY_INDEX_MEMORY_LIMIT:-20g}
     ulimits:
       nofile:
@@ -82,8 +85,6 @@ services:
     volumes:
       - data:/var/lib/zinder
       - checkpoint-staging:/var/lib/zinder/checkpoints
-      - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/ingest.token:/var/run/zinder-control/ingest.token:ro
-      - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/checkpoint.token:/var/run/zinder-checkpoint/checkpoint.token:ro
     command: ["index"]
     env_file:
       - path: ${DEPLOY_ZINDER_ENV:?set DEPLOY_ZINDER_ENV to your Zinder runtime env file}
@@ -117,6 +118,9 @@ services:
 
   zinder-serve:
     <<: *zinder-image
+    extends:
+      file: ./control-mounts.yml
+      service: serve${DEPLOY_CONTROL_SECRETS_DIR:+-bind}
     # Include headroom for buffered settled-segment reads. See docs/runbooks/deploying.md.
     mem_limit: ${DEPLOY_SERVE_MEMORY_LIMIT:-8g}
     ulimits:
@@ -130,7 +134,6 @@ services:
         condition: service_healthy
     volumes:
       - data:/var/lib/zinder
-      - ${DEPLOY_CONTROL_SECRETS_DIR:?set a directory containing ingest.token and checkpoint.token}/ingest.token:/var/run/zinder-control/ingest.token:ro
     command: ["serve", "--readers-only"]
     env_file:
       - path: ${DEPLOY_ZINDER_ENV:?set DEPLOY_ZINDER_ENV to your Zinder runtime env file}
@@ -208,6 +211,10 @@ volumes:
     name: ${DEPLOY_DATA_VOLUME:-zinder-${DEPLOY_NETWORK}-data}
   checkpoint-staging:
     name: ${DEPLOY_CHECKPOINT_STAGING_VOLUME:-zinder-${DEPLOY_NETWORK}-checkpoints}
+  control-ingest:
+    name: ${DEPLOY_CONTROL_INGEST_VOLUME:-zinder-${DEPLOY_NETWORK}-control-ingest}
+  control-checkpoint:
+    name: ${DEPLOY_CONTROL_CHECKPOINT_VOLUME:-zinder-${DEPLOY_NETWORK}-control-checkpoint}
   prometheus:
     name: ${DEPLOY_PROMETHEUS_VOLUME:-zinder-${DEPLOY_NETWORK}-prometheus}
   grafana:

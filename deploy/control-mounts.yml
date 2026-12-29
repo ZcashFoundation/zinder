@@ -1,0 +1,48 @@
+# By default, control tokens live in separate Docker volumes initialized by
+# `state-init` so `zinder-serve` never sees `checkpoint.token`. Setting
+# `DEPLOY_CONTROL_SECRETS_DIR` switches to host bind mounts for those files.
+services:
+  state-init:
+    volumes:
+      - type: volume
+        source: control-ingest
+        target: /var/run/zinder-control
+        volume:
+          nocopy: true
+      - type: volume
+        source: control-checkpoint
+        target: /var/run/zinder-checkpoint
+        volume:
+          nocopy: true
+
+  state-init-bind: {}
+
+  index:
+    extends:
+      file: ./profiles/node-mounts.yml
+      service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
+    volumes:
+      - control-ingest:/var/run/zinder-control:ro
+      - control-checkpoint:/var/run/zinder-checkpoint:ro
+
+  index-bind:
+    extends:
+      file: ./profiles/node-mounts.yml
+      service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
+    volumes:
+      - ${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}/ingest.token:/var/run/zinder-control/ingest.token:ro
+      - ${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}/checkpoint.token:/var/run/zinder-checkpoint/checkpoint.token:ro
+
+  serve:
+    extends:
+      file: ./profiles/node-mounts.yml
+      service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
+    volumes:
+      - control-ingest:/var/run/zinder-control:ro
+
+  serve-bind:
+    extends:
+      file: ./profiles/node-mounts.yml
+      service: node${DEPLOY_NODE_COOKIE_VOLUME:+-cookie}
+    volumes:
+      - ${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}/ingest.token:/var/run/zinder-control/ingest.token:ro
