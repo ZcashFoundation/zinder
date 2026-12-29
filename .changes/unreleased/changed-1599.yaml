@@ -1,0 +1,7 @@
+kind: changed
+body: Split Compose (`deploy/docker-compose.yml`) now auto-initializes 32-byte hex `ingest.token` and `checkpoint.token` files inside separate named Docker volumes (`control-ingest` and `control-checkpoint`) via `state-init` unless `DEPLOY_CONTROL_SECRETS_DIR` is set, so `zinder-serve` never sees `checkpoint.token`. Repository `deploy/profiles/*/deploy.env` templates now default to named token volumes, while existing installed `/etc/zinder/deploy.env` copies keep their `DEPLOY_CONTROL_SECRETS_DIR` setting. Personal Compose (`deploy/personal/compose.yaml`) now sets `nofile` to `65536` on `zebra` and enables Zebra's indexer gRPC listener (`ZEBRA_RPC__INDEXER_LISTEN_ADDR` and `ZINDER_NODE__INDEXER_GRPC_ADDR`, defaulting to `0.0.0.0:8155` and `http://zebra:8155`) while keeping HTTP Basic authentication.
+time: 2026-12-29T23:10:35Z
+custom:
+    Bump: minor
+    PR: "1599"
+    Upgrade: compatible
