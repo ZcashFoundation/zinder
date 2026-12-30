@@ -64,15 +64,15 @@ With direct TLS enabled:
         - /etc/zinder/lightwalletd-tls:/run/lightwalletd-tls:ro
   ```
 
-  Keep reader TLS files in their own directory (`/etc/zinder/lightwalletd-tls`) rather than `/etc/zinder/tls` so `zinder-serve` never shares a mount with writer-only indexer mTLS keys. Pass `-f deploy/docker-compose.yml -f /etc/zinder/docker-compose.tls.yml` on manual `docker compose` commands (or set `COMPOSE_FILE` only for manual commands run without `-f`). When supervising with `deploy/systemd/zinder.service`, its `ExecStart=` and `ExecStop=` pass `-f docker-compose.yml`, which overrides `COMPOSE_FILE`; add a drop-in (`sudo systemctl edit zinder`) that resets both lines to include `-f /etc/zinder/docker-compose.tls.yml`, then run `sudo systemctl daemon-reload && sudo systemctl restart zinder.service`:
+  Keep reader TLS files in their own directory (`/etc/zinder/lightwalletd-tls`) rather than `/etc/zinder/tls` so `zinder-serve` never shares a mount with writer-only indexer mTLS keys. For manual Compose commands, export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager first when using a Basic-auth profile (such as Mainnet), then include the override file in your `compose_files` list (or set `COMPOSE_FILE` only when running without `-f`):
 
-  ```ini
-  [Service]
-  ExecStart=
-  ExecStart=/usr/bin/docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml -f /etc/zinder/docker-compose.tls.yml up --no-build
-  ExecStop=
-  ExecStop=/usr/bin/docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml -f /etc/zinder/docker-compose.tls.yml down
+  ```bash
+  env_file=deploy/profiles/mainnet/deploy.env
+  compose_files=(-f deploy/docker-compose.yml -f /etc/zinder/docker-compose.tls.yml)
+  docker compose --env-file "$env_file" "${compose_files[@]}" up -d
   ```
+
+  When supervising with `deploy/systemd/zinder.service`, its `ExecStart=` and `ExecStop=` pass `-f docker-compose.yml`, which overrides `COMPOSE_FILE`. Add a `systemd` drop-in (`sudo systemctl edit zinder`) resetting both `ExecStart=` and `ExecStop=` to pass `-f docker-compose.yml -f /etc/zinder/docker-compose.tls.yml`, then run `sudo systemctl daemon-reload && sudo systemctl restart zinder.service` ([Supervise with systemd](deploying-on-a-vm.md#6-supervise-with-systemd)).
 
 - **Native systemd (`zinder-native-lightwalletd.service`).** Shipped `deploy/systemd/native/zinder.env` sets `ZINDER_LIGHTWALLETD__LISTEN_ADDR=127.0.0.1:9067`, and the unit runs unprivileged as `zinder` with an empty `CapabilityBoundingSet=`, so it cannot bind port `443` directly. Set `ZINDER_LIGHTWALLETD__TLS__CERT_PATH`, `ZINDER_LIGHTWALLETD__TLS__KEY_PATH`, and `ZINDER_LIGHTWALLETD__LISTEN_ADDR=0.0.0.0:<port>` (or `[::]:<port>`, such as `0.0.0.0:9067`) in `/etc/zinder/native/zinder.env`, restart and verify `zinder-native-lightwalletd.service`, and block direct external access to `<port>` while allowing connections whose original destination port was `443` (for example nftables `ct original proto-dst 443`) before redirecting external TCP `443` to `<port>`. Alternatively, to bind `0.0.0.0:443` directly, add a drop-in (`sudo systemctl edit zinder-native-lightwalletd.service`) granting `CAP_NET_BIND_SERVICE`:
 
