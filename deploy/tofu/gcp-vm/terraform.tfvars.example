@@ -1,0 +1,30 @@
+project_id      = "my-gcp-project"
+region          = "us-central1"
+zone            = "us-central1-a"
+instance_name   = "zinder-mainnet"
+machine_type    = "n2-standard-8"
+deployment_mode = "zebra-zinder"
+network         = "mainnet"
+zinder_preset   = "wallet"
+
+# Supply credentials and TLS PEM material via TF_VAR_* environment variables
+# (stored in GCP Secret Manager, never embedded in VM user-data metadata):
+# rpc_username = "zinder"
+# rpc_password = "replace-with-32-byte-random-password"
+# tls_cert_pem = <<-EOT
+#   -----BEGIN CERTIFICATE-----
+#   ...
+#   -----END CERTIFICATE-----
+# EOT
+# tls_key_pem = <<-EOT
+#   -----BEGIN PRIVATE KEY-----
+#   ...
+#   -----END PRIVATE KEY-----
+# EOT
+
+# Default single-host TLS terminates directly on Zinder (port 443 -> 9067).
+tls_mode             = "direct"
+enable_public_status = false
+
+# Leave empty to disable SSH ingress, or restrict to an operator /32 IPv4 CIDR.
+ssh_source_ranges = []

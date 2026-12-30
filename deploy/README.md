@@ -2,7 +2,7 @@
 
 Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`) built from [Dockerfile](Dockerfile) (`--target zinder`) and configured purely through CLI flags and `ZINDER_*` environment variables (no TOML config files are baked into the image or mounted by Compose).
 
-See [Turnkey and cloud deployments](../docs/runbooks/deploying.md#turnkey-and-cloud-deployments) for Helm and regional cloud fleet options, or [Migrate from lightwalletd](../docs/runbooks/migrating-from-lightwalletd.md) when replacing an existing Go `lightwalletd` server.
+See [Turnkey and cloud deployments](../docs/runbooks/deploying.md#turnkey-and-cloud-deployments) for Helm, [OpenTofu stacks](tofu/README.md) (`gcp-vm` and `gke-autopilot`), and regional cloud fleet options, or [Migrate from lightwalletd](../docs/runbooks/migrating-from-lightwalletd.md) when replacing an existing Go `lightwalletd` server.
 
 ## Presets and modes
 

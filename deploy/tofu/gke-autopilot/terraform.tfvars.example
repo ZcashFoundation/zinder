@@ -1,0 +1,24 @@
+project_id      = "my-gcp-project"
+region          = "us-central1"
+cluster_name    = "zinder-autopilot"
+network_name    = "default"
+subnetwork_name = "default"
+
+deployment_mode = "zebra-zinder"
+zinder_mode     = "singlePodStatefulSet"
+network         = "mainnet"
+zinder_preset   = "wallet"
+
+# Point to a local checkout of ZcashFoundation/zcash-stack (zf branch)
+# or a published Helm repository containing Zinder 1.0 chart support.
+chart_name = "/path/to/zcash-stack/charts/zcash-stack"
+
+# Supply strong credentials via TF_VAR_rpc_username and TF_VAR_rpc_password
+# (kept commented here so they never override TF_VAR_*):
+# rpc_username = "zinder"
+# rpc_password = "replace-with-32-byte-random-password"
+
+# Optional Gateway API exposure (configure source-address hashing / connection
+# affinity on the Gateway when scaling readersDeployment beyond 1 replica).
+enable_gateway_grpc_route = false
+gateway_hostname          = ""

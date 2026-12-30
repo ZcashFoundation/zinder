@@ -1,0 +1,7 @@
+kind: added
+body: Added turnkey OpenTofu deployment modules under `deploy/tofu/` pinned via `mise` (`opentofu = "1.13.10"`), including `deploy/tofu/gcp-vm/` for single-host `zebra`, `zinder`, and `zebra-zinder` Compute Engine deployments (with Zebra HTTP Basic authentication, GCP Secret Manager credential and certificate refresh, direct Zinder TLS by default alongside `nginx` and `none` modes, and default-VPC ingress hardening) and `deploy/tofu/gke-autopilot/` for GKE Autopilot deployments aligned with the `ZcashFoundation/zcash-stack` `zf` Helm chart, plus mocked OpenTofu plan tests and fail-closed rendered artifact verification.
+time: 2026-12-30T12:52:00Z
+custom:
+    Bump: minor
+    PR: "1605"
+    Upgrade: compatible
