@@ -3,7 +3,7 @@ name: parity-compat
 # T3 (live) fixed-fence parity diff between Zinder's `zinder-lightwalletd`
 # and the pinned upstream `electriccoinco/lightwalletd` v0.7.0 Go reference,
 # both pointed at the same pinned regtest node. One leg runs against Zebra 8.0.1
-# and one against Zakura 1.10.2; both legs must pass on a release commit. Each
+# and one against Zakura 1.11.0; both legs must pass on a release commit. Each
 # leg also compares the qualification build with ordinary wallet serving,
 # including a signed spend and a node outage under both retention policies.
 # A separate Zebra fixture checks GetTreeState immediately before Sapling, and
@@ -253,7 +253,7 @@ jobs:
               -v "${GITHUB_WORKSPACE}/deploy/zakura/regtest.toml:/etc/zakura/zakurad.toml:ro" \
               -v "${state_dir}:/var/lib/zakura/state" \
               "$@" \
-              docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f \
+              docker.io/zakuracore/zakura:1.11.0@sha256:9ef71f74ff7dc8d934fda47f48d3389eb4743b55851985facd0cc51da0de0a5e \
               --config /etc/zakura/zakurad.toml start
           }
           rpc() {

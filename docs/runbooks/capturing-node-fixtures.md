@@ -41,7 +41,7 @@ broadcast test seed.
    skips the image entrypoint, which would drop root to UID 10001.
 
    ```bash
-   zakura_image=docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f
+   zakura_image=docker.io/zakuracore/zakura:1.11.0@sha256:9ef71f74ff7dc8d934fda47f48d3389eb4743b55851985facd0cc51da0de0a5e
    docker run -d --name zakura-fixture-capture --network host \
      --user "$(id -u):$(id -g)" --entrypoint /usr/local/bin/zakurad \
      -v "$PWD/deploy/zakura/regtest-fixture-capture.toml:/etc/zakura/zakurad.toml:ro" \

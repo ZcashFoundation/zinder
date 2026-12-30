@@ -464,7 +464,7 @@ commits.
 
 CI runs every Regtest job twice: once against Zebra with
 [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), and once
-against Zakura 1.10.2 with
+against Zakura 1.11.0 with
 [`deploy/zakura/regtest.toml`](../../deploy/zakura/regtest.toml). A Regtest
 node started without such a file stays on Canopy and never produces
 version-5 or version-6 transactions. Both files activate the upgrades on the
@@ -541,7 +541,7 @@ start_zakura() {
     -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
     -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
     "$@" \
-    docker.io/zakuracore/zakura:1.10.2@sha256:e5e128082b2eaadd486fdd76651e3ed18f2b4cafa9a4a5efa7c938eab698215f \
+    docker.io/zakuracore/zakura:1.11.0@sha256:9ef71f74ff7dc8d934fda47f48d3389eb4743b55851985facd0cc51da0de0a5e \
     --config /etc/zakura/zakurad.toml start
 }
 start_zakura
@@ -603,7 +603,7 @@ NU7.
 #### Wallet handshake gate at NU7
 
 Run this gate immediately after the activation test on Zebra 8.0.1 or
-Zakura 1.10.2, with the same environment:
+Zakura 1.11.0, with the same environment:
 
 ```bash
 cargo nextest run -p zinder-lightwalletd --profile=ci-live --run-ignored=all \
