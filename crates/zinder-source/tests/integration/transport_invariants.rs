@@ -24,11 +24,15 @@ const EXTERNAL_PRODUCT_HTTP_TRANSPORT_OWNERSHIP: &[&str] = &[
     "services/zinder/src/http_origin.rs",
 ];
 
-/// gRPC endpoint owners: the core transports, and the benchmark load client,
-/// which calls lightwalletd servers outside Zinder without keep-alive pings.
+/// gRPC endpoint owners: the core transports, the benchmark load client, and the
+/// `zinder compat check` verifier.
+///
+/// The benchmark load client and verifier call external lightwalletd servers
+/// outside Zinder without keep-alive pings.
 const GRPC_ENDPOINT_OWNERSHIP: &[&str] = &[
     "crates/zinder-runtime/src/transport.rs",
     "crates/zinder-source/src/transport.rs",
+    "services/zinder/src/compat/transport.rs",
     "tools/zinder-bench/src/wallet_load/transport.rs",
 ];
 

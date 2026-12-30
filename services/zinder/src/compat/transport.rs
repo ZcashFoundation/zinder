@@ -9,6 +9,9 @@ use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStr
 use super::report::sanitize_remote;
 
 const MAX_DECODING_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const HTTP2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+const HTTP2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 pub(super) type CompatClient = CompactTxStreamerClient<Channel>;
 
@@ -85,7 +88,10 @@ pub(super) async fn connect_client(
         .map_err(|_| "invalid gRPC endpoint URI".to_owned())?
         .tcp_nodelay(true)
         .connect_timeout(timeout)
-        .timeout(timeout);
+        .timeout(timeout)
+        .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW)
+        .max_frame_size(HTTP2_MAX_FRAME_SIZE);
     if normalized_url.starts_with("https://") {
         let tls = ca_cert_pem.map_or_else(
             || ClientTlsConfig::new().with_native_roots(),
