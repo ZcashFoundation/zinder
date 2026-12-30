@@ -63,6 +63,8 @@ pub enum Command {
     /// PostgreSQL wallet.
     #[command(subcommand)]
     Migrate(MigrateCommand),
+    /// Run read-only preflight checks against config, storage, and upstream nodes.
+    Doctor(DoctorArgs),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
     #[command(subcommand)]
     Pir(PirCommand),
@@ -122,6 +124,29 @@ pub struct MigrateStatusArgs {
     #[command(flatten)]
     pub scope: MigrateScopeArgs,
     /// Print the status document as JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Options for `zinder doctor`.
+#[derive(Clone, Debug, Args)]
+pub struct DoctorArgs {
+    /// Deployment preset (`light-wallet`, `wallet`, `explorer`).
+    #[arg(long)]
+    pub preset: Option<Preset>,
+    /// Validate and probe a reader-only deployment (`zinder serve --readers-only`).
+    #[arg(long = "readers-only")]
+    pub readers_only: bool,
+    /// Base data directory from which canonical, wallet, and secondary paths derive.
+    #[arg(long = "data-dir")]
+    pub data_dir: Option<PathBuf>,
+    /// Combined TOML configuration file loaded before `ZINDER_*` environment variables.
+    #[arg(long = "config")]
+    pub config_path: Option<PathBuf>,
+    /// Optional live Zinder operational HTTP (`[ops]`) socket address to probe via `/readyz`.
+    #[arg(long = "ops-addr")]
+    pub ops_addr: Option<SocketAddr>,
+    /// Print one JSON report on stdout.
     #[arg(long)]
     pub json: bool,
 }

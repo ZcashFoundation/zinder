@@ -5,6 +5,7 @@ mod compat_lightwalletd_browser_transport;
 mod compat_lightwalletd_cli;
 mod compat_lightwalletd_light_wallet;
 mod darkside;
+mod doctor_cli;
 mod explorer_cli;
 mod ingest_cli;
 #[cfg(unix)]
