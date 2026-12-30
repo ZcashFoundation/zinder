@@ -1,0 +1,25 @@
+[tools]
+opentofu = "1.13.10"
+
+[tasks.fmt]
+description = "Check OpenTofu formatting across deploy/tofu"
+run = "tofu fmt -check -recursive"
+
+[tasks.validate]
+description = "Initialize providers offline-backend and validate all OpenTofu stacks"
+run = """
+set -euo pipefail
+for dir in gcp-vm gke-autopilot; do
+  (cd "$dir" && tofu init -backend=false -input=false && tofu validate)
+done
+"""
+
+[tasks.test]
+description = "Run mocked OpenTofu plan tests and fail-closed rendered artifact checks (set ZCASH_STACK_REPO or VERIFY_RENDERS_SKIP_HELM=1)"
+run = """
+set -euo pipefail
+for dir in gcp-vm gke-autopilot; do
+  (cd "$dir" && tofu init -backend=false -input=false && tofu test)
+done
+bash scripts/verify-renders.sh
+"""
