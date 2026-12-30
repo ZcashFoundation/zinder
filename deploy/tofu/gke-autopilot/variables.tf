@@ -183,13 +183,13 @@ variable "zinder_image_repository" {
 
 variable "zinder_image_tag" {
   type        = string
-  default     = "v1.0.0-beta.3"
+  default     = "v1.0.0-beta.4"
   description = "Zinder container image tag."
 }
 
 variable "zinder_image_hash" {
   type        = string
-  default     = "6d9134b0cdb79b30cdb93710377a981c6cbb4a1b05613b8f5f1493d43f1735e2"
+  default     = "168b4a1f89d1671c8b498969611aca32befb76e25e5ffe47949d3e19200c7b67"
   description = "64-hex SHA-256 digest (without sha256: prefix) for zinder.image.hash."
 
   validation {
