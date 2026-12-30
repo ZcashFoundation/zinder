@@ -29,7 +29,7 @@ Choose a preset that serves [`ChainIndex`](../reference/configuration.md#deploym
 
 ## Choose a release
 
-Use `v1.0.0-beta.3`. The 0.x releases were alpha builds, and their indexes can't be upgraded. If you still run one, [build a new index](initial-sync.md) with this release.
+Use `v1.0.0-beta.4`. The 0.x releases were alpha builds, and their indexes can't be upgraded. If you still run one, [build a new index](initial-sync.md) with this release.
 
 ## Check your node
 
@@ -73,7 +73,7 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
 
    ```bash
    file=zinder-personal-compose.yaml
-   release=https://github.com/ZcashFoundation/zinder/releases/download/v1.0.0-beta.3
+   release=https://github.com/ZcashFoundation/zinder/releases/download/v1.0.0-beta.4
    curl -fsSL -O "$release/$file" -O "$release/SHA256SUMS"
    sha256sum --check --ignore-missing SHA256SUMS && mv "$file" compose.yaml
    ```
@@ -88,7 +88,7 @@ If you already have volumes from this setup, [back up the node](upgrading-the-no
    ```bash
    curl -fsSL -O "$release/SHA256SUMS.sigstore.json"
    cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-     --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/v1.0.0-beta.3" \
+     --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/v1.0.0-beta.4" \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
      SHA256SUMS
    ```
