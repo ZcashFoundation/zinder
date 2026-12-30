@@ -153,7 +153,7 @@ Run the commands below from the repository root. They use Mainnet. For Testnet, 
 export ZEBRA_NETWORK__NETWORK=Testnet ZINDER_NETWORK__NAME=zcash-testnet
 ```
 
-Then build the image and start both services:
+Then build the image and start both services. The checkout Compose file uses HTTP Basic authentication, sets `nofile` to `65536` on both services, and enables Zebra’s indexer gRPC listener (`ZEBRA_RPC__INDEXER_LISTEN_ADDR` and `ZINDER_NODE__INDEXER_GRPC_ADDR`, defaulting to `0.0.0.0:8155` and `http://zebra:8155`):
 
 ```bash
 mkdir -p "$HOME/.config/zinder"
@@ -348,7 +348,7 @@ If you don’t have a node, [start Zebra and Zinder together](#run-the-personal-
    git checkout vX.Y.Z
    ```
 
-3. **Create control tokens on a new host.** If the deployment already has tokens, keep them.
+3. **Control tokens (automatic by default).** When `DEPLOY_CONTROL_SECRETS_DIR` is unset, `state-init` idempotently generates 32-byte hex `ingest.token` and `checkpoint.token` files inside two separate named Docker volumes (`control-ingest` and `control-checkpoint`) so `zinder-serve` never sees `checkpoint.token`. If you prefer host-managed token files, create them and set `DEPLOY_CONTROL_SECRETS_DIR=/etc/zinder/control-secrets` in your `deploy.env`:
 
    ```bash
    sudo install -d -o root -g 10001 -m 0750 /etc/zinder/control-secrets

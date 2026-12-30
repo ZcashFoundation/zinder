@@ -20,7 +20,7 @@ For production workloads that need the wallet index, [use RocksDB](../docs/featu
 
 ## Personal-node Compose
 
-[Start Zebra and Zinder together](../docs/runbooks/deploying.md#personal-node-compose) with [personal/compose.yaml](personal/compose.yaml). It runs an archive Zebra node and the `light-wallet` preset, limits Zinder to 8 GiB by default, and publishes both ports on loopback.
+[Start Zebra and Zinder together](../docs/runbooks/deploying.md#personal-node-compose) with [personal/compose.yaml](personal/compose.yaml). It runs an archive Zebra node with HTTP Basic authentication and its indexer gRPC listener enabled (`0.0.0.0:8155` by default), runs the `light-wallet` preset, limits Zinder to 8 GiB by default, sets `nofile` to `65536` on both services, and publishes both Zinder ports on loopback.
 
 Generate a password once and export it as `ZINDER_NODE__AUTH__PASSWORD` before running Compose. Zebra reads the password from a Compose secret. Keep it for subsequent starts.
 
@@ -32,8 +32,8 @@ Use the baseline archive for Linux CPUs without AVX2 or ADX.
 
 ## Docker Compose
 
-1. Create the required host control tokens in `${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}` (`ingest.token` and `checkpoint.token`).
-2. For Zebra Mainnet and Testnet, [set up HTTP Basic authentication](../docs/runbooks/deploying-on-a-vm.md#connect-to-an-existing-zebra-node) and export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager. Both services use the username `zinder`. The [Zakura profiles](../docs/runbooks/deploying-on-a-vm.md#attach-a-zakura-node) use a shared cookie volume.
+1. Control tokens (`ingest.token` and `checkpoint.token`) are created automatically by `state-init` in two separate named Docker volumes (`control-ingest` and `control-checkpoint`) so `zinder-serve` never sees `checkpoint.token`. Set `DEPLOY_CONTROL_SECRETS_DIR` only if you want to bind-mount host-managed token files.
+2. For Zebra Mainnet and Testnet, [set up HTTP Basic authentication](../docs/runbooks/deploying-on-a-vm.md#connect-to-an-existing-zebra-node) and export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager with `deploy/profiles/mainnet/deploy.env` or `deploy/profiles/testnet/deploy.env`. Both services use the username `zinder`. The [Zakura profiles](../docs/runbooks/deploying-on-a-vm.md#attach-a-zakura-node) use a shared cookie volume.
 3. Start the stack with the `deploy.env` file for your node and network. Use `config -q` to validate without printing credentials.
 
 ```bash

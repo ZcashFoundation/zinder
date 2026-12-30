@@ -266,6 +266,7 @@ class Selection(unittest.TestCase):
             # Node, Darkside, and CPU parity inputs.
             ("deploy/zebra/regtest.toml", {"policy", "nodes", "packaging"}),
             ("deploy/profiles/mainnet/zinder.env", {"policy", "packaging"}),
+            ("deploy/control-mounts.yml", {"policy", "packaging"}),
             ("deploy/profiles/ohttp-gateway.env", code),
             ("deploy/personal/compose.yaml", {"policy", "packaging"}),
             ("scripts/test-personal-compose.sh", {"policy", "packaging"}),

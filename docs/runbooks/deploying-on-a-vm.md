@@ -11,9 +11,9 @@ Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports.
 
 ### Connect to an existing Zebra node
 
-The Mainnet and Testnet profiles use HTTP Basic authentication. Set the RPC username to `zinder` and [mount a password file in Zebra](deploying-single-volume.md#connect-to-zebra). Use port `8232` on Mainnet or `18232` on Testnet. Keep that port on the private network.
+The Mainnet and Testnet profiles use HTTP Basic authentication. Set the RPC username to `zinder` and [mount a password file in Zebra](deploying-single-volume.md#connect-to-zebra). Use port `8232` on Mainnet or `18232` on Testnet, and keep that port on the private network.
 
-**If you already run Z3**, check which services read Zebra’s cookie before switching. Stock Z3 uses the cookie for other clients. Once Zebra uses a fixed password, it stops issuing cookies. Update those clients together or use a separate Zebra instance. Remove `DEPLOY_NODE_COOKIE_VOLUME` from the Zebra deployment and replace the old cookie settings in Zinder with the matching Basic credentials.
+**If you already run Z3**, check which services read Zebra’s cookie before switching. Stock Z3 uses the cookie for other clients. Once Zebra uses a fixed password, it stops issuing cookies. Update those clients together or run a separate Zebra instance. Remove `DEPLOY_NODE_COOKIE_VOLUME` from the Zebra deployment and replace the old cookie settings in Zinder with the matching Basic credentials.
 
 For [Zakura](#attach-a-zakura-node), use the dedicated Zakura profile. It still needs its own read-only cookie volume.
 
@@ -28,13 +28,9 @@ sudo git -C /opt/zinder checkout vX.Y.Z
 
 See [Releasing](releasing.md) to verify the signed release image and binary archive.
 
-### 2. Prepare host control tokens
+### 2. Control tokens (automatic by default)
 
-Create `ingest.token` and `checkpoint.token` in
-`${DEPLOY_CONTROL_SECRETS_DIR:-/etc/zinder/control-secrets}` on a new host using
-the commands in step 3 of the
-[Docker Compose quickstart](deploying.md#quickstart-with-docker-compose) (keep
-existing tokens on upgrades).
+By default, `state-init` idempotently generates 32-byte hex `ingest.token` and `checkpoint.token` files inside two separate named Docker volumes (`control-ingest` and `control-checkpoint`) so `zinder-serve` never sees `checkpoint.token`. If you prefer host-managed files, create them in `/etc/zinder/control-secrets` using the commands in step 3 of the [Docker Compose quickstart](deploying.md#quickstart-with-docker-compose), then uncomment `DEPLOY_CONTROL_SECRETS_DIR=/etc/zinder/control-secrets` in `/etc/zinder/deploy.env` after copying it in step 3 below (keep existing tokens on upgrades).
 
 ### 3. Write the environment files
 
@@ -53,7 +49,7 @@ sudo sed -i 's|^DEPLOY_ZINDER_ENV=.*|DEPLOY_ZINDER_ENV=/etc/zinder/zinder.env|' 
 echo 'DEPLOY_VERSION=vX.Y.Z' | sudo tee -a /etc/zinder/deploy.env >/dev/null
 ```
 
-For Zebra Mainnet or Testnet, run `sudoedit /etc/zinder/zinder.env` and replace the password expression on the `ZINDER_NODE__AUTH__PASSWORD` line with the password you mounted in Zebra. Keep this copy readable only by root. The writer and readers both use it when systemd restarts the stack. For password rotation, update the file and Zebra’s secret, then recreate the containers.
+For Zebra Mainnet or Testnet, run `sudoedit /etc/zinder/zinder.env` and replace the password expression on the `ZINDER_NODE__AUTH__PASSWORD` line with the password you mounted in Zebra. Keep this copy readable only by root. The writer and readers both use it when systemd restarts the stack. For password rotation, update the file and Zebra’s secret, then recreate the containers. The `zakura-*` profiles use cookie authentication through `DEPLOY_NODE_COOKIE_VOLUME`, and `regtest` uses `none` auth; neither requires `ZINDER_NODE__AUTH__PASSWORD`.
 
 Use `docker compose config -q` for validation. The full rendered configuration contains credentials.
 

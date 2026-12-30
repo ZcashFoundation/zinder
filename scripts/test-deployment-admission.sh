@@ -282,17 +282,40 @@ personal_compose="$repository_root/deploy/personal/compose.yaml"
 personal_compose_env=(
   env -u DEPLOY_IMAGE -u DEPLOY_VERSION -u DEPLOY_SERVE_MEMORY_LIMIT
   -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_NETWORK__NAME
-  -u ZEBRA_NETWORK__NETWORK -u ZINDER_NODE__JSON_RPC_ADDR
-  -u ZINDER_NODE__AUTH__PASSWORD
+  -u ZEBRA_NETWORK__NETWORK -u ZEBRA_RPC__INDEXER_LISTEN_ADDR
+  -u ZINDER_NODE__JSON_RPC_ADDR -u ZINDER_NODE__INDEXER_GRPC_ADDR
+  -u ZINDER_NODE__AUTH__METHOD -u ZINDER_NODE__AUTH__USERNAME
+  -u ZINDER_NODE__AUTH__PATH -u ZINDER_NODE__AUTH__PASSWORD
 )
 if "${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 \
   docker compose --env-file /dev/null -f "$personal_compose" config --quiet >/dev/null 2>&1; then
   fail "personal Compose accepted a missing node authentication password"
 fi
 
+personal_compose_json="$temporary_directory/personal-compose.json"
 "${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
-  | jq -e '
+  > "$personal_compose_json"
+bash "$validator" --personal-compose-contract "$personal_compose_json"
+for mutation in \
+  '.services.zebra.ulimits.nofile.soft = 1024' \
+  '.services.zebra.ulimits.nofile.hard = 1024' \
+  'del(.services.zebra.ulimits.nofile)' \
+  '.services.zinder.ulimits.nofile.soft = 1024'; do
+  jq "$mutation" "$personal_compose_json" > "$temporary_directory/invalid-personal-compose.json"
+  expect_rejected_because "personal Compose with $mutation" "soft and hard open-file limits" \
+    --personal-compose-contract "$temporary_directory/invalid-personal-compose.json"
+done
+for mutation in \
+  '.services.zinder.environment.ZINDER_NODE__AUTH__METHOD = "cookie"' \
+  '.services.zebra.environment.ZEBRA_RPC__RPC_PASSWORD = "plaintext"' \
+  'del(.services.zebra.environment.ZEBRA_RPC__INDEXER_LISTEN_ADDR)' \
+  'del(.services.zinder.environment.ZINDER_NODE__INDEXER_GRPC_ADDR)'; do
+  jq "$mutation" "$personal_compose_json" > "$temporary_directory/invalid-personal-compose.json"
+  expect_rejected_because "personal Compose with $mutation" "personal Compose admission rejected" \
+    --personal-compose-contract "$temporary_directory/invalid-personal-compose.json"
+done
+jq -e '
     .services.zinder.command == ["serve"]
     and .services.zinder.environment.ZINDER_DEPLOYMENT__PRESET == "light-wallet"
     and .services.zinder.environment.ZINDER_LIGHTWALLETD__LISTEN_ADDR == "[::]:9067"
@@ -302,36 +325,54 @@ fi
     and .services.zinder.image == "ghcr.io/zcashfoundation/zinder:v0.27.0"
     and .services.zinder.environment.ZINDER_NETWORK__NAME == "zcash-mainnet"
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:8232"
+    and .services.zinder.environment.ZINDER_NODE__INDEXER_GRPC_ADDR == "http://zebra:8155"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Mainnet"
+    and .services.zebra.environment.ZEBRA_RPC__RPC_USER == "zinder"
+    and .services.zebra.environment.ZEBRA_RPC__RPC_PASSWORD_FILE == "/run/secrets/zebra-rpc-password"
+    and .services.zebra.environment.ZEBRA_RPC__INDEXER_LISTEN_ADDR == "0.0.0.0:8155"
+    and (.services.zebra.secrets | map(.source)) == ["zebra-rpc-password"]
+    and (.services.zebra.environment | has("ZEBRA_RPC__RPC_PASSWORD") | not)
+    and (.services.zebra.environment | has("ZEBRA_RPC__ENABLE_COOKIE_AUTH") | not)
+    and (.services.zebra.environment | has("ZEBRA_RPC__COOKIE_DIR") | not)
     and .services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "basic"
     and .services.zinder.environment.ZINDER_NODE__AUTH__USERNAME == "zinder"
     and .services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD == "personal-compose-test-password"
-    and .services.zebra.environment.ZEBRA_RPC__RPC_USER == "zinder"
-    and .services.zebra.environment.ZEBRA_RPC__RPC_PASSWORD_FILE == "/run/secrets/zebra-rpc-password"
-    and (.services.zebra.secrets | map(.source)) == ["zebra-rpc-password"]
-    and (.services.zebra.environment | has("ZEBRA_RPC__RPC_PASSWORD") | not)
     and (.services.zinder.environment | has("ZINDER_NODE__AUTH__PATH") | not)
     and .secrets["zebra-rpc-password"].environment == "ZINDER_NODE__AUTH__PASSWORD"
+    and (.services.zebra.healthcheck.test | join(" ") | contains("curl --config -"))
     and (.services.zebra.ports // []) == []
     and (.services.zinder.ports | map([.host_ip, .target]) | sort) == [
       ["127.0.0.1", 9067], ["127.0.0.1", 9108]
     ]
     and ([.services.zinder.volumes[] | select(.read_only != true) | .target] == ["/var/lib/zinder"])
-  ' >/dev/null || fail "personal Compose changed its default configuration"
+    and (.volumes | has("zebra-auth") | not)
+  ' "$personal_compose_json" >/dev/null || fail "personal Compose changed its default configuration"
 
-"${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
+personal_testnet_json="$temporary_directory/personal-testnet.json"
+"${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local \
+  ZINDER_NODE__AUTH__PASSWORD=personal-compose-test-password \
   ZINDER_DEPLOYMENT__PRESET=wallet \
   ZINDER_NETWORK__NAME=zcash-testnet ZEBRA_NETWORK__NETWORK=Testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://zebra:18232 \
+  ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:18155 \
+  ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:18155 \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
-  | jq -e '
+  > "$personal_testnet_json"
+bash "$validator" --personal-compose-contract "$personal_testnet_json"
+jq -e '
     (.services.zinder.mem_limit | tonumber) == 4294967296
     and .services.zinder.image == "zinder:local"
     and .services.zinder.environment.ZINDER_DEPLOYMENT__PRESET == "wallet"
     and .services.zinder.environment.ZINDER_NETWORK__NAME == "zcash-testnet"
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:18232"
+    and .services.zinder.environment.ZINDER_NODE__INDEXER_GRPC_ADDR == "http://zebra:18155"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Testnet"
-  ' >/dev/null || fail "personal Compose did not apply supported overrides"
+    and .services.zebra.environment.ZEBRA_RPC__INDEXER_LISTEN_ADDR == "0.0.0.0:18155"
+    and .services.zebra.ulimits.nofile == {"soft":65536,"hard":65536}
+    and .services.zinder.ulimits.nofile == {"soft":65536,"hard":65536}
+    and .services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "basic"
+    and .services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD == "personal-compose-test-password"
+  ' "$personal_testnet_json" >/dev/null || fail "personal Compose did not apply supported overrides"
 
 zinder_image_digest="sha256:$(printf '%064d' 1)"
 release_compose="$temporary_directory/zinder-personal-compose.yaml"
@@ -344,7 +385,11 @@ fi
   docker compose --env-file /dev/null -f "$release_compose" config --format json \
   | jq -e --arg digest "$zinder_image_digest" '
     .services.zinder.image == ("ghcr.io/zcashfoundation/zinder@" + $digest)
+    and .services.zinder.environment.ZINDER_NODE__AUTH__METHOD == "basic"
+    and .services.zinder.environment.ZINDER_NODE__AUTH__USERNAME == "zinder"
     and .services.zinder.environment.ZINDER_NODE__AUTH__PASSWORD == "personal-compose-test-password"
+    and .services.zinder.environment.ZINDER_NODE__INDEXER_GRPC_ADDR == "http://zebra:8155"
+    and .services.zebra.environment.ZEBRA_RPC__INDEXER_LISTEN_ADDR == "0.0.0.0:8155"
     and (.services.zebra.image | test("@sha256:[0-9a-f]{64}$"))
   ' >/dev/null || fail "personal Compose release must pin both images and read the operator password"
 if "$repository_root/scripts/render-personal-compose.sh" latest >/dev/null 2>&1; then
@@ -411,6 +456,63 @@ for zakura_network in mainnet testnet; do
       || fail "the zakura-$zakura_network zinder.env does not share $shared_runtime with the $zakura_network deployment"
   done
 done
+
+# Default split Compose resolves named control-token volumes with zero host setup.
+volume_mode_compose="$temporary_directory/volume-mode-compose.json"
+env -u DEPLOY_CONTROL_SECRETS_DIR docker compose \
+  --env-file "$repository_root/deploy/profiles/mainnet/deploy.env" \
+  -f "$repository_root/deploy/docker-compose.yml" \
+  config --format json > "$volume_mode_compose"
+bash "$validator" --compose-contract "$volume_mode_compose"
+
+for mutation in \
+  '.services["zinder-serve"].volumes += [{type:"volume",source:"control-checkpoint",target:"/var/run/zinder-checkpoint",read_only:true}]' \
+  '.volumes["control-checkpoint"].name = .volumes["control-ingest"].name' \
+  '.volumes["cp-alias"] = {name: .volumes["control-checkpoint"].name} | .services["zinder-serve"].volumes += [{type:"volume",source:"cp-alias",target:"/var/run/alias",read_only:true}]' \
+  'del(.services["state-init"].volumes[] | select(.source == "control-checkpoint"))' \
+  '(.services["state-init"].volumes[] | select(.source == "control-ingest")).read_only = true' \
+  '(.services["state-init"].volumes[] | select(.source == "control-checkpoint")).read_only = true' \
+  '(.services["zinder-index"].volumes[] | select(.source == "control-ingest")).read_only = false' \
+  '.services["state-init"].command[2] |= sub("chmod 0440"; "chmod 0644")' \
+  '.services["state-init"].command[2] += "; chmod 0666 /var/run/zinder-control/ingest.token"'; do
+  invalid_vol_compose="$temporary_directory/invalid-vol-compose.json"
+  jq "$mutation" "$volume_mode_compose" > "$invalid_vol_compose"
+  expect_rejected "invalid control volume Compose contract: $mutation" \
+    --compose-contract "$invalid_vol_compose"
+done
+
+zakura_volume_mode_compose="$temporary_directory/zakura-volume-mode-compose.json"
+env -u DEPLOY_CONTROL_SECRETS_DIR docker compose \
+  --env-file "$repository_root/deploy/profiles/zakura-mainnet/deploy.env" \
+  -f "$repository_root/deploy/docker-compose.yml" \
+  config --format json > "$zakura_volume_mode_compose"
+bash "$validator" --compose-contract "$zakura_volume_mode_compose"
+jq '.services["zinder-index"].volumes |= map(select(.source != "node-cookie"))' \
+  "$zakura_volume_mode_compose" > "$temporary_directory/invalid-zakura-vol-compose.json"
+expect_rejected "invalid cookie volume Compose contract on zakura-mainnet" \
+  --compose-contract "$temporary_directory/invalid-zakura-vol-compose.json"
+
+zakura_cookie_collision_compose="$temporary_directory/zakura-cookie-collision-compose.json"
+env -u DEPLOY_CONTROL_SECRETS_DIR \
+  DEPLOY_NODE_COOKIE_VOLUME=zinder-mainnet-control-checkpoint \
+  docker compose \
+  --env-file "$repository_root/deploy/profiles/zakura-mainnet/deploy.env" \
+  -f "$repository_root/deploy/docker-compose.yml" \
+  config --format json > "$zakura_cookie_collision_compose"
+expect_rejected "Zakura cookie volume colliding with control-checkpoint volume" \
+  --compose-contract "$zakura_cookie_collision_compose"
+
+relsec_compose="$temporary_directory/relsec-compose.json"
+DEPLOY_CONTROL_SECRETS_DIR=./relsec docker compose \
+  --env-file "$repository_root/deploy/profiles/mainnet/deploy.env" \
+  -f "$repository_root/deploy/docker-compose.yml" \
+  config --format json > "$relsec_compose"
+jq -e --arg root "$repository_root/deploy/relsec" '
+  any(.services["zinder-index"].volumes[]; .target == "/var/run/zinder-control/ingest.token" and .source == ($root + "/ingest.token"))
+  and any(.services["zinder-index"].volumes[]; .target == "/var/run/zinder-checkpoint/checkpoint.token" and .source == ($root + "/checkpoint.token"))
+  and any(.services["zinder-serve"].volumes[]; .target == "/var/run/zinder-control/ingest.token" and .source == ($root + "/ingest.token"))
+' "$relsec_compose" >/dev/null \
+  || fail "relative DEPLOY_CONTROL_SECRETS_DIR did not resolve relative to deploy/"
 
 resolved_compose="$temporary_directory/resolved-compose.json"
 control_secrets="$temporary_directory/control-secrets"

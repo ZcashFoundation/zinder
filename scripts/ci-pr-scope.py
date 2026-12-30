@@ -26,6 +26,7 @@ BUILD = (
 )
 RUNTIME_SMOKE = (
     "deploy/profiles/*/zinder.env", "deploy/personal/compose.yaml",
+    "deploy/control-mounts.yml",
     "deploy/zebra/regtest.toml", "scripts/test-personal-compose.sh",
 )
 # Nightly builds cover ordinary Rust edits on all four platforms.

@@ -5,10 +5,15 @@ services:
     image: docker.io/zfnd/zebra:8.0.1@sha256:1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad
     restart: unless-stopped
     mem_limit: 4g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       ZEBRA_NETWORK__NETWORK: ${ZEBRA_NETWORK__NETWORK:-Mainnet}
       ZEBRA_STATE__CACHE_DIR: /var/lib/zebra
       ZEBRA_RPC__LISTEN_ADDR: "0.0.0.0:8232"
+      ZEBRA_RPC__INDEXER_LISTEN_ADDR: "${ZEBRA_RPC__INDEXER_LISTEN_ADDR:-0.0.0.0:8155}"
       ZEBRA_RPC__RPC_USER: zinder
       ZEBRA_RPC__RPC_PASSWORD_FILE: /run/secrets/zebra-rpc-password
     volumes:
@@ -50,6 +55,7 @@ services:
       ZINDER_DEPLOYMENT__PRESET: ${ZINDER_DEPLOYMENT__PRESET:-light-wallet}
       ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-mainnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE__JSON_RPC_ADDR:-http://zebra:8232}
+      ZINDER_NODE__INDEXER_GRPC_ADDR: "${ZINDER_NODE__INDEXER_GRPC_ADDR:-http://zebra:8155}"
       ZINDER_NODE__AUTH__METHOD: basic
       ZINDER_NODE__AUTH__USERNAME: zinder
       ZINDER_NODE__AUTH__PASSWORD: ${ZINDER_NODE__AUTH__PASSWORD:?set ZINDER_NODE__AUTH__PASSWORD}
