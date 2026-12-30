@@ -29,7 +29,7 @@ Zinder serves wallets, payment apps, and explorers from one Zcash index. You can
 
 ## Run a server
 
-[Start Zebra and Zinder together](runbooks/deploying.md#personal-node-compose) with Docker Compose, or [check your existing node](runbooks/deploying.md#check-your-node) before the first sync. For a new RocksDB index, [choose between a full sync and a signed snapshot](runbooks/initial-sync.md#choose-a-starting-point).
+[Start Zebra and Zinder together](runbooks/deploying.md#personal-node-compose) with Docker Compose, [compare turnkey and cloud options](runbooks/deploying.md#turnkey-and-cloud-deployments), or [check your existing node](runbooks/deploying.md#check-your-node) before the first sync. If you already run Go `lightwalletd`, follow [Migrate from lightwalletd](runbooks/migrating-from-lightwalletd.md). For a new RocksDB index, [choose between a full sync and a signed snapshot](runbooks/initial-sync.md#choose-a-starting-point).
 
 To serve wallets across hosts, [share an index through PostgreSQL and a private bucket](runbooks/shared-index.md).
 

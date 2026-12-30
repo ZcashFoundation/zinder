@@ -1,9 +1,16 @@
 # Exposing over TLS
 
-Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use the [NGINX reference](#production-proxy-setup) for a public wallet edge with per-client limits. Keep ops, control, and
-observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
+For a single-host deployment, [serve TLS directly on Zinder](#serve-tls-directly) (`ZINDER_LIGHTWALLETD__TLS__*`, exposing port `443` to `9067`). Direct TLS requires no separate proxy to run and no per-call readiness subrequest.
 
-If your host exposes one port, [configure status and reflection](../reference/configuration.md#public-status-and-reflection) on the public listener. Use the private `/readyz` endpoint to decide when to route traffic.
+Use a reverse proxy or load balancer ([NGINX](#production-proxy-setup), Envoy Gateway API, or a Cloud LB) when you need horizontal multi-reader scaling (with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)), per-IP edge rate limiting, strict method filtering, or Cipherscan REST. Keep ops, control, and observability ports private in both topologies ([Security boundary](../architecture/service-operations.md#security-boundary)).
+
+| Topology | Choose when | Key properties |
+| --- | --- | --- |
+| [Zinder direct TLS](#serve-tls-directly) (default for one host) | One host or single-box deployment serving wallets directly. | No separate proxy to run and no per-call readiness subrequest; automatic 60-second and `SIGHUP` cert reload, in-process readiness, and per-client-connection fairness without `TRUST_PROXY_CLIENT_ADDRESS`. |
+| [Single-reader NGINX](#production-proxy-setup) (`deploy/lightwalletd.nginx.conf`) | One reader needing per-IP edge rate limits, a 20-method allowlist, and `HEAD /readyz` gating out of the box. | Ships one fixed upstream, per-IP request and connection limits, an explicit `CompactTxStreamer` allowlist, and external `HEAD /readyz` gating. |
+| Multi-reader NGINX fleet, Envoy Gateway API, or Cloud LB | Multi-reader fleets, public endpoints needing per-IP edge rate limits, strict method filtering, or Cipherscan REST. | Horizontal reader routing with operator-configured [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader); per-IP limits, method filtering, and readiness gating require operator configuration. |
+
+Use the private `/readyz` endpoint for orchestrator health probes and to decide when to route traffic.
 
 ## Choose a certificate trusted by wallets
 
@@ -15,10 +22,15 @@ trust store. For ZODL iOS, the chain must also pass Apple platform trust.
 
 ## Serve TLS directly
 
+Direct TLS is the default for single-host deployments when you do not need per-IP edge rate limiting, strict method filtering, or multi-reader routing. Zinder terminates TLS in-process on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners, with no separate proxy to run and no per-call readiness subrequest.
+
 Use the PEM certificate chain and its matching PEM private key. Give the Zinder
 service account read access to both files and restrict access to the key.
-Set the listener address and identity in the runtime environment. For the
-lightwalletd listener:
+Set the listener address and TLS files in the runtime environment (for Docker
+Compose, set them in the container `environment:` or `DEPLOY_ZINDER_ENV` file
+below, because shell `export` is not passed into containers), and expose
+external TCP port `443` to `9067` (or bind the listener directly to `:443`).
+For a direct binary invocation on the host:
 
 ```bash
 export ZINDER_LIGHTWALLETD__LISTEN_ADDR=0.0.0.0:9067
@@ -27,14 +39,59 @@ export ZINDER_LIGHTWALLETD__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
 zinder config validate
 ```
 
-Native wallet gRPC requires ALPN `h2`. Browser-enabled listeners also accept
-`http/1.1` for gRPC-Web. The built-in listener refuses clients that offer no ALPN.
+With direct TLS enabled:
 
-For zingolib, the `:9067` example is suitable for clearnet sync only. Private
-sends over the mixnet require an `https://` endpoint on port `443` and use
-`SendTransaction`, `GetLatestBlock`, `GetLightdInfo`, `GetStandardFee`, and
-`GetTransaction`. Bind the public listener to `:443` or terminate TLS on an
-edge proxy at `:443` and forward HTTP/2 to Zinder.
+- **In-process readiness and optional public status.** Each wallet handler checks readiness in-process without a proxy subrequest. Independently of TLS, you can set `ZINDER_LIGHTWALLETD__PUBLIC_STATUS=true` (defaults to `false`) to serve `GET /status` on the public gRPC listener (omitting `preset` and `mode`) while keeping `/readyz`, `/healthz`, and `/metrics` on the private operations port. Set `ZINDER_LIGHTWALLETD__GRPC_REFLECTION=false` if you also want to disable gRPC reflection on the public listener.
+- **Direct per-connection fairness.** Leave `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS` off (`false`). Zinder rejects `trust_proxy_client_address = true` on a TLS listener because wallets connect directly and Zinder already applies receive-slot fairness per client connection.
+- **Keepalive pings.** Zinder sends an HTTP/2 keepalive ping after 60 seconds without a frame (20-second timeout) and answers client pings at any rate while streams are open or idle.
+- **Public bind rule.** Built-in TLS exempts the TLS listener from `ZINDER_SECURITY__ALLOW_PUBLIC_BIND`.
+
+### Expose port 443 and mount certificates
+
+- **Docker Compose (`deploy/docker-compose.yml` or `deploy/personal/compose.yaml`).** The shipped Compose files publish `9067` on `127.0.0.1` only (even if you set `DEPLOY_COMPAT_HOST_PORT=443`) and mount no certificate files. Shell `export` does not forward `ZINDER_LIGHTWALLETD__TLS__*` into `deploy/personal/compose.yaml` (which uses a fixed `environment:` block) or `deploy/docker-compose.yml` (which reads only `DEPLOY_ZINDER_ENV`); mounting PEM files without setting both variables in the container serves plaintext on public `:443`. Add a Compose override file that publishes `"443:9067"` on `zinder-index` (which owns the shared network namespace in `deploy/docker-compose.yml`), mounts your PEM directory read-only into `zinder-serve` (readable by UID `10001`), and sets `ZINDER_LIGHTWALLETD__TLS__CERT_PATH` and `ZINDER_LIGHTWALLETD__TLS__KEY_PATH` under `zinder-serve`'s `environment:` (for split Compose, putting those two variables in the `zinder.env` named by `DEPLOY_ZINDER_ENV` works too). In `deploy/personal/compose.yaml`, put `ports`, `volumes`, and `environment` on the `zinder` service.
+
+  ```yaml
+  # /etc/zinder/docker-compose.tls.yml (for deploy/docker-compose.yml)
+  services:
+    zinder-index:
+      ports:
+        - "443:9067"
+    zinder-serve:
+      environment:
+        ZINDER_LIGHTWALLETD__TLS__CERT_PATH: /run/lightwalletd-tls/lightwalletd-chain.pem
+        ZINDER_LIGHTWALLETD__TLS__KEY_PATH: /run/lightwalletd-tls/lightwalletd-key.pem
+      volumes:
+        - /etc/zinder/lightwalletd-tls:/run/lightwalletd-tls:ro
+  ```
+
+  Keep reader TLS files in their own directory (`/etc/zinder/lightwalletd-tls`) rather than `/etc/zinder/tls` so `zinder-serve` never shares a mount with writer-only indexer mTLS keys. For manual Compose commands, export `ZINDER_NODE__AUTH__PASSWORD` from your secret manager first when using a Basic-auth profile (such as Mainnet), then include the override file in your `compose_files` list (or set `COMPOSE_FILE` only when running without `-f`):
+
+  ```bash
+  env_file=deploy/profiles/mainnet/deploy.env
+  compose_files=(-f deploy/docker-compose.yml -f /etc/zinder/docker-compose.tls.yml)
+  docker compose --env-file "$env_file" "${compose_files[@]}" up -d
+  ```
+
+  When supervising with `deploy/systemd/zinder.service`, its `ExecStart=` and `ExecStop=` pass `-f docker-compose.yml`, which overrides `COMPOSE_FILE`. Add a `systemd` drop-in (`sudo systemctl edit zinder`) resetting both `ExecStart=` and `ExecStop=` to pass `-f docker-compose.yml -f /etc/zinder/docker-compose.tls.yml`, then run `sudo systemctl daemon-reload && sudo systemctl restart zinder.service` ([Supervise with systemd](deploying-on-a-vm.md#6-supervise-with-systemd)).
+
+- **Native systemd (`zinder-native-lightwalletd.service`).** Shipped `deploy/systemd/native/zinder.env` sets `ZINDER_LIGHTWALLETD__LISTEN_ADDR=127.0.0.1:9067`, and the unit runs unprivileged as `zinder` with an empty `CapabilityBoundingSet=`, so it cannot bind port `443` directly. Set `ZINDER_LIGHTWALLETD__TLS__CERT_PATH`, `ZINDER_LIGHTWALLETD__TLS__KEY_PATH`, and `ZINDER_LIGHTWALLETD__LISTEN_ADDR=0.0.0.0:<port>` (or `[::]:<port>`, such as `0.0.0.0:9067`) in `/etc/zinder/native/zinder.env`, restart and verify `zinder-native-lightwalletd.service`, and block direct external access to `<port>` while allowing connections whose original destination port was `443` (for example nftables `ct original proto-dst 443`) before redirecting external TCP `443` to `<port>`. Alternatively, to bind `0.0.0.0:443` directly, add a drop-in (`sudo systemctl edit zinder-native-lightwalletd.service`) granting `CAP_NET_BIND_SERVICE`:
+
+  ```ini
+  [Service]
+  AmbientCapabilities=CAP_NET_BIND_SERVICE
+  CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+  ```
+
+Native wallet gRPC requires ALPN `h2`. Browser-enabled listeners and listeners
+with `public_status = true` also accept `http/1.1`. The built-in listener
+refuses clients that offer no ALPN.
+
+For zingolib, exposing `:9067` directly is suitable for clearnet sync only.
+Private sends over the mixnet require an `https://` endpoint on port `443` and
+use `SendTransaction`, `GetLatestBlock`, `GetLightdInfo`, `GetStandardFee`, and
+`GetTransaction`. Expose external port `443` to `9067` using the Compose
+override or firewall redirect above, bind the public listener to `:443`, or
+terminate TLS on an edge proxy at `:443` and forward HTTP/2 to Zinder.
 
 Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER_QUERY__TLS__*`
 variables for the other listeners. The query listener can require a client
@@ -42,13 +99,14 @@ certificate through `ZINDER_QUERY__TLS__CLIENT_CA_PATH`. Review the
 [public gRPC TLS settings](../reference/configuration.md#public-grpc-tls)
 if the combined explorer preset uses either listener as an upstream.
 
-Start Zinder and verify the gRPC listener from a client that trusts the
-certificate and uses its hostname. For a private CA, pass the CA bundle
-with `grpcurl -cacert`. Run the examples from the repository root to use the local protocol files.
+Start Zinder and verify the published TLS port (`443`, or `9067` if testing the
+listener port directly) from a client that trusts the certificate and uses its
+hostname. For a private CA, pass the CA bundle with `grpcurl -cacert`. Run the
+examples from the repository root to use the local protocol files.
 
 ```bash
 grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd -proto service.proto \
-  lightwalletd.example.org:9067 \
+  lightwalletd.example.org:443 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
@@ -88,12 +146,26 @@ previous valid material while you correct the files.
 
 ## Production proxy setup
 
-Use [the standalone NGINX configuration](../../deploy/lightwalletd.nginx.conf)
-for one lightwalletd-compatible reader. It terminates TLS on TCP port 443,
-checks readiness for each wallet call, and forwards HTTP/2 without TLS (h2c)
-to loopback. It allows the wallet methods except `Ping`, browser preflights
-on those routes, and `GET /status`. Reflection and private ops routes stay
-closed. The example uses a supplied certificate and does not advertise HTTP/3.
+Add a reverse proxy or load balancer in front of Zinder when you need
+horizontal multi-reader scaling, per-IP edge rate limiting, or strict method
+filtering. For a single-host deployment without those edge requirements, prefer
+[direct TLS on Zinder](#serve-tls-directly).
+
+For multi-reader fleets using a multi-upstream NGINX configuration, Envoy
+Gateway API, or a Cloud LB, preserve
+[connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
+so each wallet connection stays on one reader, and configure per-IP rate limits,
+method filtering, and readiness gating at the edge.
+
+On a single VM or Docker host that needs per-IP rate limits, method filtering,
+and external readiness gating out of the box, use
+[the single-reader NGINX configuration](../../deploy/lightwalletd.nginx.conf)
+for one fixed lightwalletd-compatible upstream. It terminates TLS on TCP port
+443, checks readiness for each wallet call, and forwards HTTP/2 without TLS
+(h2c) to loopback. It allows the 20 wallet methods except `Ping`, browser
+preflights on those routes, and `GET /status`. Reflection and private ops
+routes stay closed. The example uses a supplied certificate and does not
+advertise HTTP/3.
 
 ### Prerequisites
 
@@ -264,7 +336,9 @@ Run from a machine outside the host's network:
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
 
-3. Confirm `curl --fail "https://$name/status"` reports the expected network and preset. Verify `/readyz`, `/metrics`, and unlisted RPCs return 404. Keep gRPC backends, ops, control, and observability ports private.
+3. Verify status and closed routes according to your topology:
+   - **Direct Zinder TLS:** `curl --fail "https://$name/status"` returns HTTP `200` (omitting `preset` and `mode`) only when you enabled `ZINDER_LIGHTWALLETD__PUBLIC_STATUS=true`; otherwise `/status` is not served. Unlisted gRPC methods return `UNIMPLEMENTED`, gRPC reflection stays enabled by default unless `ZINDER_LIGHTWALLETD__GRPC_REFLECTION=false` is set, and `CompactTxStreamer/Ping` returns `FAILED_PRECONDITION`. Keep ops, control, and observability ports private.
+   - **NGINX (`deploy/lightwalletd.nginx.conf`):** confirm `curl --fail "https://$name/status"` proxies the reader's operational `/status` (reporting the expected network, plus `preset` and `mode` when proxying a `zinder serve` supervisor on `9108`; standalone `zinder run lightwalletd` on `9107` omits `preset` and `mode`), and verify `/readyz`, `/metrics`, and unlisted paths or RPCs return HTTP `404`. Keep gRPC backends, ops, control, and observability ports private.
 
 ## Supported wallets
 

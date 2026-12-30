@@ -1,13 +1,13 @@
 # Deploying on a VM
 
 Deploy Zinder on a Linux VM with Docker Compose or [native systemd services](#run-the-release-binary-without-docker).
-Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports. If you don’t have a node yet, [start Zebra and Zinder together](deploying.md#start-zebra-and-zinder-together) instead.
+Read [Deploying Zinder](deploying.md) first for presets, host sizing, ports, and [turnkey and cloud deployments](deploying.md#turnkey-and-cloud-deployments). If you are replacing Go `lightwalletd`, follow [Migrate from lightwalletd](migrating-from-lightwalletd.md). If you don’t have a node yet, [start Zebra and Zinder together](deploying.md#start-zebra-and-zinder-together) instead.
 
 ## Before you start
 
 - A Linux VM with Docker Compose, sized for [your workload](deploying.md#what-you-need).
 - A synced archive node on the same Docker network. Check [Mainnet support](upgrading-the-node.md#check-mainnet-support) or [Testnet compatibility](upgrading-the-node.md#public-testnet-after-nu8).
-- A reverse proxy for [TLS, client limits, and access control](exposing-over-tls.md) if you serve public traffic.
+- [Built-in TLS](exposing-over-tls.md#serve-tls-directly) on Zinder for a single-host endpoint, or an edge proxy (NGINX, Envoy Gateway API, or a Cloud LB, with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) for multiple readers) if you need per-IP edge rate limiting, method filtering, or horizontal multi-reader scaling.
 
 ### Connect to an existing Zebra node
 
@@ -38,8 +38,9 @@ On a new host, copy the matching pair of files to `/etc/zinder/`. Compose reads 
 
 | Node | Mainnet | Testnet | Regtest |
 | --- | --- | --- | --- |
-| Zebra | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | `deploy/profiles/regtest/` |
-| Zakura | `deploy/profiles/zakura-mainnet/` | `deploy/profiles/zakura-testnet/` | not provided |
+| Zebra (Basic auth) | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | not provided |
+| Zebra (no auth, isolated Regtest) | not provided | not provided | `deploy/profiles/regtest/` |
+| Zakura (cookie auth) | `deploy/profiles/zakura-mainnet/` | `deploy/profiles/zakura-testnet/` | not provided |
 
 ```bash
 sudo install -d -o root -g root -m 0755 /etc/zinder
@@ -108,17 +109,17 @@ sudo systemctl enable --now zinder
 sudo journalctl -u zinder.service -f
 ```
 
-`deploy/systemd/zinder.service` runs `docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml up --no-build` with `Restart=on-failure` and tears down only on explicit `ExecStop` so failed restarts do not discard an active sync or build images unintentionally. `zinder.service` reads `COMPOSE_PROFILES` from `/etc/zinder/deploy.env` automatically (allowing optional profiles such as `observability` without modifying the unit); set `COMPOSE_FILE` in `/etc/zinder/deploy.env` or override `ExecStart=` and `ExecStop=` with `sudo systemctl edit zinder` when attaching a custom `-f /etc/zinder/docker-compose.override.yml` overlay.
+`deploy/systemd/zinder.service` runs `docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml up --no-build` with `Restart=on-failure` and tears down only on explicit `ExecStop` so failed restarts do not discard an active sync or build images unintentionally. `zinder.service` reads `COMPOSE_PROFILES` from `/etc/zinder/deploy.env` automatically (allowing optional profiles such as `observability` without modifying the unit). Because `ExecStart=` and `ExecStop=` pass `-f docker-compose.yml`, Compose ignores `COMPOSE_FILE` under systemd; to attach a custom overlay such as `/etc/zinder/docker-compose.override.yml` or `/etc/zinder/docker-compose.tls.yml`, add a systemd drop-in (`sudo systemctl edit zinder`) that resets both `ExecStart=` and `ExecStop=` to pass `-f docker-compose.yml -f /etc/zinder/<override>.yml`. Use `COMPOSE_FILE` only for manual `docker compose` commands run without `-f`.
 
 ### 7. Put TLS in front
 
-Expose the wallet ports only through your reverse proxy as [Exposing over TLS](exposing-over-tls.md) describes.
+For a single-host deployment, enable [built-in TLS](exposing-over-tls.md#serve-tls-directly) on Zinder using a Compose override that publishes `"443:9067"` on `zinder-index`, mounts your reader PEM files read-only on `zinder-serve` (from `/etc/zinder/lightwalletd-tls`, separate from writer-only indexer mTLS keys), and sets `ZINDER_LIGHTWALLETD__TLS__*`, plus a `zinder.service` drop-in passing `-f` on `ExecStart=` and `ExecStop=`. After installing the drop-in, run `sudo systemctl daemon-reload && sudo systemctl restart zinder.service` ([Expose port 443 and mount certificates](exposing-over-tls.md#expose-port-443-and-mount-certificates)). Add an edge proxy ([NGINX](exposing-over-tls.md#production-proxy-setup), Envoy Gateway API, or a Cloud LB with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)) when you need horizontal multi-reader scaling, per-IP rate limiting, or method filtering.
 
 ## Before you take traffic
 
 - Step 5 checks pass.
-- External scan confirms only proxy port 443 answers; all Zinder gRPC, REST, ops, control, and observability ports remain unreachable from outside.
-- Proxy routes only while `/readyz` returns `200` (or `grpc.health.v1.Health` reports `SERVING`).
+- External scan confirms only your public TLS port 443 answers; all private Zinder gRPC, REST, ops, control, and observability ports remain unreachable from outside.
+- Readiness gating is active (in-process on direct TLS, or via proxy checks while `/readyz` returns `200` or `grpc.health.v1.Health` reports `SERVING`).
 - Monitoring alerts on readiness and `zinder_readiness_served_epoch_age_seconds` ([Metrics](../reference/metrics.md)).
 - `zinder.service` is enabled.
 
@@ -243,7 +244,7 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
    sudo sed -i 's/^DEPLOY_VERSION=.*/DEPLOY_VERSION=vX.Y.Z/' /etc/zinder/deploy.env
    ```
 
-2. Pull the new image before restarting (add `-f /etc/zinder/docker-compose.override.yml` if you maintain an override file, or configure `COMPOSE_FILE` in `/etc/zinder/deploy.env`):
+2. Pull the new image before restarting (pass `-f /etc/zinder/docker-compose.override.yml` if you maintain an override file; `COMPOSE_FILE` applies only when `-f` is omitted):
 
    ```bash
    cd /opt/zinder
@@ -360,8 +361,9 @@ Run `sudoedit /etc/zinder/native/zinder.env` and set `ZINDER_NETWORK__NAME` and 
 
 The services run as `zinder:zinder`. Systemd creates and grants write access
 to `/var/lib/zinder`. Each reader derives a distinct RocksDB secondary path
-under that directory. Keep the listener and control addresses on loopback.
-Use a host reverse proxy for external wallet traffic, as described in
+under that directory. Keep the control and operational addresses on loopback.
+For external wallet traffic, enable [built-in TLS](exposing-over-tls.md#serve-tls-directly)
+on Zinder or place a host reverse proxy in front, as described in
 [Exposing over TLS](exposing-over-tls.md).
 
 ### Start and verify the wallet services
@@ -400,6 +402,8 @@ done
 grpcurl -plaintext -d '{}' 127.0.0.1:9102 zinder.v1.chain.ChainIndex/ServerInfo
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
+
+If you enabled built-in TLS on `zinder-native-lightwalletd.service`, replace the plaintext `127.0.0.1:9067` call above with a TLS probe against your published port `443` hostname as in [Verify from outside](exposing-over-tls.md#verify-from-outside).
 
 ### Add Explorer and Cipherscan
 

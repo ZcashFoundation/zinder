@@ -35,6 +35,7 @@
 - [Deploy on one host](runbooks/deploying.md)
   - [Use a VM](runbooks/deploying-on-a-vm.md)
   - [Use a volume or Kubernetes](runbooks/deploying-single-volume.md)
+- [Migrate from lightwalletd](runbooks/migrating-from-lightwalletd.md)
 - [PostgreSQL and object storage](runbooks/shared-index.md)
 - [Initial sync](runbooks/initial-sync.md)
   - [Tune resources](runbooks/bulk-catchup-resource-tuning.md)
