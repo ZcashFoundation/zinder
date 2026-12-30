@@ -161,6 +161,12 @@ async fn get_transaction_for_an_unknown_txid_is_never_ok() -> eyre::Result<()> {
                 )
             })?;
             assert_eq!(status.code(), Code::NotFound, "txid {}", hex::encode(&txid));
+            assert!(
+                status.message().contains("Transaction not found"),
+                "txid {} status message: {:?}",
+                hex::encode(&txid),
+                status.message()
+            );
         }
     }
 

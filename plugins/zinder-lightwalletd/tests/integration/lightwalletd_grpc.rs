@@ -29,8 +29,8 @@ use zebra_chain::{
 };
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastDuplicate,
-    BroadcastInvalidEncoding, BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown,
-    ChainEpochId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
+    BroadcastUnknown, ChainEpochId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, Network, NetworkUpgradeActivations, RawTransactionBytes,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, StandardFee, SubtreeRootHash, SubtreeRootIndex,
@@ -5302,6 +5302,30 @@ async fn send_transaction_maps_invalid_encoding_to_minus_22() -> eyre::Result<()
 }
 
 #[tokio::test]
+async fn send_transaction_maps_queued_to_minus_25() -> eyre::Result<()> {
+    let message = "mempool transaction queued while node syncs";
+    let broadcaster = MockTransactionBroadcaster::returning(TransactionBroadcastOutcome::Queued(
+        BroadcastQueued {
+            message: message.to_owned(),
+        },
+    ));
+    let (adapter, _store_fixture) = broadcasting_acceptance_adapter(broadcaster).await?;
+
+    let response = adapter
+        .send_transaction(Request::new(lightwalletd::RawTransaction {
+            data: vec![0x01],
+            height: 0,
+        }))
+        .await?
+        .into_inner();
+
+    assert_eq!(response.error_code, -25);
+    assert_eq!(response.error_message, message);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_transaction_maps_duplicate_and_rejected_codes() -> eyre::Result<()> {
     let cases = [
         (
@@ -6801,6 +6825,10 @@ async fn get_transaction_returns_not_found_after_reorg_invalidates_transaction()
         .into_inner();
 
     assert_eq!(status.code(), Code::NotFound);
+    assert!(
+        status.message().contains("Transaction not found"),
+        "{status:?}"
+    );
     assert_eq!(
         replacement.hash,
         encode_internal_block_hash(replacement_block.hash).to_vec()

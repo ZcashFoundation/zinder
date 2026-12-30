@@ -4527,7 +4527,7 @@ impl CanonicalTransactionMiss {
     fn into_status(self) -> Status {
         match self {
             Self::NotInChain { .. } => {
-                Status::not_found("transaction is not in the canonical chain or the live mempool")
+                Status::not_found("Transaction not found in mempool or best chain")
             }
             Self::BelowHistoryFloor(history_floor) => history_floor,
         }

@@ -712,6 +712,10 @@ async fn a_lean_transaction_recovery_reports_a_body_timeout_after_finding_the_lo
 async fn a_lean_transaction_miss_recovered_at_the_writer_epoch_is_not_found() -> eyre::Result<()> {
     for status in recover_lean_transaction(false).await? {
         assert_eq!(status.code(), Code::NotFound, "{status:?}");
+        assert!(
+            status.message().contains("Transaction not found"),
+            "{status:?}"
+        );
     }
     Ok(())
 }
