@@ -214,10 +214,21 @@ Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, includin
 | You want to | Start here |
 | --- | --- |
 | Run a wallet server and its node on one computer | [Personal wallet server](#personal-node-compose) |
+| Move from Go `lightwalletd` on an existing node | [Migrate from lightwalletd](migrating-from-lightwalletd.md) |
 | Use an existing Zebra or Zakura node | [Testnet with Docker Compose](#quickstart-with-docker-compose) or [a Linux VM with systemd](deploying-on-a-vm.md) |
 | Run one container with a persistent disk | [Single-volume container](deploying-single-volume.md) or [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
 | Run on Linux or Apple Silicon without Docker | [Standalone binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
 | Serve lightwalletd or native wallet queries across hosts | [PostgreSQL and object storage](shared-index.md#choose-a-preset) |
+
+<a id="turnkey-and-cloud-deployments"></a>
+
+## Turnkey and cloud deployments
+
+Choose the deployment path that matches how you run nodes and scale readers:
+
+- **One-command Docker Compose.** Use [Personal wallet server](#personal-node-compose) (`deploy/personal/compose.yaml`) to launch Zebra and Zinder together with HTTP Basic authentication and Zebra’s indexer gRPC listener enabled (`0.0.0.0:8155` by default). To attach to an existing node, use `deploy/docker-compose.yml` with the `mainnet` or `testnet` Zebra Basic-auth profiles (or `zakura-mainnet` and `zakura-testnet` for Zakura cookie auth; control tokens are generated automatically in named volumes), and put [NGINX](exposing-over-tls.md#production-proxy-setup) (`deploy/lightwalletd.nginx.conf`) in front for TLS termination, rate limiting, and readiness gating.
+- **Kubernetes and GKE Autopilot (Helm).** Use the [`ZcashFoundation/zcash-stack`](https://github.com/ZcashFoundation/zcash-stack/tree/zf/charts/zcash-stack) Helm chart (requires the Zinder 1.0 chart update in [ZcashFoundation/zcash-stack#11](https://github.com/ZcashFoundation/zcash-stack/pull/11) on the `zf` branch; until it merges, use the [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) manifest for Zinder 1.0 images). It supports deploying `zebra` alone, `zinder` alone against an existing node, separate `zebra` and `zinder` StatefulSets with Zebra HTTP Basic authentication (or optional single-pod cookie pairing), CSI `VolumeSnapshot` backups, and stateless PostgreSQL readers. It also includes GKE Autopilot sizing profiles with Gateway API and cert-manager.
+- **Cloud fleet reference architecture.** For multi-region public serving without stateful reader disks, run one PostgreSQL writer uploading settled segments (`ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01`) to CDN-cached object storage, backed by regional stateless readers on Google Cloud Run behind an external load balancer (or on [Cloudflare Containers](../../deploy/cloudflare/README.md) for browser clients over gRPC-Web, because Cloudflare Container edge ingress forwards HTTP/1.1 rather than native HTTP/2 gRPC). Manage the infrastructure declaratively with OpenTofu and `mise`, using your own project IDs, hostnames, and secret stores.
 
 <a id="cloud-and-serverless-boundaries"></a>
 <a id="stateless-readers-on-postgresql"></a>

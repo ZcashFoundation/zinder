@@ -1,7 +1,7 @@
 # Deploying on a VM
 
 Deploy Zinder on a Linux VM with Docker Compose or [native systemd services](#run-the-release-binary-without-docker).
-Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports. If you don’t have a node yet, [start Zebra and Zinder together](deploying.md#start-zebra-and-zinder-together) instead.
+Read [Deploying Zinder](deploying.md) first for presets, host sizing, ports, and [turnkey and cloud deployments](deploying.md#turnkey-and-cloud-deployments). If you are replacing Go `lightwalletd`, follow [Migrate from lightwalletd](migrating-from-lightwalletd.md). If you don’t have a node yet, [start Zebra and Zinder together](deploying.md#start-zebra-and-zinder-together) instead.
 
 ## Before you start
 
@@ -38,8 +38,9 @@ On a new host, copy the matching pair of files to `/etc/zinder/`. Compose reads 
 
 | Node | Mainnet | Testnet | Regtest |
 | --- | --- | --- | --- |
-| Zebra | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | `deploy/profiles/regtest/` |
-| Zakura | `deploy/profiles/zakura-mainnet/` | `deploy/profiles/zakura-testnet/` | not provided |
+| Zebra (Basic auth) | `deploy/profiles/mainnet/` | `deploy/profiles/testnet/` | not provided |
+| Zebra (no auth, isolated Regtest) | not provided | not provided | `deploy/profiles/regtest/` |
+| Zakura (cookie auth) | `deploy/profiles/zakura-mainnet/` | `deploy/profiles/zakura-testnet/` | not provided |
 
 ```bash
 sudo install -d -o root -g root -m 0755 /etc/zinder
