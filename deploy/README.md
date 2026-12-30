@@ -85,15 +85,22 @@ optionally `DEPLOY_INDEX_ENV=/etc/zinder/index.env` for writer-only settings.
 Add `COMPOSE_PROFILES=observability` to `/etc/zinder/deploy.env` to include
 Prometheus and Grafana.
 
-## TLS reverse proxy
+## TLS and reverse proxy
 
-NGINX is the production and reference proxy for public wallet endpoints.
-The [single-reader configuration](lightwalletd.nginx.conf) terminates
-TLS, limits calls and streams per IP, checks private readiness, and exposes
-only listed wallet methods and `GET /status`. Follow [Exposing over TLS](../docs/runbooks/exposing-over-tls.md#production-proxy-setup)
-before enabling trust in forwarded client addresses.
+For single-host deployments, terminating TLS directly on Zinder is the default;
+see [Serve TLS directly](../docs/runbooks/exposing-over-tls.md#serve-tls-directly)
+and [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls).
 
-Zinder can also terminate TLS itself; see [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls). Responses are uncompressed unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
+Use the [single-reader NGINX configuration](lightwalletd.nginx.conf) for one
+fixed upstream when you need per-IP call and stream limits, a 20-method
+allowlist, and `HEAD /readyz` gating out of the box (exposing only listed
+wallet methods and `GET /status`). Use a multi-reader NGINX fleet, Envoy
+Gateway API, or a Cloud LB with
+[connection affinity](../docs/architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
+for horizontal multi-reader scaling. Follow
+[Exposing over TLS](../docs/runbooks/exposing-over-tls.md#production-proxy-setup)
+before enabling trust in forwarded client addresses. Responses are uncompressed
+unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
 
 ## Benchmark, Cloudflare, and test harnesses
 

@@ -1,5 +1,5 @@
 kind: added
-body: Added a migration runbook (`docs/runbooks/migrating-from-lightwalletd.md`) for moving from Go `lightwalletd` to Zinder on the same Zebra or Zakura node using Zebra HTTP Basic authentication (with cookie auth for Zakura), side-by-side verification, NGINX proxy cutover rules, and rollback steps, plus a turnkey and cloud deployment guide in `docs/runbooks/deploying.md` covering Docker Compose, the `ZcashFoundation/zcash-stack` Helm chart, and stateless PostgreSQL cloud readers.
+body: Added a migration runbook (`docs/runbooks/migrating-from-lightwalletd.md`) for moving from Go `lightwalletd` to Zinder on the same Zebra or Zakura node using Zebra HTTP Basic authentication (with cookie auth for Zakura), side-by-side verification, direct Zinder TLS and NGINX proxy cutover rules, and rollback steps, plus a turnkey and cloud deployment guide in `docs/runbooks/deploying.md` covering Docker Compose, the `ZcashFoundation/zcash-stack` Helm chart, and stateless PostgreSQL cloud readers.
 time: 2026-12-29T23:10:40Z
 custom:
     Bump: patch

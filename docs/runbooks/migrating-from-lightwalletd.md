@@ -2,7 +2,7 @@
 
 <!-- description: Move wallets from Go lightwalletd to Zinder on the same Zebra or Zakura node with side-by-side verification, proxy rules, and a clean rollback path. -->
 
-Use this guide to replace a Go `lightwalletd` server with Zinder while keeping your existing node running. You will sync Zinder side by side on separate ports, verify responses before moving wallet traffic, switch your reverse proxy, and keep `lightwalletd` available for rollback during a soak period.
+Use this guide to replace a Go `lightwalletd` server with Zinder while keeping your existing node running. You will sync Zinder side by side on separate ports, verify responses before moving wallet traffic, cut over your TLS endpoint (direct TLS on Zinder for a single host, or an edge proxy for scaled fleets), and keep `lightwalletd` available for rollback during a soak period.
 
 ## Choose a preset
 
@@ -26,7 +26,7 @@ Zinder is configured through CLI flags and `ZINDER_*` environment variables ([Co
 | `--http-bind-addr` | `ZINDER_OPS__LISTEN_ADDR` | Defaults to `127.0.0.1:9108` under `zinder serve`. Serves `/healthz`, `/readyz`, `/status`, and `/metrics`. |
 | `--data-dir` | `--data-dir` or `ZINDER_STORAGE__DATA_DIR` | Use a fresh directory for Zinder. Do not point Zinder at a `lightwalletd` data directory. |
 | `--zcash-conf-path`, RPC host/port/user/pass | `ZINDER_NODE__JSON_RPC_ADDR`, `ZINDER_NODE__AUTH__METHOD`, and auth fields | Use `basic` with `ZINDER_NODE__AUTH__USERNAME` and `ZINDER_NODE__AUTH__PASSWORD` for Zebra, or `cookie` with `ZINDER_NODE__AUTH__PATH` for Zakura. Add `ZINDER_NODE__INDEXER_GRPC_ADDR` to stream mempool updates. |
-| `--tls-cert`, `--tls-key` | `ZINDER_LIGHTWALLETD__TLS__CERT_PATH`, `ZINDER_LIGHTWALLETD__TLS__KEY_PATH` | Inline `*_PEM` variables are also supported. Alternatively, terminate TLS at [NGINX](exposing-over-tls.md#production-proxy-setup) using [`deploy/lightwalletd.nginx.conf`](../../deploy/lightwalletd.nginx.conf). |
+| `--tls-cert`, `--tls-key` | `ZINDER_LIGHTWALLETD__TLS__CERT_PATH`, `ZINDER_LIGHTWALLETD__TLS__KEY_PATH` | Default for single-host deployments ([Serve TLS directly](exposing-over-tls.md#serve-tls-directly)). Inline `*_PEM` variables are also supported. Use [NGINX](exposing-over-tls.md#production-proxy-setup) ([`deploy/lightwalletd.nginx.conf`](../../deploy/lightwalletd.nginx.conf)), Envoy Gateway API, or a Cloud LB (with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) for multiple readers) when you need horizontal multi-reader scaling, per-IP edge rate limiting, or method filtering. |
 | `--no-tls-very-insecure` | Omit TLS settings on loopback | Plaintext on a public or unspecified (`0.0.0.0` or `[::]`) address requires `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`. Private and loopback binds work without it. |
 | `--ping-very-insecure` | `ZINDER_LIGHTWALLETD__PING_VERY_INSECURE=true` | Disabled by default (`FAILED_PRECONDITION`). Enable only during load tests. |
 | `--darkside-very-insecure` | `zinder dev darkside` | Isolated test subcommand, separate from `zinder serve` and `zinder index`. |
@@ -67,9 +67,11 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
 
 Confirm that `chainName`, `consensusBranchId`, and `blockHeight` match your running `lightwalletd` and that `taddrSupport` is `true`. Then run a restore, receive, and send smoke test with each wallet release you support ([Which wallets an endpoint can serve](deploying.md#which-wallets-an-endpoint-can-serve)).
 
-## Apply proxy cutover rules
+## Apply TLS and proxy cutover rules
 
-Before shifting public wallet traffic, check these requirements on your edge proxy ([Exposing over TLS](exposing-over-tls.md)):
+On a single host, terminating TLS directly on Zinder is the default ([Serve TLS directly](exposing-over-tls.md#serve-tls-directly)).
+
+When you place NGINX (`deploy/lightwalletd.nginx.conf`), Envoy Gateway API, or a Cloud LB in front of Zinder for horizontal multi-reader scaling, per-IP edge rate limiting, or method filtering, check these requirements before shifting public wallet traffic ([Exposing over TLS](exposing-over-tls.md)):
 
 - **Per-connection HTTP/2 routing.** Route each wallet connection to one reader so multi-call comparisons do not see tips jump backwards across readers ([Service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)). Separate RPCs can still observe newer tips as blocks advance. In PostgreSQL fleets, pair this with stateless `READ ONLY` readers and cache only digest-verified immutable settled segments, never mutable SQL reads ([ADR-0004 decision 6](../adrs/0004-storage-and-deployment-topologies.md#decision)).
 - **HTTP/2 keepalive ping tolerance.** Configure the proxy to accept client pings every 15 seconds both while streams are open and while the connection is idle ([Allow client pings through the proxy](exposing-over-tls.md#allow-client-pings-through-the-proxy)).
@@ -79,8 +81,12 @@ Before shifting public wallet traffic, check these requirements on your edge pro
 
 ## Cut over and roll back
 
-1. Back up your working `lightwalletd` proxy configuration before editing it. Point your proxy's gRPC upstream to Zinder's compatibility port (`9067` or your chosen shadow port) and its readiness probe to Zinder's reader ops port (`9108` for `zinder serve` and Mainnet Compose, `19108` for Testnet Compose, or `9107` for standalone `zinder run lightwalletd` under native systemd), then run your proxy config test and reload.
+1. **Direct TLS (single host):** stop `lightwalletd` from claiming port `443` (or remap its port), leave `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=false`, and configure TLS for your runtime as in [Expose port 443 and mount certificates](exposing-over-tls.md#expose-port-443-and-mount-certificates): for Docker Compose, add an override file publishing `"443:9067"` on `zinder-index` (mapping external `:443` to container port `9067`, distinct from the loopback host shadow port `DEPLOY_COMPAT_HOST_PORT`), mounting your reader PEM files read-only on `zinder-serve` (from `/etc/zinder/lightwalletd-tls`), and setting `ZINDER_LIGHTWALLETD__TLS__CERT_PATH` and `ZINDER_LIGHTWALLETD__TLS__KEY_PATH` in `zinder-serve`'s `environment:` (or in your `DEPLOY_ZINDER_ENV` file; for `deploy/personal/compose.yaml`, put all three on `zinder`); for native systemd, set `ZINDER_LIGHTWALLETD__LISTEN_ADDR=0.0.0.0:<port>` and both TLS paths in `/etc/zinder/native/zinder.env`, restart and verify the unit, and block direct external access to `<port>` while allowing connections whose original destination port was `443` (for example nftables `ct original proto-dst 443`) before redirecting `:443` (or use a `CAP_NET_BIND_SERVICE` drop-in to bind `:443` directly). **Reverse proxy or load balancer:** back up your working `lightwalletd` proxy configuration before editing it, point your proxy's gRPC upstream to Zinder's compatibility port (`9067` or your chosen shadow port) and its readiness probe to Zinder's reader ops port (`9108` for `zinder serve` and Mainnet Compose, `19108` for Testnet Compose, or `9107` for standalone `zinder run lightwalletd` under native systemd), then run your proxy config test and reload.
 2. Run the external checks in [Verify from outside](exposing-over-tls.md#verify-from-outside) and watch `/readyz`, `zinder_readiness_served_epoch_age_seconds`, and error rates ([Metrics](../reference/metrics.md)).
-3. Keep `lightwalletd` running during a soak window so open wallet streams drain and rollback remains immediate.
-4. **To roll back:** if you enabled `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=true`, disable it first if the rollback proxy config omits header replacement. Then restore your complete pre-cutover `lightwalletd` proxy configuration (removing Zinder's `HEAD /readyz` gate and `/status` route, because Go `lightwalletd` exposes `/metrics` only and returns `404` on `/readyz`, which would turn every wallet call into `503`), validate, and reload. Zinder never writes to `lightwalletd`'s data directory or alters the node's chain state, so rollback does not require rebuilding either service.
+3. For a reverse-proxy cutover, keep `lightwalletd` running during a soak window so open wallet streams drain and rollback remains immediate. In a direct-TLS cutover, releasing port `443` from `lightwalletd` closes its open `:443` connections immediately, so plan a brief reconnection window.
+4. **To roll back:**
+   - **Direct TLS:** remove the `:443` Compose override mapping or firewall redirect (or stop Zinder's `:443` listener) so port `443` is free, restore `lightwalletd` on port `443`, and verify `GetLightdInfo`.
+   - **Reverse proxy:** if you enabled `ZINDER_LIGHTWALLETD__TRUST_PROXY_CLIENT_ADDRESS=true`, disable it first if the rollback proxy config omits header replacement. Then restore your complete pre-cutover `lightwalletd` proxy configuration (removing Zinder's `HEAD /readyz` gate and `/status` route, because Go `lightwalletd` exposes `/metrics` only and returns `404` on `/readyz`, which would turn every wallet call into `503`), validate, and reload.
+
+   Zinder never writes to `lightwalletd`'s data directory or alters the node's chain state, so rollback does not require rebuilding either service.
 5. Once the soak window passes, stop `lightwalletd` and remove its unused proxy upstream.

@@ -226,8 +226,8 @@ Set `ZINDER_LIGHTWALLETD__CORS_ORIGINS` to the wallet’s exact origin, includin
 
 Choose the deployment path that matches how you run nodes and scale readers:
 
-- **One-command Docker Compose.** Use [Personal wallet server](#personal-node-compose) (`deploy/personal/compose.yaml`) to launch Zebra and Zinder together with HTTP Basic authentication and Zebra’s indexer gRPC listener enabled (`0.0.0.0:8155` by default). To attach to an existing node, use `deploy/docker-compose.yml` with the `mainnet` or `testnet` Zebra Basic-auth profiles (or `zakura-mainnet` and `zakura-testnet` for Zakura cookie auth; control tokens are generated automatically in named volumes), and put [NGINX](exposing-over-tls.md#production-proxy-setup) (`deploy/lightwalletd.nginx.conf`) in front for TLS termination, rate limiting, and readiness gating.
-- **Kubernetes and GKE Autopilot (Helm).** Use the [`ZcashFoundation/zcash-stack`](https://github.com/ZcashFoundation/zcash-stack/tree/zf/charts/zcash-stack) Helm chart (requires the Zinder 1.0 chart update in [ZcashFoundation/zcash-stack#11](https://github.com/ZcashFoundation/zcash-stack/pull/11) on the `zf` branch; until it merges, use the [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) manifest for Zinder 1.0 images). It supports deploying `zebra` alone, `zinder` alone against an existing node, separate `zebra` and `zinder` StatefulSets with Zebra HTTP Basic authentication (or optional single-pod cookie pairing), CSI `VolumeSnapshot` backups, and stateless PostgreSQL readers. It also includes GKE Autopilot sizing profiles with Gateway API and cert-manager.
+- **One-command Docker Compose.** Use [Personal wallet server](#personal-node-compose) (`deploy/personal/compose.yaml`) to launch Zebra and Zinder together with HTTP Basic authentication and Zebra’s indexer gRPC listener enabled (`0.0.0.0:8155` by default). To attach to an existing node, use `deploy/docker-compose.yml` with the `mainnet` or `testnet` Zebra Basic-auth profiles (or `zakura-mainnet` and `zakura-testnet` for Zakura cookie auth; control tokens are generated automatically in named volumes). On a single host, terminate TLS directly on Zinder with a Compose override publishing `443:9067`, mounting your PEM files, and setting `ZINDER_LIGHTWALLETD__TLS__*` ([Serve TLS directly](exposing-over-tls.md#serve-tls-directly)). Add [NGINX](exposing-over-tls.md#production-proxy-setup) (`deploy/lightwalletd.nginx.conf`), Envoy Gateway API, or a Cloud LB (with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) for multiple readers) when you need horizontal multi-reader scaling, per-IP edge rate limiting, or method filtering.
+- **Kubernetes and GKE Autopilot (Helm).** Use the [`ZcashFoundation/zcash-stack`](https://github.com/ZcashFoundation/zcash-stack/tree/zf/charts/zcash-stack) Helm chart (requires the Zinder 1.0 chart update in [ZcashFoundation/zcash-stack#11](https://github.com/ZcashFoundation/zcash-stack/pull/11) on the `zf` branch; until it merges, use the [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) manifest for Zinder 1.0 images). It supports deploying `zebra` alone, `zinder` alone against an existing node, separate `zebra` and `zinder` StatefulSets with Zebra HTTP Basic authentication, CSI `VolumeSnapshot` backups, and stateless PostgreSQL readers. It also includes GKE Autopilot sizing profiles with Gateway API and cert-manager.
 - **Cloud fleet reference architecture.** For multi-region public serving without stateful reader disks, run one PostgreSQL writer uploading settled segments (`ZSHRNG01`, `ZSTSUP01`, and optional `ZSBLKB01`) to CDN-cached object storage, backed by regional stateless readers on Google Cloud Run behind an external load balancer (or on [Cloudflare Containers](../../deploy/cloudflare/README.md) for browser clients over gRPC-Web, because Cloudflare Container edge ingress forwards HTTP/1.1 rather than native HTTP/2 gRPC). Manage the infrastructure declaratively with OpenTofu and `mise`, using your own project IDs, hostnames, and secret stores.
 
 <a id="cloud-and-serverless-boundaries"></a>
@@ -264,7 +264,7 @@ In a split deployment, allow 14 to 24 GiB for `zinder-index` during construction
 
 ### Public high-concurrency Mainnet endpoint
 
-Start with 8 to 16 vCPUs and at least 64 GiB of RAM. Raise `DEPLOY_SERVE_MEMORY_LIMIT` above 32 GiB for busy endpoints. Set request and connection limits at the [TLS proxy](exposing-over-tls.md) and check [block-range admission](../reference/configuration.md#wallet-block-range-admission).
+Start with 8 to 16 vCPUs and at least 64 GiB of RAM. Raise `DEPLOY_SERVE_MEMORY_LIMIT` above 32 GiB for busy endpoints. Zinder has no built-in per-IP request-rate or new-connection limit, so place an [edge proxy](exposing-over-tls.md#production-proxy-setup) in front (with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) for multiple readers) when you need per-IP limits or horizontal multi-reader scaling, and check [block-range admission](../reference/configuration.md#wallet-block-range-admission).
 
 <details>
 <summary>Memory pressure and mempool traffic</summary>
@@ -470,11 +470,7 @@ upgrades (see [Deploying on a VM](deploying-on-a-vm.md)).
 
 ## Before you expose it
 
-Configure [built-in PEM TLS](../reference/configuration.md#public-grpc-tls)
-or terminate TLS at your proxy before exposing a public gRPC listener. Use an
-edge proxy for Cipherscan REST and per-client authentication, rate limits, and
-connection limits. Keep operational, control, and observability ports private.
-[Exposing over TLS](exposing-over-tls.md) and [Security boundary](../architecture/service-operations.md#security-boundary).
+For single-host deployments, configure [built-in PEM TLS](exposing-over-tls.md#serve-tls-directly) on Zinder. Put an edge proxy ([NGINX](exposing-over-tls.md#production-proxy-setup), Envoy Gateway API, or a Cloud LB, with [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) for multiple readers) in front when you need horizontal multi-reader scaling, per-IP edge rate limiting, method filtering, per-client authentication, or Cipherscan REST. Keep operational, control, and observability ports private. [Exposing over TLS](exposing-over-tls.md) and [Security boundary](../architecture/service-operations.md#security-boundary).
 
 ## What happens next
 
