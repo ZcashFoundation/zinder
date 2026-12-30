@@ -38,7 +38,7 @@ run "default_zebra_zinder_single_pod" {
   }
 
   assert {
-    condition     = yamldecode(helm_release.zcash_stack.values[0]).zebra.image.hash == "1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad" && yamldecode(helm_release.zcash_stack.values[0]).zinder.image.hash == "6d9134b0cdb79b30cdb93710377a981c6cbb4a1b05613b8f5f1493d43f1735e2"
+    condition     = yamldecode(helm_release.zcash_stack.values[0]).zebra.image.hash == "1b8419d93d1457eb21696d58d615ac1113ecab26c10208ce1768530408b609ad" && yamldecode(helm_release.zcash_stack.values[0]).zinder.image.hash == "168b4a1f89d1671c8b498969611aca32befb76e25e5ffe47949d3e19200c7b67"
     error_message = "Images must pass separate 64-hex hash fields without sha256: prefix"
   }
 

@@ -1,0 +1,7 @@
+kind: changed
+body: Updated the default Zinder image pins in `deploy/tofu/gcp-vm/` and `deploy/tofu/gke-autopilot/` from `v1.0.0-beta.3` to the published immutable `v1.0.0-beta.4` multi-platform index (`sha256:168b4a1f89d1671c8b498969611aca32befb76e25e5ffe47949d3e19200c7b67`). Existing `v1.0.0-beta.2` and `v1.0.0-beta.3` indexes remain compatible without a rebuild.
+time: 2026-12-30T19:14:54Z
+custom:
+    Bump: patch
+    PR: "1607"
+    Upgrade: compatible

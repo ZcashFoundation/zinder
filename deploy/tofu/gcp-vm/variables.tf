@@ -95,7 +95,7 @@ variable "zebra_image" {
 
 variable "zinder_image" {
   type        = string
-  default     = "ghcr.io/zcashfoundation/zinder:v1.0.0-beta.3@sha256:6d9134b0cdb79b30cdb93710377a981c6cbb4a1b05613b8f5f1493d43f1735e2"
+  default     = "ghcr.io/zcashfoundation/zinder:v1.0.0-beta.4@sha256:168b4a1f89d1671c8b498969611aca32befb76e25e5ffe47949d3e19200c7b67"
   description = "Digest-pinned Zinder container image."
 
   validation {
