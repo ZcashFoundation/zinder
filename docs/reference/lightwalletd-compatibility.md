@@ -24,6 +24,16 @@ A named wallet is supported once it passes end-to-end certification against a re
 
 </details>
 
+### Check an endpoint with `zinder compat check`
+
+Run `zinder compat check` for read-only `CompactTxStreamer` checks against a candidate endpoint and an optional reference endpoint. It never calls `SendTransaction` or `Ping`.
+
+- `--candidate <URL>` selects the candidate `http://` or `https://` origin. Plaintext `http://` is restricted to loopback hosts unless `--allow-plaintext-non-loopback` is set, and URLs with userinfo credentials, queries, fragments, or paths are rejected.
+- `--reference <URL>` enables side-by-side comparison at `min(candidate.blockHeight, reference.blockHeight)`, comparing `GetLightdInfo`, compact block windows (ignoring `CompactTx.fee` differences), and `GetTreeState` (`hash`, `saplingTree`, `orchardTree`, and `ironwoodTree`).
+- `--network <mainnet|testnet|regtest>` validates `chainName`, accepting `"test"` or `"regtest"` on `regtest`.
+- `--ca-cert <PATH>` supplies a PEM CA certificate for `https://` endpoints, `--timeout-ms <MS>` sets the connect and per-call timeout (default `10000`), and `--json` prints one JSON report.
+- The six checks verify `lightd_info`, `latest_block`, `block_and_range` (including empty `GetBlock(0)` returning `INVALID_ARGUMENT`), `range_error_contracts` (`pool=0` returning `INVALID_ARGUMENT` and future heights returning `OUT_OF_RANGE`), `tree_state` (including pre-Sapling `INVALID_ARGUMENT` when activation is above height 1), and `unknown_transaction` (`NOT_FOUND` with wallet-compatible message text). Exit status is `0` when every check passes, `1` when any check or runtime validation fails, and `2` on CLI argument syntax errors.
+
 <a id="wallet-kits-that-cannot-follow-nu7"></a>
 
 ### If a wallet disconnects after a network upgrade

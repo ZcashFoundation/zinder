@@ -1,0 +1,7 @@
+kind: added
+body: 'Added `zinder compat check`, a read-only `CompactTxStreamer` verifier for a candidate endpoint and an optional reference endpoint. It checks `GetLightdInfo`, `GetLatestBlock`, `GetBlock` and default `GetBlockRange` windows (ignoring `CompactTx.fee` differences when comparing two servers), negative range bounds, `GetTreeState` (including `saplingTree`, `orchardTree`, `ironwoodTree`, and pre-Sapling `INVALID_ARGUMENT`), and wallet-compatible `GetTransaction` `NOT_FOUND` text without calling `SendTransaction` or `Ping`. Use `--json` for sanitized machine-readable output.'
+time: 2026-12-29T23:28:58Z
+custom:
+    Bump: minor
+    PR: "1603"
+    Upgrade: compatible
