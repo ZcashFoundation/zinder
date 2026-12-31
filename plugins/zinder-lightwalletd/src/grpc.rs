@@ -28,7 +28,7 @@ use tonic::{Request, Response, Status, codec::CompressionEncoding};
 use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
-    BlockHeight, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
+    BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastUnknown,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, CompactTransaction,
     MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction, Network, NetworkUpgradeActivations,
@@ -60,15 +60,16 @@ use zinder_runtime::{
 };
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
 use zinder_store::{
-    ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
-    RawBlobRetention,
+    ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, HeightOrder,
+    MempoolEvent, RawBlobRetention,
 };
 
 use crate::block_methods::{
     BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
     EncodedChunkReadOutcome, LineageDisposition, RequestedBlock, SettledCacheLineage, TipCapture,
-    UnaryCompactBlock, requested_block, view_reaches,
+    UnaryCompactBlock, requested_block,
 };
+use crate::block_range::chunk_through_tip;
 use crate::compact_block_messages::CompactBlockShape;
 use crate::mempool::{
     MempoolExclusions, MempoolSnapshotPage, MempoolSurfaceError, MempoolTransactionLookup,
@@ -702,6 +703,253 @@ impl WalletView {
     }
 }
 
+/// Returns the part of an ascending `range` that `chain_epoch` serves when its
+/// visible tip cuts the range short.
+///
+/// A read that found the tip below the range retries with this range. Returns
+/// `None` when the epoch serves none of the range or all of it, and the read
+/// stands.
+fn range_cut_at_tip(
+    chain_epoch: &ChainEpoch,
+    range: BlockHeightRange,
+    order: HeightOrder,
+) -> Option<BlockHeightRange> {
+    chunk_through_tip(chain_epoch.visible_tip_height, range, order)
+        .filter(|served| *served != range)
+}
+
+/// Returns the tip an ascending range was cut to, which is its last height.
+const fn clamp_tip(range: BlockHeightRange) -> BlockHeight {
+    range.end
+}
+
+/// Most reads one chunk makes while publications keep changing the tip it is
+/// cut to, after which the read fails as retryable.
+const MAX_TIP_CLAMP_ATTEMPTS: usize = 8;
+
+/// The status of a chunk read that publications kept changing the tip under.
+fn tip_churn_status() -> Status {
+    Status::unavailable("served chain tip changed repeatedly while reading block range")
+}
+
+/// What a current read learned about the visible tip.
+enum TipSighting {
+    /// The epoch's visible tip is below the range the read was offered.
+    BelowRange(ChainEpoch),
+    /// The read ran at this epoch.
+    ReadAt(ChainEpoch),
+    /// The read failed or has nothing to say about the tip.
+    Neither,
+}
+
+/// Reads `range` at the epoch current when each attempt runs and keeps the
+/// answer only when its offered heights are exactly the heights it checked.
+///
+/// An ascending range that reaches above the tip an epoch reports is read
+/// again up to that tip, as many times as publications keep lowering it. A
+/// clamped answer is kept only when it ran at the epoch whose tip cut it.
+/// Otherwise a publication moved the tip between the two reads, so the range
+/// is offered whole again and heights above the clamp are never counted as
+/// checked. Every attempt is judged the same way, and an answer that is
+/// discarded is dropped before its replacement is read, so a stream never
+/// holds more than the chunk it sends and the chunk it reads. A cancelled
+/// read starts no further attempt. Returns `None` when
+/// [`MAX_TIP_CLAMP_ATTEMPTS`] attempts all needed another.
+async fn read_with_tip_clamp<Output, Read, ReadFuture>(
+    (range, order): (BlockHeightRange, HeightOrder),
+    cancel: &AtomicBool,
+    read: Read,
+    sighting: impl Fn(&Output) -> TipSighting,
+) -> Option<Output>
+where
+    Read: Fn(BlockHeightRange) -> ReadFuture,
+    ReadFuture: Future<Output = Output>,
+{
+    let mut attempt = range;
+    let mut output = read(attempt).await;
+    for attempt_number in 1..=MAX_TIP_CLAMP_ATTEMPTS {
+        let next = match sighting(&output) {
+            TipSighting::BelowRange(chain_epoch) => {
+                match range_cut_at_tip(&chain_epoch, attempt, order) {
+                    Some(cut) => cut,
+                    None => return Some(output),
+                }
+            }
+            TipSighting::ReadAt(chain_epoch)
+                if attempt != range && chain_epoch.visible_tip_height != clamp_tip(attempt) =>
+            {
+                range
+            }
+            TipSighting::ReadAt(_) | TipSighting::Neither => return Some(output),
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Some(output);
+        }
+        if attempt_number == MAX_TIP_CLAMP_ATTEMPTS {
+            return None;
+        }
+        drop(output);
+        attempt = next;
+        output = read(attempt).await;
+    }
+    None
+}
+
+async fn read_encoded_chunk_with_tip_clamp<Query: WalletQueryApi>(
+    query: &Query,
+    request: EncodedCompactBlockRangeRequest,
+    cancel: &Arc<AtomicBool>,
+) -> Option<Result<Option<EncodedCompactBlockRangeRead>, QueryError>> {
+    read_with_tip_clamp(
+        (request.range, request.order),
+        cancel,
+        |range| {
+            query.encoded_compact_block_range_up_to(
+                EncodedCompactBlockRangeRequest { range, ..request },
+                None,
+                Some(Arc::clone(cancel)),
+            )
+        },
+        |outcome| match outcome {
+            Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange { chain_epoch })) => {
+                TipSighting::BelowRange(*chain_epoch)
+            }
+            Ok(Some(EncodedCompactBlockRangeRead::Read { chain_epoch, .. })) => {
+                TipSighting::ReadAt(*chain_epoch)
+            }
+            Ok(None) | Err(_) => TipSighting::Neither,
+        },
+    )
+    .await
+}
+
+async fn read_current_compact_block_chunk_with_tip_clamp<Query: WalletQueryApi>(
+    query: &Query,
+    (chunk, order, max_bytes): (BlockHeightRange, HeightOrder, usize),
+    cancel: &AtomicBool,
+) -> Option<Result<CompactBlockRangeRead, QueryError>> {
+    read_with_tip_clamp(
+        (chunk, order),
+        cancel,
+        |range| query.current_compact_blocks_in_range_up_to(range, order, max_bytes),
+        |outcome| match outcome {
+            Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch }) => {
+                TipSighting::BelowRange(*chain_epoch)
+            }
+            Ok(CompactBlockRangeRead::Read(range)) => TipSighting::ReadAt(range.chain_epoch),
+            Err(_) => TipSighting::Neither,
+        },
+    )
+    .await
+}
+
+/// Returns whether a cached read at `read_tip` answers exactly what was offered.
+///
+/// The range was never cut, or it was cut to the tip the read ran at, so no
+/// height above the cut can be counted as checked.
+const fn cached_read_is_exact(
+    read_tip: BlockHeight,
+    clamped_end: BlockHeight,
+    offered_end: BlockHeight,
+) -> bool {
+    read_tip.value() >= clamped_end.value()
+        && (clamped_end.value() == offered_end.value() || read_tip.value() == clamped_end.value())
+}
+
+fn cancelled_status() -> Status {
+    Status::cancelled("block-range stream cancelled")
+}
+
+/// Maps the answer of an encoded chunk read to the outcome the stream records.
+fn encoded_chunk_outcome(
+    outcome: Result<Option<EncodedCompactBlockRangeRead>, QueryError>,
+    fallback_view: ChunkView<WalletView>,
+    cancel: &AtomicBool,
+    read_duration: Duration,
+) -> EncodedChunkReadOutcome<WalletView> {
+    let cancelled = cancel.load(Ordering::Acquire);
+    match outcome {
+        Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange { chain_epoch })) => {
+            if cancelled {
+                return EncodedChunkReadOutcome::Failed {
+                    read_duration: Some(read_duration),
+                    failure: ChunkReadFailure::Failed(cancelled_status()),
+                };
+            }
+            EncodedChunkReadOutcome::Failed {
+                read_duration: None,
+                failure: ChunkReadFailure::TipBelowChunk(chain_epoch),
+            }
+        }
+        Ok(Some(EncodedCompactBlockRangeRead::Read {
+            chain_epoch: read_at,
+            range,
+        })) => {
+            if cancelled {
+                EncodedChunkReadOutcome::Failed {
+                    read_duration: Some(read_duration),
+                    failure: ChunkReadFailure::Failed(cancelled_status()),
+                }
+            } else {
+                EncodedChunkReadOutcome::Direct {
+                    read_at,
+                    range,
+                    read_duration,
+                }
+            }
+        }
+        Ok(None) => EncodedChunkReadOutcome::Fallback(fallback_view),
+        Err(error) => {
+            let status = if matches!(
+                error,
+                QueryError::CanonicalStore(StorageReadError::Cancelled)
+            ) {
+                cancelled_status()
+            } else {
+                captured_read_status(&error)
+            };
+            EncodedChunkReadOutcome::Failed {
+                read_duration: Some(read_duration),
+                failure: ChunkReadFailure::Failed(status),
+            }
+        }
+    }
+}
+
+/// Reads the compact blocks of one later or first chunk at `view`, or says
+/// why no read ran because the view's tip is below the chunk.
+async fn read_compact_blocks_at_view<Query: WalletQueryApi>(
+    query: &Query,
+    view: ChunkView<WalletView>,
+    (chunk, order, max_bytes): (BlockHeightRange, HeightOrder, usize),
+    cancel: &AtomicBool,
+) -> Result<Option<Result<CompactBlockRangeRead, QueryError>>, ChainEpoch> {
+    match view {
+        // A captured view holds its epoch until the read ends.
+        ChunkView::Captured(view) => {
+            let Some(chunk) = chunk_through_tip(view.visible_tip_height, chunk, order) else {
+                return Err(view.chain_epoch);
+            };
+            Ok(Some(
+                query
+                    .compact_blocks_in_range_up_to(chunk, order, max_bytes, Some(view.id))
+                    .await
+                    .map(CompactBlockRangeRead::Read),
+            ))
+        }
+        // A current read checks its reach at the epoch it reads, which the
+        // query names in its answer, so a tip lowered under the read ends the
+        // chunk as below the tip rather than as missing rows. An ascending
+        // chunk that reaches above that tip is read again up to it.
+        ChunkView::Current => Ok(read_current_compact_block_chunk_with_tip_clamp(
+            query,
+            (chunk, order, max_bytes),
+            cancel,
+        )
+        .await),
+    }
+}
+
 impl std::ops::Deref for WalletView {
     type Target = ChainEpoch;
 
@@ -837,6 +1085,17 @@ where
         request: EncodedCompactBlockRangeRequest,
     ) -> Option<EncodedChunkReadOutcome<Self::View>> {
         let at_epoch_id = view.map(|view| view.id);
+        let offered_end = request.range.end;
+        let visible_tip = view
+            .map(|view| view.visible_tip_height)
+            .or_else(|| self.current_visible_tip_height());
+        let request = match visible_tip {
+            Some(visible_tip) => EncodedCompactBlockRangeRequest {
+                range: chunk_through_tip(visible_tip, request.range, request.order)?,
+                ..request
+            },
+            None => request,
+        };
         let started_at = Instant::now();
         let outcome = self.try_read_cached_encoded_compact_block_range(request, at_epoch_id)?;
         let read_duration = started_at.elapsed();
@@ -844,11 +1103,18 @@ where
             EncodedCompactBlockRangeRead::Read {
                 chain_epoch: read_at,
                 range,
-            } if view_reaches(&read_at, request.range) => Some(EncodedChunkReadOutcome::Direct {
-                read_at,
-                range,
-                read_duration,
-            }),
+            } if cached_read_is_exact(
+                read_at.visible_tip_height,
+                request.range.end,
+                offered_end,
+            ) =>
+            {
+                Some(EncodedChunkReadOutcome::Direct {
+                    read_at,
+                    range,
+                    read_duration,
+                })
+            }
             EncodedCompactBlockRangeRead::Read { .. }
             | EncodedCompactBlockRangeRead::TipBelowRange { .. } => None,
         }
@@ -873,57 +1139,39 @@ where
         // at the epoch it reads, which the query names in its answer, so a
         // tip lowered under the read ends the chunk as below the tip rather
         // than as missing rows.
-        let (at_epoch_id, fallback_view) = match view {
-            ChunkView::Captured(view) => (Some(view.id), ChunkView::Captured(view)),
-            ChunkView::Current => (None, ChunkView::Current),
+        let (at_epoch_id, fallback_view, request) = match view {
+            ChunkView::Captured(view) => {
+                let Some(range) =
+                    chunk_through_tip(view.visible_tip_height, request.range, request.order)
+                else {
+                    return EncodedChunkReadOutcome::Failed {
+                        read_duration: None,
+                        failure: ChunkReadFailure::TipBelowChunk(view.chain_epoch),
+                    };
+                };
+                (
+                    Some(view.id),
+                    ChunkView::Captured(view),
+                    EncodedCompactBlockRangeRequest { range, ..request },
+                )
+            }
+            ChunkView::Current => (None, ChunkView::Current, request),
         };
         let started_at = Instant::now();
-        let outcome = self
-            .encoded_compact_block_range_up_to(request, at_epoch_id, Some(Arc::clone(&cancel)))
-            .await;
-        let read_duration = started_at.elapsed();
-        match outcome {
-            Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange { chain_epoch })) => {
-                EncodedChunkReadOutcome::Failed {
-                    read_duration: None,
-                    failure: ChunkReadFailure::TipBelowChunk(chain_epoch),
-                }
-            }
-            Ok(Some(EncodedCompactBlockRangeRead::Read {
-                chain_epoch: read_at,
-                range,
-            })) => {
-                if cancel.load(Ordering::Acquire) {
-                    EncodedChunkReadOutcome::Failed {
-                        read_duration: Some(read_duration),
-                        failure: ChunkReadFailure::Failed(Status::cancelled(
-                            "block-range stream cancelled",
-                        )),
-                    }
-                } else {
-                    EncodedChunkReadOutcome::Direct {
-                        read_at,
-                        range,
-                        read_duration,
-                    }
-                }
-            }
-            Ok(None) => EncodedChunkReadOutcome::Fallback(fallback_view),
-            Err(error) => {
-                let status = if matches!(
-                    error,
-                    QueryError::CanonicalStore(StorageReadError::Cancelled)
-                ) {
-                    Status::cancelled("block-range stream cancelled")
-                } else {
-                    captured_read_status(&error)
-                };
-                EncodedChunkReadOutcome::Failed {
-                    read_duration: Some(read_duration),
-                    failure: ChunkReadFailure::Failed(status),
-                }
-            }
-        }
+        let outcome = if at_epoch_id.is_some() {
+            self.encoded_compact_block_range_up_to(request, at_epoch_id, Some(Arc::clone(&cancel)))
+                .await
+        } else if let Some(outcome) =
+            read_encoded_chunk_with_tip_clamp(self, request, &cancel).await
+        {
+            outcome
+        } else {
+            return EncodedChunkReadOutcome::Failed {
+                read_duration: Some(started_at.elapsed()),
+                failure: ChunkReadFailure::Failed(tip_churn_status()),
+            };
+        };
+        encoded_chunk_outcome(outcome, fallback_view, &cancel, started_at.elapsed())
     }
 
     async fn read_compact_block_chunk<Output, Convert>(
@@ -941,23 +1189,23 @@ where
             )));
         }
         let started_at = Instant::now();
-        let compact_block_range = match read.view {
-            // A captured view holds its epoch until the read ends.
-            ChunkView::Captured(view) => self
-                .compact_blocks_in_range_up_to(
-                    read.chunk,
-                    read.order,
-                    read.max_bytes,
-                    Some(view.id),
-                )
-                .await
-                .map(CompactBlockRangeRead::Read),
-            // A current read checks its reach at the epoch it reads, which
-            // the query names in its answer, so a tip lowered under the read
-            // ends the chunk as below the tip rather than as missing rows.
-            ChunkView::Current => {
-                self.current_compact_blocks_in_range_up_to(read.chunk, read.order, read.max_bytes)
-                    .await
+        let compact_block_range = match read_compact_blocks_at_view(
+            self,
+            read.view,
+            (read.chunk, read.order, read.max_bytes),
+            &read.cancel,
+        )
+        .await
+        {
+            Ok(Some(compact_block_range)) => compact_block_range,
+            Ok(None) => {
+                return ChunkReadOutcome {
+                    read_duration: Some(started_at.elapsed()),
+                    converted: Err(ChunkReadFailure::Failed(tip_churn_status())),
+                };
+            }
+            Err(chain_epoch) => {
+                return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(chain_epoch));
             }
         };
         // The read stage ends when the query returns, so it leaves out the
@@ -966,6 +1214,11 @@ where
         let compact_block_range = match compact_block_range {
             Ok(CompactBlockRangeRead::Read(compact_block_range)) => compact_block_range,
             Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch }) => {
+                if read.cancel.load(Ordering::Acquire) {
+                    return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
+                        "block-range stream cancelled",
+                    )));
+                }
                 return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(chain_epoch));
             }
             Err(error) => {
@@ -2179,7 +2432,11 @@ where
         &self,
         request: Request<lightwalletd::RawTransaction>,
     ) -> Result<Response<lightwalletd::SendResponse>, Status> {
-        let raw_transaction = RawTransactionBytes::new(request.into_inner().data);
+        let payload = request.into_inner().data;
+        if payload.is_empty() {
+            return Err(Status::invalid_argument("bad transaction data"));
+        }
+        let raw_transaction = RawTransactionBytes::new(payload);
         let broadcast_outcome = self
             .query_api
             .broadcast_transaction(raw_transaction)
@@ -6129,5 +6386,172 @@ mod tests {
         assert!(CompactBlockReads::is_postgres(&pg));
         assert!(!CompactBlockReads::is_postgres(&local));
         Ok(())
+    }
+
+    fn epoch_with_tip(visible_tip: u32) -> ChainEpoch {
+        ChainEpoch {
+            id: ChainEpochId::new(1),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(visible_tip),
+            visible_tip_hash: zinder_core::BlockHash::from_bytes([1; 32]),
+            settled_tip_height: BlockHeight::new(visible_tip),
+            settled_tip_hash: zinder_core::BlockHash::from_bytes([1; 32]),
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(0),
+        }
+    }
+
+    struct DropProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A clamped answer that is discarded is dropped before the read that
+    /// replaces it starts, so a stream holds at most two chunks.
+    #[tokio::test]
+    async fn a_discarded_clamped_answer_is_dropped_before_its_replacement_is_read() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped_at_each_read = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cancel = AtomicBool::new(false);
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1_001), BlockHeight::new(1_600));
+        let read = |_range: BlockHeightRange| {
+            let dropped = Arc::clone(&dropped);
+            let dropped_at_each_read = Arc::clone(&dropped_at_each_read);
+            async move {
+                dropped_at_each_read
+                    .lock()
+                    .push(dropped.load(Ordering::SeqCst));
+                (
+                    DropProbe(Arc::clone(&dropped)),
+                    dropped_at_each_read.lock().len(),
+                )
+            }
+        };
+        let output = read_with_tip_clamp(
+            (range, HeightOrder::Ascending),
+            &cancel,
+            read,
+            |(_probe, reads): &(DropProbe, usize)| {
+                if *reads == 1 {
+                    TipSighting::BelowRange(epoch_with_tip(1_400))
+                } else {
+                    TipSighting::ReadAt(epoch_with_tip(1_400))
+                }
+            },
+        )
+        .await;
+        assert!(output.is_some());
+        assert_eq!(*dropped_at_each_read.lock(), vec![0, 1]);
+    }
+
+    /// A retry budget that never resolves returns no answer, and an answer
+    /// that cancellation interrupts is returned for the caller to map.
+    #[tokio::test]
+    async fn clamped_reads_report_exhaustion_and_stop_when_cancelled() {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1_001), BlockHeight::new(1_600));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lowering = |attempts: Arc<std::sync::atomic::AtomicUsize>| {
+            move |_range: BlockHeightRange| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    u32::try_from(attempts.fetch_add(1, Ordering::SeqCst))
+                        .map_or(1_001, |count| 1_590 - count)
+                }
+            }
+        };
+        let below = |tip: &u32| TipSighting::BelowRange(epoch_with_tip(*tip));
+        let exhausted = read_with_tip_clamp(
+            (range, HeightOrder::Ascending),
+            &AtomicBool::new(false),
+            lowering(Arc::clone(&attempts)),
+            below,
+        )
+        .await;
+        assert!(exhausted.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), MAX_TIP_CLAMP_ATTEMPTS);
+
+        let cancelled_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled = read_with_tip_clamp(
+            (range, HeightOrder::Ascending),
+            &AtomicBool::new(true),
+            lowering(Arc::clone(&cancelled_attempts)),
+            below,
+        )
+        .await;
+        assert_eq!(cancelled, Some(1_590));
+        assert_eq!(cancelled_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn encoded_chunk_outcomes_map_cancellation_before_a_tip_below_the_chunk() {
+        let below = || {
+            Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
+                chain_epoch: epoch_with_tip(1_000),
+            }))
+        };
+        let live = AtomicBool::new(false);
+        let outcome = encoded_chunk_outcome(below(), ChunkView::Current, &live, Duration::ZERO);
+        assert!(matches!(
+            outcome,
+            EncodedChunkReadOutcome::Failed {
+                failure: ChunkReadFailure::TipBelowChunk(_),
+                ..
+            }
+        ));
+        let cancelled = AtomicBool::new(true);
+        let outcome =
+            encoded_chunk_outcome(below(), ChunkView::Current, &cancelled, Duration::ZERO);
+        assert!(matches!(
+            outcome,
+            EncodedChunkReadOutcome::Failed {
+                failure: ChunkReadFailure::Failed(ref status),
+                ..
+            } if status.code() == tonic::Code::Cancelled
+        ));
+        let outcome = encoded_chunk_outcome(
+            Err(QueryError::CanonicalStore(StorageReadError::Cancelled)),
+            ChunkView::Current,
+            &live,
+            Duration::ZERO,
+        );
+        assert!(matches!(
+            outcome,
+            EncodedChunkReadOutcome::Failed {
+                failure: ChunkReadFailure::Failed(ref status),
+                ..
+            } if status.code() == tonic::Code::Cancelled
+        ));
+    }
+
+    #[test]
+    fn a_cached_read_is_exact_only_for_the_tip_it_cut_to_or_an_uncut_range() {
+        let height = BlockHeight::new;
+        // Uncut range: any read tip at or above its end is exact.
+        assert!(cached_read_is_exact(
+            height(1_500),
+            height(1_400),
+            height(1_400)
+        ));
+        // Cut range: the read must have run at the tip that cut it.
+        assert!(cached_read_is_exact(
+            height(1_400),
+            height(1_400),
+            height(1_600)
+        ));
+        assert!(!cached_read_is_exact(
+            height(1_450),
+            height(1_400),
+            height(1_600)
+        ));
+        // A read below the cut range's end answers none of it.
+        assert!(!cached_read_is_exact(
+            height(1_399),
+            height(1_400),
+            height(1_600)
+        ));
     }
 }

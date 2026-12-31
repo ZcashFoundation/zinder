@@ -258,16 +258,6 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[
         ),
         "getblock-and-getblocknullifiers",
     ),
-    // Zinder refuses a range past the tip before sending any block; the
-    // reference streams the blocks up to its tip before OUT_OF_RANGE.
-    deliberate(
-        Method::GetBlockRange,
-        (
-            "range ending past the tip",
-            &[expect("Stream.messages", "[]", "[CompactBlock {")],
-        ),
-        "getblockrange-and-getblockrangenullifiers",
-    ),
 ];
 
 /// Pool type selections every range and mempool method is compared under.

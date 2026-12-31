@@ -111,12 +111,13 @@ async fn stream_through_replacement(
                 .ok_or_else(|| eyre!("missing prefix before reorg ending"))?
                 .height,
         )?;
-        assert!((1..=CHUNK_END).contains(&delivered_end));
         if code == Code::Aborted {
+            assert!((1..=CHUNK_END).contains(&delivered_end));
             assert_branch(&drained.blocks, &chain, 1, delivered_end)?;
         } else {
-            // A fork above the opening prefix links through the checked
-            // heights on the replacement branch before ending OUT_OF_RANGE.
+            // A fork above the opening prefix links through the replacement
+            // branch up to its lowered tip before ending OUT_OF_RANGE.
+            assert_eq!(delivered_end, replacement_tip);
             assert_branch(&drained.blocks, &replacement, 1, delivered_end)?;
         }
     } else {
@@ -186,7 +187,7 @@ async fn range_ends_out_of_range_at_the_read_tip_when_the_tip_lowers_under_a_chu
         message.contains(&format!("latest block {lowered_tip}")),
         "{message}"
     );
-    assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
+    assert_branch(&drained.blocks, &replacement, 1, lowered_tip)
 }
 
 /// The direct-range read of a later chunk checks its reach at the epoch it
@@ -232,7 +233,7 @@ async fn direct_range_ends_out_of_range_at_the_read_tip_when_the_tip_lowers_unde
         message.contains(&format!("latest block {lowered_tip}")),
         "{message}"
     );
-    assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
+    assert_branch(&drained.blocks, &replacement, 1, lowered_tip)
 }
 
 #[tokio::test]

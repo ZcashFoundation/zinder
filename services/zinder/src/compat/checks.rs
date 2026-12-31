@@ -18,6 +18,8 @@ const MAX_TIP_SKEW_BLOCKS: u64 = 10;
 const BLOCK_RANGE_WINDOW: u64 = 4;
 const FUTURE_HEIGHT_OFFSET: u64 = 10_000;
 const MAX_NEGATIVE_STREAM_ITEMS: usize = 2;
+const ACROSS_TIP_BLOCKS_BELOW: u64 = 5;
+const ACROSS_TIP_BLOCKS_ABOVE: u64 = 300;
 
 pub(super) async fn run_checks(
     candidate_pair: (CompatClient, String),
@@ -470,6 +472,20 @@ fn validate_window(
             window.len()
         ));
     }
+    validate_linked_blocks(window, start_height)?;
+    let Some(last) = window.last() else {
+        return Err("GetBlockRange returned empty window".to_owned());
+    };
+    let projected_tip = project_default_range(tip_block);
+    if !blocks_match(last, &projected_tip, true) {
+        return Err(format!(
+            "GetBlockRange final block at {probe_height} disagrees with projected GetBlock({probe_height})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_linked_blocks(window: &[CompactBlock], start_height: u64) -> Result<(), String> {
     for (offset, block) in window.iter().enumerate() {
         let expected_height = start_height.saturating_add(offset as u64);
         if block.height != expected_height {
@@ -491,15 +507,6 @@ fn validate_window(
                 window[offset - 1].height
             ));
         }
-    }
-    let Some(last) = window.last() else {
-        return Err("GetBlockRange returned empty window".to_owned());
-    };
-    let projected_tip = project_default_range(tip_block);
-    if !blocks_match(last, &projected_tip, true) {
-        return Err(format!(
-            "GetBlockRange final block at {probe_height} disagrees with projected GetBlock({probe_height})"
-        ));
     }
     Ok(())
 }
@@ -625,10 +632,272 @@ async fn check_range_error_contracts(
     {
         return CompatCheck::fail("range_error_contracts", detail);
     }
+    let across_tip = match check_range_across_tip(candidate, tip_height, timeout).await {
+        Ok(detail) => detail,
+        Err(detail) => return CompatCheck::fail("range_error_contracts", detail),
+    };
     CompatCheck::pass(
         "range_error_contracts",
-        format!("pool=0 returned InvalidArgument and height {future_height} returned OutOfRange"),
+        format!(
+            "pool=0 returned InvalidArgument, height {future_height} returned OutOfRange, and {across_tip}"
+        ),
     )
+}
+
+/// What one pass of the across-tip check concluded.
+enum AcrossTipOutcome {
+    /// The range streamed the way lightwalletd serves it.
+    Passed(String),
+    /// A healthy server can answer this way when its chain moves during the
+    /// check, so the check runs once more against a fresh tip.
+    Retry(String),
+    /// The range violated the contract.
+    Failed(String),
+}
+
+/// What an across-tip stream delivered, kept without its blocks.
+struct AcrossTipStream {
+    blocks: u64,
+    last_height: Option<u64>,
+    ending: Option<tonic::Status>,
+}
+
+/// Checks that a range reaching above the tip streams every block up to the
+/// tip and then ends with `OutOfRange`, the way lightwalletd serves it.
+///
+/// A response that ends in `Aborted`, or below the sampled tip on a server
+/// whose tip is unchanged, is checked once more against a fresh tip, because
+/// a reorg during the check produces both.
+async fn check_range_across_tip(
+    candidate: &mut CompatClient,
+    tip_height: u64,
+    timeout: Duration,
+) -> Result<String, String> {
+    match run_range_across_tip(candidate, tip_height, timeout).await {
+        AcrossTipOutcome::Passed(detail) => Ok(detail),
+        AcrossTipOutcome::Failed(detail) => Err(detail),
+        AcrossTipOutcome::Retry(first) => {
+            let fresh_tip = fetch_latest_height(candidate, timeout).await?;
+            match run_range_across_tip(candidate, fresh_tip, timeout).await {
+                AcrossTipOutcome::Passed(detail) => Ok(detail),
+                AcrossTipOutcome::Retry(detail) | AcrossTipOutcome::Failed(detail) => {
+                    Err(format!("{detail} (checked twice, first: {first})"))
+                }
+            }
+        }
+    }
+}
+
+async fn run_range_across_tip(
+    candidate: &mut CompatClient,
+    tip_height: u64,
+    timeout: Duration,
+) -> AcrossTipOutcome {
+    let start_height = tip_height.saturating_sub(ACROSS_TIP_BLOCKS_BELOW).max(1);
+    let end_height = tip_height.saturating_add(ACROSS_TIP_BLOCKS_ABOVE);
+    let label = format!("{start_height}..={end_height}");
+    let streamed = match tokio::time::timeout(
+        timeout,
+        stream_range_until_ending(candidate, start_height, end_height),
+    )
+    .await
+    {
+        Ok(Ok(streamed)) => streamed,
+        Ok(Err(detail)) => return AcrossTipOutcome::Failed(detail),
+        Err(_) => {
+            return AcrossTipOutcome::Failed(format!(
+                "GetBlockRange({label}) across the tip timed out"
+            ));
+        }
+    };
+    let delivered_every_height = streamed.last_height == Some(end_height);
+    match &streamed.ending {
+        Some(status) if status.code() == Code::Aborted => {
+            return AcrossTipOutcome::Retry(format!(
+                "GetBlockRange({label}) across the tip ended Aborted"
+            ));
+        }
+        Some(status) if status.code() == Code::OutOfRange && delivered_every_height => {
+            return AcrossTipOutcome::Failed(format!(
+                "GetBlockRange({label}) across the tip delivered every height and still ended OutOfRange"
+            ));
+        }
+        Some(status) if status.code() == Code::OutOfRange => {}
+        Some(status) => {
+            return AcrossTipOutcome::Failed(format!(
+                "GetBlockRange({label}) across the tip expected OutOfRange, got {} ({})",
+                status.code(),
+                sanitize_remote(status.message())
+            ));
+        }
+        None if delivered_every_height => {}
+        None => {
+            return AcrossTipOutcome::Failed(format!(
+                "GetBlockRange({label}) across the tip ended with OK before height {end_height}"
+            ));
+        }
+    }
+    judge_across_tip_reach(
+        candidate,
+        (tip_height, start_height, end_height),
+        &streamed,
+        timeout,
+    )
+    .await
+}
+
+/// Compares how far an across-tip stream reached with the live tip.
+async fn judge_across_tip_reach(
+    candidate: &mut CompatClient,
+    (tip_height, start_height, end_height): (u64, u64, u64),
+    streamed: &AcrossTipStream,
+    timeout: Duration,
+) -> AcrossTipOutcome {
+    let label = format!("{start_height}..={end_height}");
+    let last_height = streamed.last_height;
+    let beyond_sampled_tip = last_height.is_some_and(|height| height > tip_height);
+    let reached_sampled_tip = last_height.is_some_and(|height| height >= tip_height);
+    let ended_ok = streamed.ending.is_none();
+    if reached_sampled_tip && !beyond_sampled_tip && !ended_ok {
+        return AcrossTipOutcome::Passed(format!(
+            "range {label} streamed {} block(s) through height {} before OutOfRange",
+            streamed.blocks,
+            last_height.unwrap_or_default()
+        ));
+    }
+    let live_tip = match fetch_latest_height(candidate, timeout).await {
+        Ok(height) => height,
+        Err(detail) => return AcrossTipOutcome::Failed(detail),
+    };
+    if let Some(height) = last_height.filter(|height| *height > live_tip) {
+        return AcrossTipOutcome::Failed(format!(
+            "GetBlockRange({label}) across the tip delivered height {height} above the live tip {live_tip}"
+        ));
+    }
+    if reached_sampled_tip {
+        let ended = if ended_ok {
+            "ending OK"
+        } else {
+            "before OutOfRange"
+        };
+        return AcrossTipOutcome::Passed(format!(
+            "range {label} streamed {} block(s) through height {} {ended}",
+            streamed.blocks,
+            last_height.unwrap_or_default()
+        ));
+    }
+    // A reorg that lowered the tip during the check legitimately ends the
+    // stream below the height `GetLightdInfo` reported.
+    if live_tip < tip_height
+        && (live_tip < start_height || last_height.is_some_and(|height| height >= live_tip))
+    {
+        return AcrossTipOutcome::Passed(format!(
+            "range {label} ended at the lowered tip {live_tip} before OutOfRange"
+        ));
+    }
+    // A short prefix that neither the sampled tip nor the live tip explains
+    // follows a partly recovered tip or a replica behind the one that
+    // reported the tip, so it is checked once more.
+    AcrossTipOutcome::Retry(format!(
+        "GetBlockRange({label}) across the tip stopped at height {} below tip {tip_height}",
+        last_height.unwrap_or_default()
+    ))
+}
+
+async fn fetch_latest_height(client: &mut CompatClient, timeout: Duration) -> Result<u64, String> {
+    tokio::time::timeout(timeout, client.get_latest_block(ChainSpec {}))
+        .await
+        .map_err(|_| "GetLatestBlock timed out".to_owned())?
+        .map(|response| response.into_inner().height)
+        .map_err(|status| {
+            format!(
+                "GetLatestBlock failed: {} ({})",
+                status.code(),
+                sanitize_remote(status.message())
+            )
+        })
+}
+
+/// Streams `start_height..=end_height`, checking each block as it arrives and
+/// keeping only the count, the last height, and how the stream ended.
+async fn stream_range_until_ending(
+    client: &mut CompatClient,
+    start_height: u64,
+    end_height: u64,
+) -> Result<AcrossTipStream, String> {
+    let capacity = end_height.saturating_sub(start_height).saturating_add(1);
+    let request = BlockRange {
+        start: Some(BlockId {
+            height: start_height,
+            hash: Vec::new(),
+        }),
+        end: Some(BlockId {
+            height: end_height,
+            hash: Vec::new(),
+        }),
+        pool_types: Vec::new(),
+    };
+    let mut stream = match client.get_block_range(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status) => {
+            return Ok(AcrossTipStream {
+                blocks: 0,
+                last_height: None,
+                ending: Some(status),
+            });
+        }
+    };
+    let finished = |blocks: u64, ending: Option<tonic::Status>| AcrossTipStream {
+        blocks,
+        last_height: blocks
+            .checked_sub(1)
+            .map(|offset| start_height.saturating_add(offset)),
+        ending,
+    };
+    let (mut blocks, mut last_hash) = (0_u64, Vec::new());
+    loop {
+        match stream.message().await {
+            Ok(Some(block)) => {
+                if blocks == capacity {
+                    return Err(format!(
+                        "GetBlockRange({start_height}..={end_height}) returned more than {capacity} blocks"
+                    ));
+                }
+                check_streamed_block(&block, start_height.saturating_add(blocks), &last_hash)?;
+                last_hash = block.hash;
+                blocks += 1;
+            }
+            Ok(None) => return Ok(finished(blocks, None)),
+            Err(status) => return Ok(finished(blocks, Some(status))),
+        }
+    }
+}
+
+fn check_streamed_block(
+    block: &CompactBlock,
+    expected_height: u64,
+    previous_hash: &[u8],
+) -> Result<(), String> {
+    if block.height != expected_height {
+        return Err(format!(
+            "GetBlockRange height mismatch: expected {expected_height}, got {}",
+            block.height
+        ));
+    }
+    if block.hash.len() != 32 || block.prev_hash.len() != 32 {
+        return Err(format!(
+            "block {} must carry 32-byte hash and prevHash",
+            block.height
+        ));
+    }
+    if !previous_hash.is_empty() && block.prev_hash != previous_hash {
+        return Err(format!(
+            "block {} prevHash does not link to block {} hash",
+            block.height,
+            expected_height.saturating_sub(1)
+        ));
+    }
+    Ok(())
 }
 
 async fn expect_range_error(

@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Ascending `GetBlockRange` and `GetBlockRangeNullifiers` calls that start at or below the visible tip and end past it now stream available blocks through the visible tip before ending with `OUT_OF_RANGE`, matching Go `lightwalletd` (descending ranges and ascending ranges starting past the tip still fail up front with zero blocks and `OUT_OF_RANGE`, and clean across-tip endings do not increment reorg counters). `SendTransaction` now rejects empty payloads up front with `INVALID_ARGUMENT` (`bad transaction data`) in both `wallet` and `light-wallet` modes without calling the node broadcaster, and `zinder compat check` now verifies the ascending across-tip range contract under `range_error_contracts`.'
+time: 2026-12-31T07:54:59Z
+custom:
+    Bump: patch
+    PR: "1608"
+    Upgrade: compatible

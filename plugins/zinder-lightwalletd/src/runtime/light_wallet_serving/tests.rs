@@ -3469,7 +3469,7 @@ async fn a_later_chunk_that_ends_the_stream_records_its_read()
 async fn a_block_range_stream_ends_out_of_range_when_the_tip_falls_below_the_range()
 -> Result<(), Box<dyn std::error::Error>> {
     let reorged = stream_across_reorg(2_020, 2_030).await?;
-    assert_linked_from_genesis(&reorged.blocks, 2_000);
+    assert_linked_from_genesis(&reorged.blocks, 2_030);
     assert_eq!(
         reorged.ending.as_ref().map(tonic::Status::code),
         Some(Code::OutOfRange),

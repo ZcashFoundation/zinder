@@ -101,13 +101,21 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Returns whether `read_at` still serves every height of `chunk`.
+/// Returns the height a block-range stream sends first, which a request must
+/// not name above the visible tip.
 ///
-/// A chunk read checks it before it reads, so a reorg that lowered the
-/// visible tip ends a stream with lightwalletd's `OUT_OF_RANGE` rather than
-/// the `NOT_FOUND` of a read above the tip.
-pub(crate) const fn view_reaches(read_at: &ChainEpoch, chunk: BlockHeightRange) -> bool {
-    chunk.end.value() <= read_at.visible_tip_height.value()
+/// An ascending stream sends the lowest height first and stops at the tip
+/// when the range reaches above it. A descending stream sends the highest
+/// height first, so the range must not start above the tip.
+pub(crate) const fn first_height_to_send(
+    range: BlockHeightRange,
+    is_descending: bool,
+) -> BlockHeight {
+    if is_descending {
+        range.end
+    } else {
+        range.start
+    }
 }
 
 /// What a chunk read hands back to the stream's task, which records it.
@@ -147,8 +155,10 @@ impl<Output> ChunkReadOutcome<Output> {
 
 /// Why a chunk read converted no block.
 pub(crate) enum ChunkReadFailure {
-    /// The view the read would answer at no longer serves every height of
-    /// the chunk, so nothing was read.
+    /// The view the read would answer at serves none of an ascending chunk
+    /// or no longer serves every height of a descending one, so nothing was
+    /// read. Whether that ends the stream as a reorg or because the range
+    /// reached the tip is decided from what the stream already sent.
     TipBelowChunk(ChainEpoch),
     /// The read, or the task that ran it, failed with this status.
     Failed(Status),
@@ -328,8 +338,11 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     /// with the chain epoch they were read at and the blocks in ascending
     /// height order.
     ///
-    /// The read first checks [`view_reaches`] at the view it answers at, and
-    /// reads nothing when that view does not reach the chunk.
+    /// The read first checks [`crate::block_range::chunk_through_tip`] at the
+    /// view it answers at.
+    /// An ascending read is cut off at that view's visible tip and reads
+    /// nothing when the chunk starts above it, and a descending read reads
+    /// nothing when that view's tip is below the chunk.
     /// It drops the view it captured before `convert` runs.
     fn read_compact_block_chunk<Output, Convert>(
         &self,
@@ -1210,19 +1223,22 @@ async fn resolve_shielded_shape<Reads: CompactBlockReads>(
 
 async fn first_chunk_view<Reads: CompactBlockReads>(
     reads: &Reads,
-    end: BlockHeight,
+    first_height: BlockHeight,
     encoded_limit: Option<&BlockRangeStreamLimit>,
     tip_checked: bool,
 ) -> Result<(Reads::View, Option<EncodedRangeReadPermit>), Status> {
     let Some(limit) = encoded_limit else {
-        return Ok((checked_first_view(reads, end).await?, None));
+        return Ok((checked_first_view(reads, first_height).await?, None));
     };
     // A request that waits for a permit holds no view, so an unadmitted
     // request never keeps a generation readable for pins. Its tip check is
     // ephemeral, and the observed capture happens once the permit is held.
     if !tip_checked {
         let tip_view = reads.capture_ephemeral_view().await?;
-        reject_future_block_height(end, Reads::view_chain_epoch(&tip_view).visible_tip_height)?;
+        reject_future_block_height(
+            first_height,
+            Reads::view_chain_epoch(&tip_view).visible_tip_height,
+        )?;
         drop(tip_view);
     }
     let backend = range_read_backend(reads);
@@ -1235,15 +1251,18 @@ async fn first_chunk_view<Reads: CompactBlockReads>(
                     .await?
             }
         };
-    Ok((checked_first_view(reads, end).await?, Some(permit)))
+    Ok((checked_first_view(reads, first_height).await?, Some(permit)))
 }
 
 async fn checked_first_view<Reads: CompactBlockReads>(
     reads: &Reads,
-    end: BlockHeight,
+    first_height: BlockHeight,
 ) -> Result<Reads::View, Status> {
     let view = reads.capture_view().await?;
-    reject_future_block_height(end, Reads::view_chain_epoch(&view).visible_tip_height)?;
+    reject_future_block_height(
+        first_height,
+        Reads::view_chain_epoch(&view).visible_tip_height,
+    )?;
     Ok(view)
 }
 
@@ -1257,8 +1276,12 @@ async fn read_uncached_first_chunk<Reads: CompactBlockReads, Source: RangeSource
     let _cold_guard = encoded_limit
         .filter(|_| range_read_backend(reads) == RangeReadBackend::Local)
         .map(BlockRangeStreamLimit::enter_cold_read);
+    let first_height = first_height_to_send(
+        block_range,
+        matches!(chunks.order(), HeightOrder::Descending),
+    );
     let (view, read_permit) =
-        first_chunk_view(reads, block_range.end, encoded_limit, tip_checked).await?;
+        first_chunk_view(reads, first_height, encoded_limit, tip_checked).await?;
     let first_cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
     if reads.retains_first_chunk_hold_on_blocking_read(&view) {
@@ -1304,7 +1327,7 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     let cached = if use_pull_stream && let Some(first_chunk) = chunks.next_chunk() {
         let tip_view = reads.capture_ephemeral_view().await?;
         reject_future_block_height(
-            block_range.end,
+            first_height_to_send(block_range, is_descending),
             Reads::view_chain_epoch(&tip_view).visible_tip_height,
         )?;
         tip_checked = true;
@@ -1318,39 +1341,35 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             ),
         );
         drop(tip_view);
-        hit.map(|hit| (first_chunk, hit))
+        hit
     } else {
         None
     };
     let opened_resident = cached.is_some();
-    let (first_messages, later_chunks) =
-        if let Some((first_chunk, (read_at, blocks, read_duration))) = cached {
-            let mut timings = ChunkTimings {
-                read: Some(read_duration),
-                convert: None,
-            };
-            let outcome = finalize_first_chunk(
-                &conversion,
-                &mut chunks,
-                (
-                    offered_height_count(first_chunk),
-                    LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES,
-                ),
-                (read_at, blocks),
-                &mut timings,
-            );
-            timings.record();
-            outcome?
-        } else {
-            read_uncached_first_chunk(
-                reads,
-                block_range,
-                chunks,
-                (encoded_limit.as_ref(), first_max_bytes, tip_checked),
-                (&stream_slot, conversion.clone()),
-            )
-            .await?
+    let (first_messages, later_chunks) = if let Some((read_at, blocks, read_duration)) = cached {
+        let mut timings = ChunkTimings {
+            read: Some(read_duration),
+            convert: None,
         };
+        let outcome = finalize_first_chunk(
+            &conversion,
+            &mut chunks,
+            LOCAL_RESIDENT_OPENING_CHUNK_MAX_BYTES,
+            (read_at, blocks),
+            &mut timings,
+        );
+        timings.record();
+        outcome?
+    } else {
+        read_uncached_first_chunk(
+            reads,
+            block_range,
+            chunks,
+            (encoded_limit.as_ref(), first_max_bytes, tip_checked),
+            (&stream_slot, conversion.clone()),
+        )
+        .await?
+    };
     let Some((later_chunks, continuity, lane)) = later_chunks else {
         return Ok(stream_slot.hold_for(first_messages));
     };
@@ -1773,22 +1792,33 @@ fn offered_height_count(chunk: BlockHeightRange) -> usize {
     .unwrap_or(usize::MAX)
 }
 
+/// Returns how many heights the read of the next chunk of `chunks` could
+/// check at `read_at`, which is every height an ascending chunk holds up to
+/// the visible tip.
+fn offered_chunk_count(chunks: &BlockRangeChunks, read_at: &ChainEpoch) -> usize {
+    chunks
+        .next_chunk_at(read_at.visible_tip_height)
+        .map_or(0, offered_height_count)
+}
+
 fn finalize_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     conversion: &Source,
     chunks: &mut BlockRangeChunks,
-    (offered, max_bytes): (usize, usize),
+    max_bytes: usize,
     (read_at, blocks): (ChainEpoch, Source::Chunk),
     timings: &mut ChunkTimings,
 ) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
     let kept = blocks.kept_blocks();
+    let offered = offered_chunk_count(chunks, &read_at);
     let lane = classify_local_read_lane(offered, kept, max_bytes);
-    chunks.advance(kept);
+    chunks.advance(kept, read_at.visible_tip_height);
     let later_chunks = chunks
         .has_remaining()
         .then(|| {
             BlockRangeContinuity::after_first_chunk(
                 blocks.endpoints(),
                 read_at.id,
+                read_at.visible_tip_height,
                 matches!(chunks.order(), HeightOrder::Descending),
             )
             .map(|continuity| (*chunks, continuity, lane))
@@ -1808,14 +1838,14 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     let Some(chunk) = chunks.next_chunk() else {
         return Ok((Vec::new(), None));
     };
+    let order = chunks.order();
     let read = ChunkRead {
         chunk,
-        order: chunks.order(),
+        order,
         max_bytes,
         view: ChunkView::Captured(view),
         cancel,
     };
-    let offered = offered_height_count(chunk);
     read_chunk(
         &reads,
         conversion.clone(),
@@ -1825,7 +1855,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             finalize_first_chunk(
                 &conversion,
                 &mut chunks,
-                (offered, max_bytes),
+                max_bytes,
                 (read_at, blocks),
                 timings,
             )
@@ -1833,9 +1863,10 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     )
     .await
     .map_err(|failure| match failure {
-        ChunkReadFailure::TipBelowChunk(read_at) => {
-            newer_than_latest_block(chunk.end, read_at.visible_tip_height)
-        }
+        ChunkReadFailure::TipBelowChunk(read_at) => newer_than_latest_block(
+            first_height_to_send(chunk, matches!(order, HeightOrder::Descending)),
+            read_at.visible_tip_height,
+        ),
         ChunkReadFailure::Failed(status) => status,
     })
 }
@@ -1873,12 +1904,12 @@ fn try_cached_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
 ) -> Option<Result<LaterChunkStep<Source::Message>, Status>> {
     let (read_at, blocks, read_duration) =
         conversion.try_read_cached(reads, None, (chunk, chunks.order(), max_bytes))?;
-    let offered = offered_height_count(chunk);
+    let offered = offered_chunk_count(&chunks, &read_at);
     let mut timings = ChunkTimings {
         read: Some(read_duration),
         convert: None,
     };
-    let link = continuity.link(chunk, read_at.id, blocks.endpoints());
+    let link = continuity.link(chunk, &read_at, blocks.endpoints());
     let kept_blocks = blocks.kept_blocks();
     let converted = if link.continues() {
         timings.time_convert(|| conversion.messages(blocks))
@@ -1888,7 +1919,7 @@ fn try_cached_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     timings.record();
     Some(converted.and_then(|messages| {
         continuity.accept(link)?;
-        chunks.advance(kept_blocks);
+        chunks.advance(kept_blocks, read_at.visible_tip_height);
         let next_lane = classify_local_read_lane(offered, kept_blocks, max_bytes);
         Ok((chunks, continuity, next_lane, messages))
     }))
@@ -2338,14 +2369,6 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     ),
     Status,
 > {
-    let offered = usize::try_from(
-        chunk
-            .end
-            .value()
-            .saturating_sub(chunk.start.value())
-            .saturating_add(1),
-    )
-    .unwrap_or(usize::MAX);
     let read = ChunkRead {
         chunk,
         order: chunks.order(),
@@ -2354,26 +2377,33 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         cancel,
     };
     let sent = continuity;
-    let (link, kept_blocks, messages) = read_chunk(
+    let (link, kept_blocks, read_at, messages) = read_chunk(
         reads,
         conversion.clone(),
         read,
         None,
         move |read_at, blocks, timings| {
-            let link = sent.link(chunk, read_at.id, blocks.endpoints());
+            let link = sent.link(chunk, &read_at, blocks.endpoints());
             let kept_blocks = blocks.kept_blocks();
             let messages = if link.continues() {
                 timings.time_convert(|| conversion.messages(blocks))?
             } else {
                 Vec::new()
             };
-            Ok((link, kept_blocks, messages))
+            Ok((link, kept_blocks, read_at, messages))
         },
     )
     .await
     .map_err(|failure| match failure {
         ChunkReadFailure::TipBelowChunk(read_at) => {
-            if record_ending {
+            if continuity.tip_replaced_at_last_sent(&read_at) {
+                // `ABORTED` is never retried, so the ending is always recorded.
+                continuity.end_chain_replaced(chunk, &read_at)
+            } else if continuity.has_sent_through_tip(&read_at)
+                && chunk.start > read_at.visible_tip_height
+            {
+                newer_than_latest_block(chunk.start, read_at.visible_tip_height)
+            } else if record_ending {
                 continuity.end_below_tip(chunk, &read_at)
             } else {
                 BlockRangeContinuity::below_tip(chunk, &read_at)
@@ -2382,7 +2412,8 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         ChunkReadFailure::Failed(status) => status,
     })?;
     continuity.accept(link)?;
-    chunks.advance(kept_blocks);
+    let offered = offered_chunk_count(&chunks, &read_at);
+    chunks.advance(kept_blocks, read_at.visible_tip_height);
     let next_lane = classify_local_read_lane(offered, kept_blocks, max_bytes);
     Ok((chunks, continuity, next_lane, messages))
 }
@@ -4539,6 +4570,390 @@ mod tests {
             "boundary poll-budget yield must not be followed by a second Pending poll under cold contention"
         );
         assert_eq!(contended_yields, 2);
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct TipSequenceReads {
+        tips: Arc<parking_lot::Mutex<std::collections::VecDeque<(u32, u8)>>>,
+        last_tip: Arc<std::sync::atomic::AtomicU32>,
+        last_branch: Arc<std::sync::atomic::AtomicU8>,
+        epoch_id: Arc<std::sync::atomic::AtomicU64>,
+        block_payload_bytes: usize,
+    }
+
+    impl TipSequenceReads {
+        fn new(initial_tip: u32, later_tips: impl IntoIterator<Item = u32>) -> Self {
+            Self {
+                tips: Arc::new(parking_lot::Mutex::new(
+                    later_tips.into_iter().map(|tip| (tip, 0)).collect(),
+                )),
+                last_tip: Arc::new(std::sync::atomic::AtomicU32::new(initial_tip)),
+                last_branch: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                epoch_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+                block_payload_bytes: 1,
+            }
+        }
+
+        /// Serves `later_tip` on `branch` after the opening tip, so the same
+        /// height can name a different block.
+        fn replacing_tip(initial_tip: u32, later_tip: (u32, u8)) -> Self {
+            let reads = Self::new(initial_tip, []);
+            reads.tips.lock().push_back(later_tip);
+            reads
+        }
+
+        /// The hash the test blocks give the block at `height` on `branch`.
+        fn block_hash(height: u32, branch: u8) -> BlockHash {
+            let mut bytes = [0_u8; 32];
+            bytes[..4].copy_from_slice(&height.to_le_bytes());
+            bytes[4] = branch;
+            BlockHash::from_bytes(bytes)
+        }
+
+        fn epoch(visible_tip: u32, branch: u8, id: u64) -> ChainEpoch {
+            ChainEpoch {
+                id: ChainEpochId::new(id),
+                network: Network::ZcashRegtest,
+                visible_tip_height: BlockHeight::new(visible_tip),
+                visible_tip_hash: Self::block_hash(visible_tip, branch),
+                settled_tip_height: BlockHeight::new(visible_tip),
+                settled_tip_hash: BlockHash::from_bytes([1; 32]),
+                artifact_schema_version: ArtifactSchemaVersion::new(1),
+                tip_metadata: ChainTipMetadata::empty(),
+                created_at: UnixTimestampMillis::new(0),
+            }
+        }
+
+        fn next_tip(&self) -> ChainEpoch {
+            let queued = self.tips.lock().pop_front();
+            if let Some((next, branch)) = queued {
+                self.last_tip.store(next, Ordering::Release);
+                self.last_branch.store(branch, Ordering::Release);
+                let id = self.epoch_id.fetch_add(1, Ordering::AcqRel) + 1;
+                return Self::epoch(next, branch, id);
+            }
+            let tip = self.last_tip.load(Ordering::Acquire);
+            let branch = self.last_branch.load(Ordering::Acquire);
+            Self::epoch(tip, branch, self.epoch_id.load(Ordering::Acquire))
+        }
+    }
+
+    impl CompactBlockReads for TipSequenceReads {
+        type View = ChainEpoch;
+
+        fn capture_view(&self) -> impl Future<Output = Result<Self::View, Status>> + Send {
+            let tip = self.last_tip.load(Ordering::Acquire);
+            let branch = self.last_branch.load(Ordering::Acquire);
+            let id = self.epoch_id.load(Ordering::Acquire);
+            std::future::ready(Ok(Self::epoch(tip, branch, id)))
+        }
+
+        fn view_chain_epoch(view: &Self::View) -> ChainEpoch {
+            *view
+        }
+
+        fn view_activations(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<NetworkUpgradeActivations, Status>> + Send {
+            std::future::ready(Ok(zinder_testkit::sample_regtest_upgrade_activations()))
+        }
+
+        fn tip_block_time(
+            &self,
+            _view: &Self::View,
+        ) -> impl Future<Output = Result<i64, Status>> + Send {
+            std::future::ready(Ok(1_700_000_000))
+        }
+
+        fn read_compact_block(
+            &self,
+            _view: &Self::View,
+            _block: RequestedBlock,
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
+            std::future::ready(Err(Status::unimplemented("unused")))
+        }
+
+        fn read_compact_block_chunk<Output, Convert>(
+            &self,
+            read: ChunkRead<Self::View>,
+            convert: Convert,
+        ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
+        where
+            Output: Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
+        {
+            let read_at = match read.view {
+                super::ChunkView::Captured(epoch) => epoch,
+                super::ChunkView::Current => self.next_tip(),
+            };
+            let Some(clamped) = crate::block_range::chunk_through_tip(
+                read_at.visible_tip_height,
+                read.chunk,
+                read.order,
+            ) else {
+                return std::future::ready(ChunkReadOutcome::unread(
+                    ChunkReadFailure::TipBelowChunk(read_at),
+                ));
+            };
+            let max_blocks = (read.max_bytes / self.block_payload_bytes.max(1)).max(1);
+            let mut heights: Vec<u32> = (clamped.start.value()..=clamped.end.value()).collect();
+            if read.order == HeightOrder::Descending {
+                let keep_from = heights.len().saturating_sub(max_blocks);
+                heights.drain(..keep_from);
+            } else {
+                heights.truncate(max_blocks);
+            }
+            let blocks = heights
+                .into_iter()
+                .map(|height| {
+                    let parent = height.saturating_sub(1);
+                    CompactBlock::empty(
+                        BlockId::new(
+                            BlockHeight::new(height),
+                            BlockHash::from_bytes({
+                                let mut b = [0_u8; 32];
+                                b[..4].copy_from_slice(&height.to_le_bytes());
+                                b
+                            }),
+                        ),
+                        BlockHash::from_bytes({
+                            let mut b = [0_u8; 32];
+                            b[..4].copy_from_slice(&parent.to_le_bytes());
+                            b
+                        }),
+                        0,
+                        zinder_core::CompactChainMetadata {
+                            sapling_commitment_tree_size: 0,
+                            orchard_commitment_tree_size: 0,
+                            ironwood_commitment_tree_size: 0,
+                        },
+                    )
+                })
+                .collect();
+            std::future::ready(ChunkReadOutcome {
+                read_duration: Some(Duration::ZERO),
+                converted: Ok(convert(read_at, blocks)),
+            })
+        }
+    }
+
+    async fn drain_heights(
+        mut stream: crate::block_range::BlockRangeResponse<
+            Result<lightwalletd::CompactBlock, Status>,
+        >,
+    ) -> (Vec<u64>, Option<Status>) {
+        let mut heights = Vec::new();
+        while let Some(next) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            match next {
+                Ok(block) => heights.push(block.height),
+                Err(status) => return (heights, Some(status)),
+            }
+        }
+        (heights, None)
+    }
+
+    fn tip_lowered_counter(handle: &PrometheusHandle) -> u64 {
+        reorg_ending_counter(handle, "tip_lowered")
+    }
+
+    fn reorg_ending_counter(handle: &PrometheusHandle, cause: &str) -> u64 {
+        handle
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with("zinder_lightwalletd_block_range_reorg_endings_total{")
+                    && line.contains(&format!("cause=\"{cause}\""))
+            })
+            .and_then(|line| line.split_whitespace().last())
+            .and_then(|count| count.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    async fn assert_ascending_across_tip(
+        limit: &BlockRangeStreamLimit,
+        reads: &TipSequenceReads,
+        (start, end): (u32, u32),
+        expected_tip: u32,
+    ) -> Result<(), Status> {
+        let conversion = super::ChunkConversion {
+            shape: CompactBlockShape::for_range(&[])?,
+            is_descending: false,
+        };
+        let stream = super::stream_range(
+            reads,
+            BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end)),
+            false,
+            limit.open().await?,
+            conversion,
+        )
+        .await?;
+        let (heights, ending) = drain_heights(stream).await;
+        assert_eq!(
+            heights,
+            (u64::from(start)..=u64::from(expected_tip)).collect::<Vec<_>>()
+        );
+        assert_eq!(ending.as_ref().map(Status::code), Some(Code::OutOfRange));
+        assert_eq!(
+            ending.as_ref().map(Status::message),
+            Some(
+                format!(
+                    "block {} is newer than latest block {expected_tip}",
+                    expected_tip + 1
+                )
+                .as_str()
+            )
+        );
+        assert!(!limit.has_no_free_slots());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ascending_range_across_tip_streams_available_blocks_without_reorg_metric()
+    -> Result<(), Status> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+        let conversion = super::ChunkConversion {
+            shape: CompactBlockShape::for_range(&[])?,
+            is_descending: false,
+        };
+
+        assert_ascending_across_tip(&limit, &TipSequenceReads::new(500, []), (495, 800), 500)
+            .await?;
+        assert_ascending_across_tip(&limit, &TipSequenceReads::new(1_500, []), (1, 2_500), 1_500)
+            .await?;
+        let mut byte_capped = TipSequenceReads::new(500, []);
+        byte_capped.block_payload_bytes = super::BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES / 3;
+        assert_ascending_across_tip(&limit, &byte_capped, (495, 800), 500).await?;
+        assert_ascending_across_tip(
+            &limit,
+            &TipSequenceReads::new(1_000, [1_005]),
+            (1, 1_200),
+            1_005,
+        )
+        .await?;
+        assert_eq!(tip_lowered_counter(&handle), 0);
+
+        let lowered = TipSequenceReads::new(1_500, [900]);
+        let stream = super::stream_range(
+            &lowered,
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2_500)),
+            false,
+            limit.open().await?,
+            conversion,
+        )
+        .await?;
+        let (heights, ending) = drain_heights(stream).await;
+        assert_eq!(heights, (1..=1_000).collect::<Vec<_>>());
+        assert_eq!(ending.as_ref().map(Status::code), Some(Code::OutOfRange));
+        assert!(
+            ending
+                .as_ref()
+                .is_some_and(|status| status.message().contains("after a reorg")),
+            "expected reorg message, got {ending:?}"
+        );
+        assert_eq!(tip_lowered_counter(&handle), 1);
+        assert_descending_tip_bounds(&limit).await
+    }
+
+    /// A same-height reorg that replaces the tip block the stream was about
+    /// to end at is a replaced chain, not a clean end past the tip.
+    #[tokio::test]
+    async fn ascending_across_tip_stream_aborts_when_a_reorg_replaces_the_tip_block()
+    -> Result<(), Status> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+        let conversion = super::ChunkConversion {
+            shape: CompactBlockShape::for_range(&[])?,
+            is_descending: false,
+        };
+        let reads = TipSequenceReads::replacing_tip(500, (500, 1));
+        let stream = super::stream_range(
+            &reads,
+            BlockHeightRange::inclusive(BlockHeight::new(495), BlockHeight::new(800)),
+            false,
+            limit.open().await?,
+            conversion,
+        )
+        .await?;
+        let (heights, ending) = drain_heights(stream).await;
+        assert_eq!(heights, (495..=500).collect::<Vec<_>>());
+        assert_eq!(ending.as_ref().map(Status::code), Some(Code::Aborted));
+        assert_eq!(reorg_ending_counter(&handle, "chain_replaced"), 1);
+        assert_eq!(tip_lowered_counter(&handle), 0);
+        Ok(())
+    }
+
+    /// A replaced tip block aborts a stream while checked heights are unsent.
+    ///
+    /// A byte-capped first chunk leaves checked heights unsent, and a reorg
+    /// then replaces the tip block at the last height sent. The stream still
+    /// ends `ABORTED` and records the replaced chain, because it never retries
+    /// that ending.
+    #[tokio::test]
+    async fn a_replaced_tip_block_aborts_even_while_checked_heights_remain_unsent()
+    -> Result<(), Status> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
+        let conversion = super::ChunkConversion {
+            shape: CompactBlockShape::for_range(&[])?,
+            is_descending: false,
+        };
+        let mut reads = TipSequenceReads::replacing_tip(500, (497, 1));
+        reads.block_payload_bytes = super::BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES / 3;
+        let stream = super::stream_range(
+            &reads,
+            BlockHeightRange::inclusive(BlockHeight::new(495), BlockHeight::new(800)),
+            false,
+            limit.open().await?,
+            conversion,
+        )
+        .await?;
+        let (heights, ending) = drain_heights(stream).await;
+        assert_eq!(heights, (495..=497).collect::<Vec<_>>());
+        assert_eq!(ending.as_ref().map(Status::code), Some(Code::Aborted));
+        assert_eq!(reorg_ending_counter(&handle, "chain_replaced"), 1);
+        assert_eq!(tip_lowered_counter(&handle), 0);
+        Ok(())
+    }
+
+    async fn assert_descending_tip_bounds(limit: &BlockRangeStreamLimit) -> Result<(), Status> {
+        let desc_reads = TipSequenceReads::new(500, []);
+        let desc_conversion = super::ChunkConversion {
+            shape: CompactBlockShape::for_range(&[])?,
+            is_descending: true,
+        };
+        let err = super::stream_range(
+            &desc_reads,
+            BlockHeightRange::inclusive(BlockHeight::new(495), BlockHeight::new(501)),
+            true,
+            limit.open().await?,
+            desc_conversion,
+        )
+        .await;
+        assert_eq!(
+            err.err().map(|status| status.code()),
+            Some(Code::OutOfRange)
+        );
+
+        let ok_desc = super::stream_range(
+            &desc_reads,
+            BlockHeightRange::inclusive(BlockHeight::new(495), BlockHeight::new(500)),
+            true,
+            limit.open().await?,
+            desc_conversion,
+        )
+        .await?;
+        let (heights, ending) = drain_heights(ok_desc).await;
+        assert_eq!(heights, (495..=500).rev().collect::<Vec<_>>());
+        assert!(ending.is_none());
         Ok(())
     }
 }

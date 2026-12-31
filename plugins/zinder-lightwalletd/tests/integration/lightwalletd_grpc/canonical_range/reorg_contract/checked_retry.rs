@@ -205,9 +205,10 @@ fn tip_lowered_endings(handle: &PrometheusHandle) -> u64 {
 
 /// A tip lowered after a byte-limited chunk leaves the checked heights sent.
 ///
-/// The later chunk that finds the lowered tip retries the heights the
-/// byte-limited chunk checked and did not send, then the stream ends
-/// `OUT_OF_RANGE` at the lowered tip and records that ending once.
+/// The later chunk that finds the lowered tip is cut to it, so the stream
+/// sends the heights the byte-limited chunk checked and did not send, then
+/// ends `OUT_OF_RANGE` at the lowered tip and records that ending once. The
+/// checked-prefix retry still covers a tip lowered below the cut chunk.
 #[tokio::test]
 async fn range_sends_checked_heights_and_records_one_tip_lowered_ending_after_a_byte_limited_chunk()
 -> Result<()> {
@@ -221,24 +222,33 @@ async fn range_sends_checked_heights_and_records_one_tip_lowered_ending_after_a_
             open_past_a_byte_limited_chunk(&mut endpoint, &mut reads).await?;
         let mut drain = tokio::spawn(drain_slowly(stream));
 
-        // The third read finds the lowered tip, so the stream reads the
-        // checked heights alone (in one or more byte-bounded chunks), then the
-        // heights past them, which the lowered tip no longer reaches.
+        // The third read finds the lowered tip, so the ascending read clamps to
+        // `checked_end` and sends every checked height in byte-bounded chunks,
+        // then reads the heights past `checked_end`, which the lowered tip no
+        // longer reaches.
         let lowered = lowered_tip_read(&mut reads, checked_end).await?;
-        let checked = heights(lowered.range.start.value(), checked_end);
+        let mut total_reads = 3_usize;
         release(lowered)?;
         let mut next = next_read_before_end(&mut reads, &mut drain).await?;
-        assert_eq!(next.range, checked);
-        let mut retry_reads = 0_usize;
-        while next.range.end.value() == checked_end {
-            retry_reads += 1;
+        let mut clamped_reads = 0_usize;
+        while next.range.start.value() <= checked_end {
+            assert!(
+                next.range.end.value() == checked_end || next.range.end.value() == ORIGINAL_TIP,
+                "unexpected range before ending: {:?}",
+                next.range
+            );
+            if next.range.end.value() == checked_end {
+                clamped_reads += 1;
+            }
+            total_reads += 1;
             release(next)?;
             next = next_read_before_end(&mut reads, &mut drain).await?;
         }
-        assert!(retry_reads >= 1);
+        assert!(clamped_reads >= 1);
         assert_eq!(next.range, heights(checked_end + 1, ORIGINAL_TIP));
+        total_reads += 1;
         release(next)?;
-        Ok::<_, eyre::Report>((drain.await?, checked_end, retry_reads))
+        Ok::<_, eyre::Report>((drain.await?, checked_end, total_reads))
     })
     .await??;
 
@@ -255,10 +265,7 @@ async fn range_sends_checked_heights_and_records_one_tip_lowered_ending_after_a_
     );
     assert_branch(&drained.blocks, &fixture.original, 1, checked_end)?;
     assert_eq!(tip_lowered_endings(&handle), 1);
-    assert_eq!(
-        recorder.recorded_encoded_ranges.lock().len(),
-        4 + retry_reads
-    );
+    assert_eq!(recorder.recorded_encoded_ranges.lock().len(), retry_reads);
     assert!(reads.try_recv().is_err(), "the ended stream read again");
     Ok(())
 }

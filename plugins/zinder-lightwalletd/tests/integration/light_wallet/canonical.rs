@@ -1129,6 +1129,27 @@ async fn forwarding_rechecks_the_captured_tip_and_recovers_after_a_fork() -> Res
 }
 
 #[tokio::test]
+async fn send_transaction_rejects_empty_payload_without_calling_node() -> Result<()> {
+    let fixture = Fixture::new([method("rpc.discover").reply(RpcReply::result(json!([])))])?;
+
+    let Err(status) = fixture
+        .adapter
+        .send_transaction(Request::new(lightwalletd::RawTransaction {
+            data: Vec::new(),
+            height: 0,
+        }))
+        .await
+    else {
+        return Err(eyre!("expected InvalidArgument for empty SendTransaction"));
+    };
+
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "bad transaction data");
+    assert!(fixture.node.requests_for("sendrawtransaction")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_forwarding_shares_discovery_schedule_and_one_tip_check() -> Result<()> {
     let broadcasts = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let advertised = Arc::clone(&broadcasts);

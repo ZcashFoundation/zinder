@@ -583,6 +583,55 @@ async fn an_expired_wallet_wait_answers_as_without_the_wait() -> eyre::Result<()
     check_expired_wait_answers_as_without_it::<Wallet>().await
 }
 
+/// A range that ends past the reader's tip, once its wait expires, still
+/// streams the blocks the reader holds and then ends `OUT_OF_RANGE`.
+async fn check_expired_wait_range_streams_through_the_tip<M: Mode>() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let lagging_slot = M::slot(&readers.lagging)?;
+    let lagging = M::server(&lagging_slot, tip_wait(EXPIRING_WAIT))?;
+    let started = Instant::now();
+    let stream = lagging
+        .get_block_range(Request::new(range(
+            u64::from(LAGGING_TIP),
+            u64::from(SERVED_TIP),
+        )))
+        .await?
+        .into_inner();
+    let waited = started.elapsed();
+    assert!(
+        waited >= EXPIRING_WAIT,
+        "the range answered after {waited:?}, before its wait expired"
+    );
+    let mut stream = std::pin::pin!(stream);
+    let mut heights = Vec::new();
+    let mut ending = None;
+    while let Some(message) = stream.next().await {
+        match message {
+            Ok(block) => heights.push(block.height),
+            Err(status) => ending = Some(rejected(&status)),
+        }
+    }
+    assert_eq!(heights, vec![u64::from(LAGGING_TIP)]);
+    assert_eq!(
+        ending,
+        Some((
+            Code::OutOfRange,
+            format!("block {SERVED_TIP} is newer than latest block {LAGGING_TIP}")
+        ))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_light_wallet_wait_range_streams_through_the_tip() -> eyre::Result<()> {
+    check_expired_wait_range_streams_through_the_tip::<LightWallet>().await
+}
+
+#[tokio::test]
+async fn an_expired_wallet_wait_range_streams_through_the_tip() -> eyre::Result<()> {
+    check_expired_wait_range_streams_through_the_tip::<Wallet>().await
+}
+
 /// A height further past the tip than the block window fails at once.
 #[tokio::test]
 async fn a_height_past_the_block_window_fails_at_once() -> eyre::Result<()> {
