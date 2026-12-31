@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder run query`, and `zinder serve` when `query.listen_addr` is set, now bind the query gRPC listener before `/readyz` can answer 200, so a client or load balancer that connects as soon as the query role reports ready no longer gets `connection refused`. A listener that cannot bind still stops startup.'
+time: 2026-12-18T08:57:00.863035+05:30
+custom:
+    Bump: patch
+    PR: "1421"
+    Upgrade: compatible
