@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::stream::try_unfold;
@@ -21,7 +22,7 @@ use zinder_proto::wire::{chain_coverage_from_message, decode_chain_freshness};
 use super::{
     CONNECT_TIMEOUT, RemoteClientOptions, RemoteOpenOptions, build_endpoint,
     chain_epoch_from_message_with_network, connect_channel, ensure_network_name,
-    ensure_supported_contract_revision, has_zinder_error_info,
+    ensure_supported_contract_revision, has_zinder_error_info, within_call_deadline,
 };
 use crate::proxy::Socks5Proxy;
 use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
@@ -103,6 +104,7 @@ pub struct ExplorerIndex {
     proxy: Option<Socks5Proxy>,
     network: Network,
     retry_reads: bool,
+    call_deadline: Duration,
     bearer_token: Option<MetadataValue<Ascii>>,
 }
 
@@ -283,6 +285,7 @@ impl ExplorerIndex {
         options: RemoteOpenOptions,
         client_options: RemoteClientOptions,
     ) -> Result<Self, IndexerError> {
+        let call_deadline = client_options.resolved_call_deadline()?;
         let endpoint = tls::configure(
             build_endpoint(options.endpoint)?,
             client_options.tls_roots.as_ref(),
@@ -302,6 +305,7 @@ impl ExplorerIndex {
             proxy,
             network: options.network,
             retry_reads: client_options.retry_reads,
+            call_deadline,
             bearer_token: None,
         })
     }
@@ -362,12 +366,14 @@ impl ExplorerIndex {
             .with_retries(|slot| async move {
                 self.require_method(&slot, rpc_method!(RecentTransactions))
                     .await?;
-                let chunks = slot
-                    .client()
-                    .recent_transactions(self.authorized(request.clone()))
-                    .await
-                    .map_err(AttemptFailure::Status)?
-                    .into_inner();
+                let chunks = within_call_deadline(
+                    self.call_deadline,
+                    slot.client()
+                        .recent_transactions(self.authorized(request.clone())),
+                )
+                .await
+                .map_err(AttemptFailure::Status)?
+                .into_inner();
                 Ok((slot, chunks))
             })
             .await?;
@@ -397,10 +403,13 @@ impl ExplorerIndex {
         let message = self
             .with_retries(|slot| async move {
                 self.require_method(&slot, method).await?;
-                invoke(slot.client(), self.authorized(request.clone()))
-                    .await
-                    .map(tonic::Response::into_inner)
-                    .map_err(AttemptFailure::Status)
+                within_call_deadline(
+                    self.call_deadline,
+                    invoke(slot.client(), self.authorized(request.clone())),
+                )
+                .await
+                .map(tonic::Response::into_inner)
+                .map_err(AttemptFailure::Status)
             })
             .await?;
         explorer_response(self.network, message, expected)

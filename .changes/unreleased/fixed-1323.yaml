@@ -1,0 +1,7 @@
+kind: fixed
+body: '`RemoteChainIndex` and `ExplorerIndex` now end each read attempt, including `RemoteChainIndex::server_info`, and each stream opening that gets no response within a deadline, 60 seconds by default, instead of waiting forever on a server that accepted the call. Set it with `RemoteClientOptions::with_call_deadline`. A call that reaches the deadline fails with the new `IndexerError::DeadlineExceeded` (`RetryPolicy::RetryWithBackoff`), and `with_read_retries` retries it. A `DEADLINE_EXCEEDED` status without a Zinder reason now also maps to `IndexerError::DeadlineExceeded` instead of `ServiceUnavailable`. Open streams and broadcasts are not bounded. No server change is needed.'
+time: 2026-12-14T12:34:16.731650000Z
+custom:
+    Bump: minor
+    PR: "1323"
+    Upgrade: compatible

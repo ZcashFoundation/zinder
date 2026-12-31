@@ -12,6 +12,7 @@ use zinder_proto::{
 
 use super::{
     RemoteChainIndex, RemoteChannelSlot, block_id_from_message, compact_block_from_message,
+    within_call_deadline,
 };
 use crate::{
     Capability, FollowCheckpoint, FollowFamily, FollowStart, FollowStep, FollowStream, IndexerError,
@@ -87,12 +88,12 @@ impl RemoteChainIndex {
             }),
             family: follow_family_message(family) as i32,
         };
-        let response = admitted
-            .client()
-            .chain
-            .follow_blocks(Request::new(request))
-            .await
-            .map_err(|status| self.map_status_for_slot(admitted.slot(), status))?;
+        let response = within_call_deadline(
+            self.call_deadline,
+            admitted.client().chain.follow_blocks(Request::new(request)),
+        )
+        .await
+        .map_err(|status| self.map_status_for_slot(admitted.slot(), status))?;
         let state = FollowState {
             wire: response.into_inner(),
             progress,

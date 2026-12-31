@@ -369,6 +369,18 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// A remote read or stream opening got no response before its deadline:
+    /// the client's per-call deadline, or a deadline the server or a proxy
+    /// enforced without a Zinder reason.
+    ///
+    /// Retry with backoff. An endpoint that keeps timing out is overloaded or
+    /// stalled.
+    #[error("remote call deadline exceeded: {reason}")]
+    DeadlineExceeded {
+        /// Stable diagnostic reason.
+        reason: String,
+    },
+
     /// A response was missing a required field or carried invalid bytes.
     #[error("malformed response field {field}: {reason}")]
     MalformedResponse {
@@ -498,6 +510,8 @@ impl IndexerError {
             let reason = format!("missing zinder.dev ErrorInfo: {message}");
             return if refuses_retries(&status) {
                 Self::FailedPrecondition { reason }
+            } else if status.code() == Code::DeadlineExceeded {
+                Self::DeadlineExceeded { reason: message }
             } else {
                 Self::ServiceUnavailable { reason }
             };
@@ -614,6 +628,7 @@ impl IndexerError {
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::DeadlineExceeded { .. }
             | Self::BlockingTaskFailed { .. }
             | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
@@ -649,6 +664,7 @@ impl IndexerError {
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::DeadlineExceeded { .. }
             | Self::StorageUnavailable { .. }
             | Self::BlockingTaskFailed { .. } => RetryPolicy::RetryWithBackoff,
             Self::RemoteFailure { retry_policy, .. } => *retry_policy,
@@ -755,6 +771,7 @@ impl IndexerError {
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
+            | Self::DeadlineExceeded { .. }
             | Self::BlockingTaskFailed { .. }
             | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
