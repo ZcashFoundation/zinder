@@ -1,0 +1,7 @@
+kind: fixed
+body: The projector now refuses a `wallet.path` that is itself a mount point with `WalletPathIsMountPoint`, before it creates a lock or staging, and tells you to mount the parent directory instead. On Linux it also refuses the path when it cannot read `/proc/self/mountinfo`.
+time: 2026-12-19T07:24:19.620855+05:30
+custom:
+    Bump: patch
+    PR: "1450"
+    Upgrade: compatible

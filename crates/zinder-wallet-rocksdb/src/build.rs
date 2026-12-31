@@ -28,6 +28,7 @@ use crate::{
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletStore,
     build_lock::WalletBuildLock,
     build_progress::BuildProgress,
+    mount_root::{MountTable, SystemMounts},
     projection_load::{
         DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad, ReplaySliceProvider,
         WalletProjectionLoadConfig, write_projection_ssts_from_provider,
@@ -620,8 +621,22 @@ pub fn build_wallet_from_canonical<Source>(
 where
     Source: WalletProjectionReplaySource + ?Sized,
 {
+    build_wallet_with_mounts(canonical, wallet_path.as_ref(), options, &SystemMounts)
+}
+
+/// Builds as [`build_wallet_from_canonical`] does, reading mount points from
+/// `mounts`.
+pub(crate) fn build_wallet_with_mounts<Source>(
+    canonical: &Source,
+    wallet_path: &Path,
+    options: RocksDbWalletBuildOptions,
+    mounts: &dyn MountTable,
+) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
+where
+    Source: WalletProjectionReplaySource + ?Sized,
+{
     let source = DirectReplaySource(canonical);
-    prepare_settled_build(&source, wallet_path.as_ref(), options, &|| false)?
+    prepare_settled_build(&source, wallet_path, options, &|| false, mounts)?
         .publish(&source, &|| false)
 }
 
@@ -637,7 +652,13 @@ pub fn build_wallet_from_canonical_secondary(
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
     let build = {
         let source = DirectReplaySource(&*canonical);
-        prepare_settled_build(&source, wallet_path.as_ref(), options, &cancelled)?
+        prepare_settled_build(
+            &source,
+            wallet_path.as_ref(),
+            options,
+            &cancelled,
+            &SystemMounts,
+        )?
     };
     check_cancelled(&cancelled)?;
     canonical
@@ -667,7 +688,13 @@ pub fn build_wallet_from_canonical_primary(
         checkpoint: initial_ready.sequence_checkpoint,
         ready: initial_ready,
     };
-    let build = prepare_settled_build(&initial, wallet_path.as_ref(), options, &cancelled)?;
+    let build = prepare_settled_build(
+        &initial,
+        wallet_path.as_ref(),
+        options,
+        &cancelled,
+        &SystemMounts,
+    )?;
     check_cancelled(&cancelled)?;
     let refreshed_snap = crate::projection_load::verify_primary_settled_checkpoint_with_retry(
         canonical,
@@ -775,8 +802,9 @@ pub(super) fn prepare_settled_build(
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
+    mounts: &dyn MountTable,
 ) -> Result<SettledBuild, RocksDbWalletError> {
-    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+    prepare_settled_build_inner(canonical, wallet_path, options, cancelled, mounts)
 }
 
 #[cfg(not(test))]
@@ -785,8 +813,9 @@ fn prepare_settled_build(
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
+    mounts: &dyn MountTable,
 ) -> Result<SettledBuild, RocksDbWalletError> {
-    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+    prepare_settled_build_inner(canonical, wallet_path, options, cancelled, mounts)
 }
 
 fn prepare_settled_build_inner(
@@ -794,6 +823,7 @@ fn prepare_settled_build_inner(
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
+    mounts: &dyn MountTable,
 ) -> Result<SettledBuild, RocksDbWalletError> {
     let started = Instant::now();
     if options.accumulator_hashing_workers.get() > MAX_ACCUMULATOR_HASHING_WORKERS {
@@ -807,7 +837,7 @@ fn prepare_settled_build_inner(
     check_cancelled(cancelled)?;
     let checkpoint = ready.sequence_checkpoint;
     let network = canonical.build_network();
-    let lock = WalletBuildLock::acquire(wallet_path)?;
+    let lock = WalletBuildLock::acquire_with(wallet_path, mounts)?;
     remove_abandoned_build_paths(wallet_path, &lock)?;
     let staging = FreshWalletProjectionStaging::create(projection_staging_path(wallet_path))?;
     let phase_started = Instant::now();

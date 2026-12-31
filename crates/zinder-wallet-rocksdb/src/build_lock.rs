@@ -4,7 +4,10 @@ use std::path::Path;
 
 use zinder_rocksdb_bulk_load::{BuildLock, BuildLockError};
 
-use crate::RocksDbWalletError;
+use crate::{
+    RocksDbWalletError,
+    mount_root::{MountTable, SystemMounts, refuse_mount_root},
+};
 
 /// Advisory lock on a wallet path, held while one process builds or discards it.
 ///
@@ -18,6 +21,19 @@ pub(crate) struct WalletBuildLock {
 impl WalletBuildLock {
     /// Acquires the lock for `wallet_path` without blocking.
     pub(crate) fn acquire(wallet_path: &Path) -> Result<Self, RocksDbWalletError> {
+        Self::acquire_with(wallet_path, &SystemMounts)
+    }
+
+    /// Acquires the lock for `wallet_path` without blocking, reading mount
+    /// points from `mounts`.
+    ///
+    /// A wallet path that is a mount point is refused before anything is
+    /// created, because a build cannot install a wallet there.
+    pub(crate) fn acquire_with(
+        wallet_path: &Path,
+        mounts: &dyn MountTable,
+    ) -> Result<Self, RocksDbWalletError> {
+        refuse_mount_root(wallet_path, mounts)?;
         let parent = match wallet_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
@@ -63,6 +79,24 @@ mod tests {
         drop(held);
         drop(WalletBuildLock::acquire(&wallet_path)?);
         assert!(temporary.path().join("wallet.build-lock").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_mounted_wallet_path_is_refused_before_the_lock_file_exists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let wallet_path = std::fs::canonicalize(temporary.path())?.join("wallet");
+        std::fs::create_dir(&wallet_path)?;
+
+        assert!(matches!(
+            WalletBuildLock::acquire_with(
+                &wallet_path,
+                &crate::mount_root::SimulatedMount::Bind(wallet_path.clone()),
+            ),
+            Err(RocksDbWalletError::WalletPathIsMountPoint { .. })
+        ));
+        assert!(!temporary.path().join("wallet.build-lock").exists());
         Ok(())
     }
 
