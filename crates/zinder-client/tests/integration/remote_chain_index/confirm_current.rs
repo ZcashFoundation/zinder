@@ -569,10 +569,77 @@ async fn a_candidate_the_server_has_not_reached_is_withheld() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_writer_that_replaced_a_candidate_the_server_has_not_reached_displaces_it() -> Result<()>
+{
+    // The reader serves through the tip, and its writer already confirmed
+    // another block at the candidate's height.
+    let chain = main_chain();
+    let candidate = block_of(&chain.clone().extend_blocks(2), TIP + 2)?;
+    let replacement = block_of(
+        &chain.fork_at(BlockHeight::new(TIP + 1))?.extend_blocks(2),
+        TIP + 2,
+    )?;
+    let index = AttestedReader::spawn(
+        &chain,
+        attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(1),
+            Some(replacement),
+        ),
+    )
+    .await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::Displaced { replacement })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_confirmation_that_cannot_show_a_replacement_leaves_the_candidate_above_the_served_tip()
+-> Result<()> {
+    let chain = main_chain();
+    let served_tip = block_of(&chain, TIP)?;
+    let longer = chain.clone().extend_blocks(3);
+    let candidate = block_of(&longer, TIP + 2)?;
+    let other_branch = chain.fork_at(BlockHeight::new(TIP + 1))?.extend_blocks(3);
+    for confirmed in [
+        // The writer confirmed the candidate itself.
+        candidate,
+        // The writer confirmed a block below the candidate, on its branch or
+        // on another one, neither of which shows what holds its height.
+        block_of(&longer, TIP + 1)?,
+        block_of(&other_branch, TIP + 1)?,
+        // The writer confirmed a block above the candidate on another
+        // branch, but the reader serves no block that links it to the
+        // candidate's height.
+        block_of(&other_branch, TIP + 3)?,
+    ] {
+        let index = AttestedReader::spawn(
+            &chain,
+            attested(
+                ChainFreshnessState::Current,
+                Duration::from_secs(1),
+                Some(confirmed),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            index.confirm_current(candidate).await?,
+            TipConfirmation::Withheld(WithholdReason::AboveServedTip { served_tip }),
+            "confirmed {confirmed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stale_writer_withholds_a_candidate_the_server_has_not_reached() -> Result<()> {
     let chain = main_chain();
     let tip = block_of(&chain, TIP)?;
     let candidate = BlockId::new(BlockHeight::new(TIP + 2), BlockHash::from_bytes([7; 32]));
+    let replacement = block_of(&chain.clone().extend_blocks(2), TIP + 2)?;
     // A reader behind a stale writer has nothing to catch up to.
     for freshness in [
         attested(
@@ -589,6 +656,12 @@ async fn a_stale_writer_withholds_a_candidate_the_server_has_not_reached() -> Re
             ChainFreshnessState::Current,
             Duration::from_secs(25),
             Some(tip),
+        ),
+        // An expired attestation shows no replacement either.
+        attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(25),
+            Some(replacement),
         ),
         ChainFreshness::unknown(),
     ] {

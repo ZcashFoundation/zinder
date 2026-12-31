@@ -103,6 +103,15 @@ impl RemoteChainIndex {
         if attestation_deadline(freshness, sent_at).is_none() {
             return Ok(Some(WithholdReason::StaleWriter { freshness }));
         }
+        // The writer already confirmed another block at the candidate's
+        // height, so catching up would only show the replacement. A block it
+        // confirmed at any other height says nothing about this one without
+        // a served block at the candidate's height to compare.
+        if let Some(replacement) = freshness.confirmed_block.filter(|confirmed| {
+            confirmed.height == candidate_tip.height && *confirmed != candidate_tip
+        }) {
+            return Ok(Some(WithholdReason::Displaced { replacement }));
+        }
         Ok(Some(WithholdReason::AboveServedTip {
             served_tip: BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash),
         }))
