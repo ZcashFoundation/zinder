@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Single-process RocksDB `zinder serve` now builds a fresh `wallet` store on the shared block cache instead of a second private one, and its native query listener reports the writer''s live freshness instead of `Unknown`.'
+time: 2026-12-24T00:00:00Z
+custom:
+    Bump: patch
+    PR: "1584"
+    Upgrade: compatible

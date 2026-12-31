@@ -14,12 +14,12 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tonic::Status;
+use tonic::{Request, Status};
 use zinder_core::{
     BlockHeight, ChainFreshness, TransactionId, wire::encode_zinder_native_chain_name,
 };
 use zinder_ingest::{
-    CanonicalControlHandle, LiveMempoolOwner,
+    CanonicalControlHandle, CanonicalIngestControlGrpcAdapter, LiveMempoolOwner,
     runtime::{
         config::{IngestConfigError, resolve_ingest_config_from_raw},
         in_process::start_in_process_ingest,
@@ -35,8 +35,11 @@ use zinder_lightwalletd::{
 };
 use zinder_proto::{
     capabilities::{CapabilitySurface, always_on_capability_strings},
-    v1::chain,
-    wire::{TransactionAbsence, mempool_entry_message},
+    v1::{
+        chain,
+        ingest::{WriterStatusRequest, ingest_control_server::IngestControl as _},
+    },
+    wire::{TransactionAbsence, decode_chain_freshness, mempool_entry_message},
 };
 use zinder_query::{
     EpochPinRetention, InProcessMempoolEventStream, InProcessWriter, InProcessWriterBackend,
@@ -78,22 +81,21 @@ const MEMPOOL_STREAM_POLL_FALLBACK: Duration = Duration::from_millis(250);
 struct LiveInProcessMempool {
     owner: LiveMempoolOwner,
     canonical_control: CanonicalControlHandle,
-    canonical_share: CanonicalPrimaryShare,
-    writer_readiness: Readiness,
+    /// Answers `WriterStatus` by direct call, with the attestation split
+    /// reader processes receive from the writer.
+    writer_status: CanonicalIngestControlGrpcAdapter,
 }
 
 impl LiveInProcessMempool {
     fn new(
         owner: LiveMempoolOwner,
         canonical_control: CanonicalControlHandle,
-        canonical_share: CanonicalPrimaryShare,
-        writer_readiness: Readiness,
+        writer_status: CanonicalIngestControlGrpcAdapter,
     ) -> Self {
         Self {
             owner,
             canonical_control,
-            canonical_share,
-            writer_readiness,
+            writer_status,
         }
     }
 
@@ -333,17 +335,26 @@ impl InProcessWriterBackend for LiveInProcessMempool {
     }
 
     async fn writer_attestation(&self) -> WriterAttestation {
-        let Ok(status) = self.canonical_control.writer_status().await else {
+        let Ok(response) = self
+            .writer_status
+            .writer_status(Request::new(WriterStatusRequest {}))
+            .await
+        else {
             return WriterAttestation::unknown();
         };
-        let schedule = status.network_upgrade_schedule.as_ref().and_then(|s| {
-            NetworkUpgradeScheduleIdentity::from_writer_status(Some(s.revision), &s.fingerprint)
-        });
-        let _ = self.writer_readiness.report();
-        let _ = self.canonical_share.current_epoch();
+        let status = response.into_inner();
+        // Absent until the writer has observed its node.
+        let freshness = status
+            .freshness
+            .as_ref()
+            .and_then(|message| decode_chain_freshness(message).ok())
+            .unwrap_or_else(ChainFreshness::unknown);
         WriterAttestation {
-            freshness: ChainFreshness::unknown(),
-            network_upgrade_schedule: schedule,
+            freshness,
+            network_upgrade_schedule: NetworkUpgradeScheduleIdentity::from_writer_status(
+                status.network_upgrade_schedule_revision,
+                &status.network_upgrade_schedule_fingerprint,
+            ),
         }
     }
 }
@@ -603,8 +614,13 @@ pub(crate) async fn run_single_process(plan: SupervisionPlan) -> Result<(), Supe
     let mempool_bridge = Arc::new(LiveInProcessMempool::new(
         ingest.mempool_owner.clone(),
         ingest.canonical_control.clone(),
-        ingest.canonical_share.clone(),
-        writer_readiness_handle.clone(),
+        CanonicalIngestControlGrpcAdapter::new(
+            plan.network,
+            ingest.canonical_control.clone(),
+            ingest.mempool_owner.clone(),
+            Arc::clone(&ingest.node_source),
+            ingest.writer_readiness.clone(),
+        ),
     ));
     let mempool_surface: SharedMempoolSurface = Arc::new(InProcessMempoolSurface::new(Arc::clone(
         &mempool_bridge,
@@ -1422,6 +1438,9 @@ fn isolate_optional_task(
         }
     })
 }
+
+#[cfg(test)]
+mod writer_attestation_tests;
 
 #[cfg(test)]
 mod tests {

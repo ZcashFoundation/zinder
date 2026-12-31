@@ -29,7 +29,8 @@ use zinder_core::{
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalRetainedEvent, CanonicalStoreError,
-    RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget, build_block_based_table_factory,
+    RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceBudget,
+    build_block_based_table_factory,
     header_admission::OpenedSchemaCheck,
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb,
     schema_admission::{AdmissionRole, AdmittedSchema, SchemaVersion},
@@ -127,7 +128,7 @@ pub struct WalletRecoveryAdmissionConfig<'staging> {
 #[derive(Clone, Debug)]
 pub struct RocksDbWalletBuildStore {
     store_path: std::path::PathBuf,
-    resource_budget: RocksDbResourceBudget,
+    resources: RocksDbOpenResources,
     network: Network,
 }
 
@@ -183,7 +184,7 @@ pub(crate) const ADDRESS_UNSPENT_KEY_BYTES: usize = 72;
 pub(crate) struct RocksDbWalletBuilder {
     bounded_open: BoundedRocksDbOpen,
     store_path: std::path::PathBuf,
-    resource_budget: RocksDbResourceBudget,
+    resources: RocksDbOpenResources,
     control: WalletStoreControlRecord,
 }
 
@@ -382,8 +383,29 @@ impl RocksDbWalletBuildStore {
         supported_reorg_depth: u32,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, RocksDbWalletError> {
+        Self::create_fresh_with_resources(
+            path,
+            network,
+            plan,
+            supported_reorg_depth,
+            resource_budget,
+        )
+    }
+
+    /// Creates a fresh BUILDING store whose every open uses `resources` (for
+    /// example, a shared block cache in single-process `zinder serve`).
+    pub(crate) fn create_fresh_with_resources(
+        path: impl AsRef<Path>,
+        network: Network,
+        plan: WalletProjectionBuildPlan,
+        supported_reorg_depth: u32,
+        resources: impl Into<RocksDbOpenResources>,
+    ) -> Result<Self, RocksDbWalletError> {
+        let resources = resources.into();
         let path = path.as_ref();
-        validate_resource_budget(resource_budget)?;
+        resources
+            .validate()
+            .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })?;
         if path.symlink_metadata().is_ok() {
             return Err(RocksDbWalletError::PathNotFresh {
                 path: path.to_path_buf(),
@@ -398,7 +420,7 @@ impl RocksDbWalletBuildStore {
             RocksDbOpenRole::Primary {
                 path: &initialization_path,
             },
-            resource_budget,
+            resources.clone(),
             wallet_column_family_descriptors_at(header.schema()),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("fresh build-store open", source))?;
@@ -423,7 +445,7 @@ impl RocksDbWalletBuildStore {
             })?;
         Ok(Self {
             store_path,
-            resource_budget,
+            resources,
             network,
         })
     }
@@ -446,7 +468,7 @@ impl RocksDbWalletBuildStore {
         schema_open::unfinished_header(&store_path, expected_network)?;
         Ok(Self {
             store_path,
-            resource_budget,
+            resources: resource_budget.into(),
             network: expected_network,
         })
     }
@@ -485,7 +507,7 @@ impl RocksDbWalletBuildStore {
         require_exact_column_families(&self.store_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             role,
-            self.resource_budget,
+            self.resources.clone(),
             wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("building store open", source))?;
@@ -506,14 +528,14 @@ impl RocksDbWalletBuilder {
         Ok(Self {
             bounded_open,
             store_path: build_store.store_path,
-            resource_budget: build_store.resource_budget,
+            resources: build_store.resources,
             control,
         })
     }
 
     /// Returns column-family options identical to those used by the BUILDING store.
     pub(crate) fn column_family_options(&self) -> WalletColumnFamilyOptions {
-        WalletColumnFamilyOptions::new(&self.bounded_open.block_cache, self.resource_budget)
+        WalletColumnFamilyOptions::new(&self.bounded_open.block_cache, self.resources.budget())
     }
 
     #[cfg(test)]
@@ -569,7 +591,7 @@ impl RocksDbWalletBuilder {
             .get_db_identity()
             .map_err(|source| RocksDbWalletError::rocksdb("database identity read", source))?;
         let store_path = self.store_path.clone();
-        let resource_budget = self.resource_budget;
+        let resources = self.resources.clone();
         let expected_control = self.control.clone();
         drop(self);
         let flush_and_close = close_started.elapsed();
@@ -580,7 +602,7 @@ impl RocksDbWalletBuilder {
         require_exact_column_families(&store_path, schema)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
-            resource_budget,
+            resources,
             wallet_column_family_descriptors_at(schema),
         )
         .map_err(|source| RocksDbWalletError::rocksdb("cold publication reopen", source))?;
@@ -5029,6 +5051,42 @@ mod tests {
             ),
             Err(RocksDbWalletError::StoreNotReady { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_build_loads_and_reopens_on_the_shared_block_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let mut cache =
+            rust_rocksdb::Cache::new_lru_cache(usize::try_from(budget.block_cache_bytes)?);
+        let shared = zinder_store::SharedBlockCache::from_cache(cache.clone());
+        let temporary = TempDir::new()?;
+        let build_store = RocksDbWalletBuildStore::create_fresh_with_resources(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            WalletProjectionBuildPlan::new(source_identity().settled_tip()),
+            0,
+            RocksDbOpenResources::with_shared_block_cache(budget, &shared),
+        )?;
+
+        // Resizing the shared cache shows through a store's handle only when
+        // both name one cache.
+        let original_capacity = cache.get_capacity();
+        let builder = RocksDbWalletBuilder::create_fresh(build_store)?;
+        cache.set_capacity(original_capacity * 2);
+        assert_eq!(
+            builder.bounded_open.block_cache.get_capacity(),
+            original_capacity * 2
+        );
+
+        cache.set_capacity(original_capacity);
+        let (cold, _) = builder.reopen_for_validation()?;
+        cache.set_capacity(original_capacity * 3);
+        assert_eq!(
+            cold.bounded_open.block_cache.get_capacity(),
+            original_capacity * 3
+        );
         Ok(())
     }
 

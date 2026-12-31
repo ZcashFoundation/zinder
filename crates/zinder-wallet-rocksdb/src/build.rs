@@ -16,7 +16,7 @@ use zinder_rocksdb_bulk_load::{VariableValueSortDurations, VariableValueSortEvid
 use zinder_store::{
     CanonicalPrimaryShare, CanonicalReplaySliceSource, CanonicalSequenceCheckpoint,
     CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore, RocksDbResourceBudget,
+    RocksDbCanonicalStore, RocksDbOpenResources, RocksDbResourceBudget,
 };
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionBuildPlan,
@@ -661,13 +661,42 @@ pub fn build_wallet_from_canonical_primary(
     options: RocksDbWalletBuildOptions,
     cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
+    build_wallet_from_canonical_primary_with_resources(
+        canonical,
+        wallet_path,
+        options.resource_budget,
+        options,
+        cancelled,
+    )
+}
+
+/// Builds as [`build_wallet_from_canonical_primary`] does, opening the wallet
+/// with explicit open resources (for example, a shared block cache in
+/// single-process `zinder serve`).
+///
+/// `resources` replaces [`RocksDbWalletBuildOptions::resource_budget`]. The
+/// returned store stays open on them.
+pub fn build_wallet_from_canonical_primary_with_resources(
+    canonical: &CanonicalPrimaryShare,
+    wallet_path: impl AsRef<Path>,
+    resources: impl Into<RocksDbOpenResources>,
+    options: RocksDbWalletBuildOptions,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
+    let resources = resources.into();
     let initial_ready = canonical.current_snapshot().ready_evidence();
     let initial = PrimaryShareReplaySource {
         share: canonical,
         checkpoint: initial_ready.sequence_checkpoint,
         ready: initial_ready,
     };
-    let build = prepare_settled_build(&initial, wallet_path.as_ref(), options, &cancelled)?;
+    let build = prepare_settled_build_inner(
+        &initial,
+        wallet_path.as_ref(),
+        resources,
+        options,
+        &cancelled,
+    )?;
     check_cancelled(&cancelled)?;
     let refreshed_snap = crate::projection_load::verify_primary_settled_checkpoint_with_retry(
         canonical,
@@ -776,7 +805,13 @@ pub(super) fn prepare_settled_build(
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SettledBuild, RocksDbWalletError> {
-    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+    prepare_settled_build_inner(
+        canonical,
+        wallet_path,
+        options.resource_budget.into(),
+        options,
+        cancelled,
+    )
 }
 
 #[cfg(not(test))]
@@ -786,12 +821,19 @@ fn prepare_settled_build(
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SettledBuild, RocksDbWalletError> {
-    prepare_settled_build_inner(canonical, wallet_path, options, cancelled)
+    prepare_settled_build_inner(
+        canonical,
+        wallet_path,
+        options.resource_budget.into(),
+        options,
+        cancelled,
+    )
 }
 
 fn prepare_settled_build_inner(
     canonical: &impl WalletBuildReplaySource,
     wallet_path: &Path,
+    resources: RocksDbOpenResources,
     options: RocksDbWalletBuildOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SettledBuild, RocksDbWalletError> {
@@ -811,12 +853,12 @@ fn prepare_settled_build_inner(
     remove_abandoned_build_paths(wallet_path, &lock)?;
     let staging = FreshWalletProjectionStaging::create(projection_staging_path(wallet_path))?;
     let phase_started = Instant::now();
-    let build_store = RocksDbWalletBuildStore::create_fresh(
+    let build_store = RocksDbWalletBuildStore::create_fresh_with_resources(
         wallet_path,
         network,
         WalletProjectionBuildPlan::new(checkpoint.through()),
         options.supported_reorg_depth,
-        options.resource_budget,
+        resources,
     )?;
     let builder = RocksDbWalletBuilder::create_fresh(build_store)?;
     let store_initialization = phase_started.elapsed();

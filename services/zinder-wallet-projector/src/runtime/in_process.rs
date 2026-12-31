@@ -2,7 +2,7 @@
 //!
 //! Opens zero canonical `RocksDB` secondaries and performs zero loopback
 //! `IngestControl` polling. Builds fresh wallets via
-//! [`build_wallet_from_canonical_primary`], catches up lagging wallets through
+//! [`build_wallet_from_canonical_primary_with_resources`], catches up lagging wallets through
 //! cursor-paged retained canonical events on [`CanonicalPrimaryShare`], admits
 //! the converged store through [`RocksDbWalletFollowingStore::into_ready_store`],
 //! publishes [`WalletPrimaryShare`] with configured retention on the host
@@ -23,7 +23,7 @@ use zinder_store::{
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
     ResumableWallet, RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletFollowingStore,
-    RocksDbWalletStore, WalletPrimaryShare, build_wallet_from_canonical_primary,
+    RocksDbWalletStore, WalletPrimaryShare, build_wallet_from_canonical_primary_with_resources,
 };
 
 use super::config::{ProjectorConfig, ProjectorError};
@@ -248,8 +248,8 @@ enum InitialWalletState {
 
 /// Opens or builds the wallet primary store and starts in-process following.
 ///
-/// Uses [`build_wallet_from_canonical_primary`] when no READY wallet exists on
-/// disk, opens zero canonical secondaries, converges to the canonical primary
+/// Uses [`build_wallet_from_canonical_primary_with_resources`] when no READY
+/// wallet exists on disk, opens zero canonical secondaries, converges to the canonical primary
 /// before admitting and publishing [`WalletPrimaryShare`], and runs continuous
 /// watch-driven reconciliation until `cancel` fires.
 ///
@@ -273,8 +273,9 @@ pub async fn start_in_process_projector(
     let resources = select_wallet_resources(config.wallet_rocksdb_budget, shared_block_cache)?;
     let wallet_path = config.wallet_path.clone();
     let network = config.network;
+    let open_resources = resources.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        RocksDbWalletStore::open_resumable_with_resources(&wallet_path, network, resources)
+        RocksDbWalletStore::open_resumable_with_resources(&wallet_path, network, open_resources)
     })
     .await??;
 
@@ -299,9 +300,10 @@ pub async fn start_in_process_projector(
             let wallet_path_for_build = config.wallet_path.clone();
             let cancel_for_build = cancel.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                build_wallet_from_canonical_primary(
+                build_wallet_from_canonical_primary_with_resources(
                     &canonical_for_build,
                     wallet_path_for_build,
+                    resources,
                     build_options,
                     || cancel_for_build.is_cancelled(),
                 )
@@ -847,10 +849,11 @@ mod tests {
 
     use super::{
         IN_PROCESS_EVENT_PAGE_EVENTS, apply_next_in_process_step, converge_wallet_to_canonical,
-        select_wallet_resources,
+        select_wallet_resources, start_in_process_projector,
     };
     use crate::runtime::{
         config::ProjectorError,
+        parked_following::tests::park_config,
         tests::{empty_canonical_block, publish_test_canonical_store},
     };
 
@@ -874,6 +877,44 @@ mod tests {
                 actual,
             } if expected == budget.block_cache_bytes && actual == mismatched_bytes
         ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_wallet_is_built_on_the_shared_block_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut canonical = publish_test_canonical_store(
+            &dir.path().join("canonical"),
+            CanonicalReorgPolicy::new(4)?,
+        )?;
+        let share = canonical.enable_primary_publication(Duration::from_secs(30))?;
+        let mut config = park_config(dir.path(), "http://127.0.0.1:1", "127.0.0.1:1".parse()?)?;
+        config.reorg_window_blocks = 4;
+        let shared = SharedBlockCache::new(config.wallet_rocksdb_budget.block_cache_bytes);
+        let unused_bytes = shared.usage_bytes();
+
+        let cancel = CancellationToken::new();
+        let runtime = start_in_process_projector(
+            config,
+            share,
+            Some(shared.clone()),
+            Duration::from_secs(30),
+            8,
+            Readiness::new(ReadinessState::starting()),
+            cancel.clone(),
+        )
+        .await?
+        .ok_or("the build must not report cancellation")?;
+        let wallet =
+            tokio::time::timeout(Duration::from_secs(20), runtime.wallet_share_rx).await??;
+        // The canonical store has its own cache, so only the wallet can have
+        // filled this one.
+        assert!(shared.usage_bytes() > unused_bytes);
+
+        drop(wallet);
+        cancel.cancel();
+        runtime.projector_task.await??;
         Ok(())
     }
 

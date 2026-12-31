@@ -65,7 +65,7 @@ pub use build::{
     WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
     WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
     WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_primary,
-    build_wallet_from_canonical_secondary,
+    build_wallet_from_canonical_primary_with_resources, build_wallet_from_canonical_secondary,
 };
 pub use error::RocksDbWalletError;
 pub use primary_reader::{
