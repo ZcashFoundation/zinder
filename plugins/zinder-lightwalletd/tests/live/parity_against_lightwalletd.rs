@@ -568,6 +568,196 @@ async fn send_transaction_rejects_invalid_encoding_like_reference() -> Result<()
 
 #[tokio::test]
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
+async fn send_transaction_rejects_empty_payload_like_reference() -> Result<()> {
+    let _guard = init();
+    let Some(_env) = require_live()? else {
+        return Ok(());
+    };
+    let Some((mut zinder, mut reference)) = open_parity_clients().await? else {
+        return Ok(());
+    };
+
+    let request = || lightwalletd::RawTransaction {
+        data: Vec::new(),
+        height: 0,
+    };
+    let zinder_status = match zinder.send_transaction(request()).await {
+        Ok(response) => {
+            return Err(eyre!(
+                "Zinder accepted empty SendTransaction with {response:?}"
+            ));
+        }
+        Err(status) => status,
+    };
+    let reference_status = match reference.send_transaction(request()).await {
+        Ok(response) => {
+            return Err(eyre!(
+                "reference accepted empty SendTransaction with {response:?}"
+            ));
+        }
+        Err(status) => status,
+    };
+
+    assert_matching_status_code(
+        &zinder_status,
+        &reference_status,
+        Code::InvalidArgument,
+        "SendTransaction",
+        "empty payload",
+    );
+    assert_eq!(zinder_status.message(), reference_status.message());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
+async fn ascending_range_across_tip_matches_reference() -> Result<()> {
+    let _guard = init();
+    let Some(_env) = require_live()? else {
+        return Ok(());
+    };
+    let Some((mut zinder, mut reference)) = open_parity_clients().await? else {
+        return Ok(());
+    };
+
+    let common_tip = common_latest_height(&mut zinder, &mut reference).await?;
+    let start_height = common_tip.saturating_sub(5).max(1);
+    let end_height = common_tip.saturating_add(300);
+    let request = || BlockRange {
+        start: Some(BlockId {
+            height: start_height,
+            hash: Vec::new(),
+        }),
+        end: Some(BlockId {
+            height: end_height,
+            hash: Vec::new(),
+        }),
+        pool_types: Vec::new(),
+    };
+
+    let (zinder_blocks, zinder_end) =
+        drain_blocks(zinder.get_block_range(request()).await?.into_inner()).await;
+    let (reference_blocks, reference_end) =
+        drain_blocks(reference.get_block_range(request()).await?.into_inner()).await;
+
+    let zinder_status =
+        zinder_end.ok_or_else(|| eyre!("Zinder across-tip range ended OK unexpectedly"))?;
+    let reference_status =
+        reference_end.ok_or_else(|| eyre!("reference across-tip range ended OK unexpectedly"))?;
+    assert_matching_status_code(
+        &zinder_status,
+        &reference_status,
+        Code::OutOfRange,
+        "GetBlockRange",
+        "ascending across tip",
+    );
+    for (server, blocks) in [("Zinder", &zinder_blocks), ("reference", &reference_blocks)] {
+        ensure!(
+            blocks.first().map(|block| block.height) == Some(start_height)
+                && blocks
+                    .last()
+                    .is_some_and(|block| block.height >= common_tip),
+            "{server} across-tip blocks did not cover {start_height}..={common_tip}"
+        );
+        for (offset, block) in (0_u64..).zip(blocks.iter()) {
+            ensure!(
+                block.height == start_height + offset,
+                "{server} sent height {} where {} was due",
+                block.height,
+                start_height + offset
+            );
+        }
+        for pair in blocks.windows(2) {
+            if let [earlier, later] = pair {
+                ensure!(
+                    later.prev_hash == earlier.hash,
+                    "{server} block {} does not link to block {}",
+                    later.height,
+                    earlier.height
+                );
+            }
+        }
+    }
+    // Both servers answer from the same node, so the blocks both sent agree.
+    for (zinder_block, reference_block) in zinder_blocks.iter().zip(reference_blocks.iter()) {
+        ensure!(
+            zinder_block.hash == reference_block.hash,
+            "block {} hash differs between Zinder and the reference",
+            zinder_block.height
+        );
+    }
+    Ok(())
+}
+
+/// Drains a block-range stream, returning every block and the status that
+/// ended it, if any.
+async fn drain_blocks(
+    mut stream: tonic::Streaming<lightwalletd::CompactBlock>,
+) -> (Vec<lightwalletd::CompactBlock>, Option<Status>) {
+    let mut blocks = Vec::new();
+    loop {
+        match stream.message().await {
+            Ok(Some(block)) => blocks.push(block),
+            Ok(None) => return (blocks, None),
+            Err(status) => return (blocks, Some(status)),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
+async fn descending_range_above_tip_fails_up_front_like_reference() -> Result<()> {
+    let _guard = init();
+    let Some(_env) = require_live()? else {
+        return Ok(());
+    };
+    let Some((mut zinder, mut reference)) = open_parity_clients().await? else {
+        return Ok(());
+    };
+
+    let common_tip = common_latest_height(&mut zinder, &mut reference).await?;
+    let start_height = common_tip.saturating_add(5);
+    let end_height = common_tip.saturating_sub(5).max(1);
+    let request = || BlockRange {
+        start: Some(BlockId {
+            height: start_height,
+            hash: Vec::new(),
+        }),
+        end: Some(BlockId {
+            height: end_height,
+            hash: Vec::new(),
+        }),
+        pool_types: Vec::new(),
+    };
+
+    let mut up_front_statuses = Vec::new();
+    for (server, client) in [("Zinder", &mut zinder), ("reference", &mut reference)] {
+        let (blocks, ending) = match client.get_block_range(request()).await {
+            Ok(response) => drain_blocks(response.into_inner()).await,
+            Err(status) => (Vec::new(), Some(status)),
+        };
+        ensure!(
+            blocks.is_empty(),
+            "{server} sent {} block(s) before failing a descending range above the tip",
+            blocks.len()
+        );
+        up_front_statuses
+            .push(ending.ok_or_else(|| eyre!("{server} descending range above the tip ended OK"))?);
+    }
+    let [zinder_status, reference_status] = <[Status; 2]>::try_from(up_front_statuses)
+        .map_err(|_| eyre!("expected one status per server"))?;
+    assert_matching_status_code(
+        &zinder_status,
+        &reference_status,
+        Code::OutOfRange,
+        "GetBlockRange",
+        "descending starting above tip",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn standard_fee_matches_reference() -> Result<()> {
     let _guard = init();
     let Some(_env) = require_live()? else {

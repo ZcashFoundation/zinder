@@ -879,7 +879,39 @@ async fn get_block_range_methods_report_future_height_like_lightwalletd() -> eyr
     let store_fixture = acceptance_store_fixture()?;
     let adapter = acceptance_adapter(&store_fixture);
 
-    let request = || lightwalletd::BlockRange {
+    // Ascending start > tip and descending start > tip fail up front with zero items.
+    for (start, end) in [(2, 3), (2, 1)] {
+        let request = lightwalletd::BlockRange {
+            start: Some(lightwalletd::BlockId {
+                height: start,
+                hash: Vec::new(),
+            }),
+            end: Some(lightwalletd::BlockId {
+                height: end,
+                hash: Vec::new(),
+            }),
+            pool_types: Vec::new(),
+        };
+        let Err(status) = adapter.get_block_range(Request::new(request.clone())).await else {
+            return Err(eyre!(
+                "expected future-height error for {start}..={end}, got a block stream"
+            ));
+        };
+        assert_eq!(status.code(), Code::OutOfRange);
+
+        let Err(status) = adapter
+            .get_block_range_nullifiers(Request::new(request))
+            .await
+        else {
+            return Err(eyre!(
+                "expected future-height error for nullifiers {start}..={end}, got a block stream"
+            ));
+        };
+        assert_eq!(status.code(), Code::OutOfRange);
+    }
+
+    // Ascending start <= tip < end streams blocks through tip, then ends OutOfRange.
+    let across_tip = lightwalletd::BlockRange {
         start: Some(lightwalletd::BlockId {
             height: 1,
             hash: Vec::new(),
@@ -890,19 +922,25 @@ async fn get_block_range_methods_report_future_height_like_lightwalletd() -> eyr
         }),
         pool_types: Vec::new(),
     };
+    let drained_blocks = drain_slowly(
+        adapter
+            .get_block_range(Request::new(across_tip.clone()))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&drained_blocks.blocks, 1, 1);
+    assert_stream_ended_with(drained_blocks.ending.as_ref(), Code::OutOfRange);
 
-    let Err(status) = adapter.get_block_range(Request::new(request())).await else {
-        return Err(eyre!("expected future-height error, got a block stream"));
-    };
-    assert_eq!(status.code(), Code::OutOfRange);
-
-    let Err(status) = adapter
-        .get_block_range_nullifiers(Request::new(request()))
-        .await
-    else {
-        return Err(eyre!("expected future-height error, got a block stream"));
-    };
-    assert_eq!(status.code(), Code::OutOfRange);
+    let drained_nullifiers = drain_slowly(
+        adapter
+            .get_block_range_nullifiers(Request::new(across_tip))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&drained_nullifiers.blocks, 1, 1);
+    assert_stream_ended_with(drained_nullifiers.ending.as_ref(), Code::OutOfRange);
 
     Ok(())
 }
@@ -1596,7 +1634,7 @@ async fn get_block_range_ends_out_of_range_when_the_tip_falls_below_the_range() 
     )
     .await?;
 
-    assert_one_linked_chain(&drained.blocks, 1, 2_000);
+    assert_one_linked_chain(&drained.blocks, 1, 2_950);
     assert_stream_ended_with(drained.ending.as_ref(), Code::OutOfRange);
     assert_eq!(
         reorg_endings(&log_capture),
@@ -2063,7 +2101,7 @@ async fn block_range_streams_past_the_limit_are_refused_until_a_slot_returns() -
 
     // A request that fails returns its slot at once.
     let future_range = adapter
-        .get_block_range(Request::new(block_range_request(1, 9_999)))
+        .get_block_range(Request::new(block_range_request(9_998, 9_999)))
         .await;
     assert_eq!(
         future_range.err().map(|status| status.code()),
@@ -3570,6 +3608,9 @@ struct EpochPinRecorder<Inner> {
     /// on, as a replacement that lands between a later chunk's last look at
     /// the tip and its read does.
     replace_before_current_range_read: Arc<AtomicBool>,
+    /// Reports `inner`'s epoch, which a replacement has since superseded, as
+    /// the current epoch.
+    stale_current_epoch: Arc<AtomicBool>,
     refuse_block_header_reads: bool,
     completed_subtree_reads: Arc<AtomicUsize>,
     /// Epoch of the view that answered each successful compact-block range read.
@@ -3642,6 +3683,7 @@ impl<Inner> EpochPinRecorder<Inner> {
             replace_before_header: None,
             replace_before_current_encoded_read: Arc::new(AtomicBool::new(false)),
             replace_before_current_range_read: Arc::new(AtomicBool::new(false)),
+            stale_current_epoch: Arc::new(AtomicBool::new(false)),
             refuse_block_header_reads: false,
             completed_subtree_reads: Arc::new(AtomicUsize::new(0)),
             served_compact_block_epochs: Arc::new(Mutex::new(Vec::new())),
@@ -3700,6 +3742,13 @@ impl<Inner> EpochPinRecorder<Inner> {
         transparent_address_balance: TransparentAddressBalance,
     ) -> Self {
         self.transparent_address_balance = Some(transparent_address_balance);
+        self
+    }
+
+    /// Makes `current_chain_epoch` report `inner`'s epoch for the rest of
+    /// the test, as a reader does while its pair awaits replacement.
+    fn with_stale_current_epoch(self) -> Self {
+        self.stale_current_epoch.store(true, Ordering::SeqCst);
         self
     }
 
@@ -4011,6 +4060,14 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         self.inner.served_network_upgrades().await
     }
 
+    fn current_chain_epoch(&self) -> Option<zinder_core::ChainEpoch> {
+        if self.stale_current_epoch.load(Ordering::SeqCst) {
+            self.inner.current_chain_epoch()
+        } else {
+            None
+        }
+    }
+
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,
@@ -4205,10 +4262,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         }
         // Elsewhere the trait default's look before the read, through this
         // recorder's views and gates.
-        let chain_epoch = match self.current_chain_epoch() {
-            Some(chain_epoch) => chain_epoch,
-            None => self.hold_visible_tip_block().await?.0.chain_epoch,
-        };
+        let chain_epoch = self.hold_visible_tip_block().await?.0.chain_epoch;
         if chain_epoch.visible_tip_height < block_range.end {
             return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
         }
@@ -5274,6 +5328,27 @@ async fn send_transaction_forwards_accepted_to_zero_error_code() -> eyre::Result
     expected_id.reverse();
     assert_eq!(response.error_message, hex::encode(expected_id));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_transaction_rejects_empty_payload_without_calling_broadcaster() -> eyre::Result<()> {
+    let broadcaster = MockTransactionBroadcaster::accepted(TransactionId::from_bytes([0x42; 32]));
+    let (adapter, _store_fixture) = broadcasting_acceptance_adapter(broadcaster.clone()).await?;
+
+    let Err(status) = adapter
+        .send_transaction(Request::new(lightwalletd::RawTransaction {
+            data: Vec::new(),
+            height: 0,
+        }))
+        .await
+    else {
+        return Err(eyre!("expected InvalidArgument for empty SendTransaction"));
+    };
+
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "bad transaction data");
+    assert_eq!(broadcaster.call_count(), 0);
     Ok(())
 }
 

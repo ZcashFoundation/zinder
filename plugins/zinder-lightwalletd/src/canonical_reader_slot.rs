@@ -21,9 +21,9 @@ use zinder_store::{ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBl
 
 use crate::block_methods::{
     ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
-    EncodedChunkReadOutcome, RequestedBlock, view_reaches,
+    EncodedChunkReadOutcome, RequestedBlock,
 };
-use crate::block_range::FirstChunkHold;
+use crate::block_range::{FirstChunkHold, chunk_through_tip};
 use crate::recapture::captured_read_status;
 
 /// The canonical reader light-wallet serving answers from, which its owner
@@ -218,9 +218,10 @@ impl CompactBlockReads for CanonicalReaderSlot {
         }
         let reader = view.map_or_else(|| self.capture(), Arc::clone);
         let read_at = reader.chain_epoch();
-        if !view_reaches(&read_at, request.range) {
-            return None;
-        }
+        let request = EncodedCompactBlockRangeRequest {
+            range: chunk_through_tip(read_at.visible_tip_height, request.range, request.order)?,
+            ..request
+        };
         let started_at = Instant::now();
         let outcome = reader.try_read_cached_encoded_compact_block_range(request)?;
         let read_duration = started_at.elapsed();
@@ -268,6 +269,20 @@ impl CompactBlockReads for CanonicalReaderSlot {
         if self.is_postgres_view(&view) {
             return (
                 read_encoded_chunk_async(self, view, request, &cancel).await,
+                hold,
+            );
+        }
+        let peek_epoch = match &view {
+            ChunkView::Captured(reader) => reader.chain_epoch(),
+            ChunkView::Current => self.current.load().chain_epoch(),
+        };
+        if chunk_through_tip(peek_epoch.visible_tip_height, request.range, request.order).is_none()
+        {
+            return (
+                EncodedChunkReadOutcome::Failed {
+                    read_duration: None,
+                    failure: ChunkReadFailure::TipBelowChunk(peek_epoch),
+                },
                 hold,
             );
         }
@@ -416,9 +431,9 @@ where
         ChunkView::Current => (slot.capture(), true),
     };
     let read_at = reader.chain_epoch();
-    if !view_reaches(&read_at, chunk) {
+    let Some(chunk) = chunk_through_tip(read_at.visible_tip_height, chunk, order) else {
         return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(read_at));
-    }
+    };
     let started_at = Instant::now();
     let blocks = if is_current {
         reader
@@ -466,13 +481,15 @@ async fn read_encoded_chunk_async(
         ChunkView::Current => (slot.capture(), false),
     };
     let read_at = reader.chain_epoch();
-    if !view_reaches(&read_at, request.range) {
+    let Some(range) = chunk_through_tip(read_at.visible_tip_height, request.range, request.order)
+    else {
         drop(reader);
         return EncodedChunkReadOutcome::Failed {
             read_duration: None,
             failure: ChunkReadFailure::TipBelowChunk(read_at),
         };
-    }
+    };
+    let request = EncodedCompactBlockRangeRequest { range, ..request };
     let started_at = Instant::now();
     let outcome = if was_captured {
         reader
@@ -523,9 +540,9 @@ fn read_chunk_on_this_thread<Output>(
         ChunkView::Current => (slot.capture(), true),
     };
     let read_at = reader.chain_epoch();
-    if !view_reaches(&read_at, chunk) {
+    let Some(chunk) = chunk_through_tip(read_at.visible_tip_height, chunk, order) else {
         return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(read_at));
-    }
+    };
     let started_at = Instant::now();
     let blocks = if is_current {
         read_on_blocking_thread(
@@ -574,13 +591,15 @@ fn read_encoded_chunk_on_this_thread(
         ChunkView::Current => (slot.capture(), false),
     };
     let read_at = reader.chain_epoch();
-    if !view_reaches(&read_at, request.range) {
+    let Some(range) = chunk_through_tip(read_at.visible_tip_height, request.range, request.order)
+    else {
         drop(reader);
         return EncodedChunkReadOutcome::Failed {
             read_duration: None,
             failure: ChunkReadFailure::TipBelowChunk(read_at),
         };
-    }
+    };
+    let request = EncodedCompactBlockRangeRequest { range, ..request };
     let started_at = Instant::now();
     let outcome = if was_captured {
         read_on_blocking_thread(

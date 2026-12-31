@@ -364,7 +364,11 @@ async fn assert_terminal_error_statuses(
     http: &Client,
     native: &mut CompactTxStreamerClient<Channel>,
 ) -> Result<()> {
-    let past_tip = range_request(4_096, u64::from(TOTAL_BLOCKS) + 1, &[]);
+    let past_tip = range_request(
+        u64::from(TOTAL_BLOCKS) + 1,
+        u64::from(TOTAL_BLOCKS) + 2,
+        &[],
+    );
     let unretained_zero = range_request(0, 4_097, &[]);
     let missing_start = lightwalletd::BlockRange {
         start: None,

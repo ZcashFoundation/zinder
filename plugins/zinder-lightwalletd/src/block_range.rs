@@ -22,9 +22,12 @@
 //! sent and the blocks to come form one chain. Otherwise a reorg replaced a
 //! block the stream needs, and the stream ends after the blocks it already
 //! sent with the code lightwalletd returns for the same case: `ABORTED` for a
-//! broken link, and `OUT_OF_RANGE` when the visible tip fell below a height
-//! still to send. ADR-0015, "Compatibility block-range streams", records the
-//! contract.
+//! broken link or a tip block replaced at the height the stream ended at, and
+//! `OUT_OF_RANGE` when the visible tip fell below a height still to send. Both
+//! count as reorg endings. A range that reaches above the visible tip is sent
+//! up to the tip and then ends with `OUT_OF_RANGE`, which does not count as a
+//! reorg ending because the tip still names the last block the stream sent.
+//! ADR-0015, "Compatibility block-range streams", records the contract.
 //!
 //! A stream holds one slot of a process-wide [`BlockRangeStreamLimit`] from
 //! its admission until the stream ends, fails, or its response is dropped, and
@@ -251,8 +254,25 @@ impl BlockRangeChunks {
     /// Returns the heights the next chunk read may cover, at the end of the
     /// remaining range that the stream sends first: up to 1,000, or the
     /// heights [`Self::checked_heights`] offers alone.
+    ///
+    /// An ascending chunk may reach above the visible tip. The read clamps it
+    /// to the tip of the view it answers at, as [`Self::next_chunk_at`] does.
     #[must_use]
     pub(crate) fn next_chunk(&self) -> Option<BlockHeightRange> {
+        self.next_chunk_at(BlockHeight::new(u32::MAX))
+    }
+
+    /// Returns the heights of [`Self::next_chunk`] that a view whose visible
+    /// tip is `visible_tip` can serve.
+    ///
+    /// See [`chunk_through_tip`]. Returns `None` when no chunk remains or the
+    /// view serves none of it.
+    #[must_use]
+    pub(crate) fn next_chunk_at(&self, visible_tip: BlockHeight) -> Option<BlockHeightRange> {
+        chunk_through_tip(visible_tip, self.offered_chunk()?, self.order())
+    }
+
+    fn offered_chunk(&self) -> Option<BlockHeightRange> {
         let remaining = self.remaining?;
         let heights = if self.only_checked {
             self.checked_unkept
@@ -301,12 +321,18 @@ impl BlockRangeChunks {
 
     /// Moves past `read_blocks` heights at the end of the remaining range
     /// that the stream sends first, the blocks a read of
-    /// [`Self::next_chunk`] kept.
+    /// [`Self::next_chunk_at`] kept at a view whose visible tip is
+    /// `visible_tip`.
+    ///
+    /// Only the heights that read could serve count as checked against
+    /// retained history, so heights above `visible_tip` that an ascending
+    /// read cut off are never offered again as checked.
     ///
     /// A read that kept no block leaves the plan unchanged. Its caller must
     /// end the stream, as the continuity check of an empty chunk does.
-    pub(crate) fn advance(&mut self, read_blocks: usize) {
-        let (Some(remaining), Some(offered)) = (self.remaining, self.next_chunk()) else {
+    pub(crate) fn advance(&mut self, read_blocks: usize, visible_tip: BlockHeight) {
+        let (Some(remaining), Some(offered)) = (self.remaining, self.next_chunk_at(visible_tip))
+        else {
             return;
         };
         let span = remaining.end.value() - remaining.start.value();
@@ -329,6 +355,27 @@ impl BlockRangeChunks {
             }
             _ => self.remaining = None,
         }
+    }
+}
+
+/// Returns the heights of `chunk` that a view whose visible tip is
+/// `visible_tip` serves when the stream sends in `order`, or `None` when it
+/// serves none of them.
+///
+/// A descending chunk is served whole or not at all, because the stream sends
+/// the highest heights first and a tip below them was lowered by a reorg. An
+/// ascending chunk is cut off at the tip, which ends the range at the tip as
+/// lightwalletd's `GetBlockRange` does for a range that reaches above it.
+#[must_use]
+pub(crate) fn chunk_through_tip(
+    visible_tip: BlockHeight,
+    chunk: BlockHeightRange,
+    order: HeightOrder,
+) -> Option<BlockHeightRange> {
+    match order {
+        HeightOrder::Descending => (chunk.end <= visible_tip).then_some(chunk),
+        HeightOrder::Ascending => (chunk.start <= visible_tip)
+            .then(|| BlockHeightRange::inclusive(chunk.start, chunk.end.min(visible_tip))),
     }
 }
 
@@ -1568,6 +1615,18 @@ pub(crate) struct BlockRangeContinuity {
     last_sent_parent_hash: BlockHash,
     /// Epoch of the view the last sent chunk was read at.
     sent_chain_epoch_id: ChainEpochId,
+    /// Highest visible tip observed on any view that served a chunk of this
+    /// stream, so a tip lowered by a reorg still records `tip_lowered` even
+    /// after the clamped prefix sends up to the lowered tip.
+    max_seen_tip_height: BlockHeight,
+}
+
+/// The status of a stream whose next chunk does not continue the chain it sent.
+fn chain_discontinuity_status() -> Status {
+    Status::aborted(
+        "block-range stream ended at a chain discontinuity: a reorg replaced the chain it was \
+         sending",
+    )
 }
 
 /// A later chunk that [`BlockRangeContinuity::link`] checked against the
@@ -1651,6 +1710,7 @@ impl BlockRangeContinuity {
     pub(crate) fn after_first_chunk(
         blocks: &[impl RangeBlock],
         chain_epoch_id: ChainEpochId,
+        visible_tip_height: BlockHeight,
         is_descending: bool,
     ) -> Result<Self, Status> {
         let last_sent = if is_descending {
@@ -1667,6 +1727,7 @@ impl BlockRangeContinuity {
             last_sent_hash: last_sent.block_hash(),
             last_sent_parent_hash: last_sent.previous_block_hash(),
             sent_chain_epoch_id: chain_epoch_id,
+            max_seen_tip_height: visible_tip_height,
         })
     }
 
@@ -1683,6 +1744,37 @@ impl BlockRangeContinuity {
             next_chunk.end.value(),
             view.visible_tip_height.value(),
         ))
+    }
+
+    /// Returns whether a stream that sends ascending has sent every block up
+    /// to the visible tip of `view`, so the next chunk lies past the tip
+    /// because the range reaches above it, not because a reorg lowered the
+    /// tip below a block the stream already sent.
+    pub(crate) fn has_sent_through_tip(&self, view: &ChainEpoch) -> bool {
+        !self.is_descending
+            && view.visible_tip_height >= self.last_sent_height
+            && view.visible_tip_height >= self.max_seen_tip_height
+    }
+
+    /// Returns whether `view` serves a different block at the height of the
+    /// last block this ascending stream sent, so a same-height reorg replaced
+    /// the tip the stream was about to end at.
+    pub(crate) fn tip_replaced_at_last_sent(&self, view: &ChainEpoch) -> bool {
+        !self.is_descending
+            && view.visible_tip_height == self.last_sent_height
+            && view.visible_tip_hash != self.last_sent_hash
+    }
+
+    /// Ends the stream at `view`, whose tip replaced the last block sent at
+    /// its own height, records the ending as a replaced chain, and returns
+    /// the code lightwalletd uses for a broken link.
+    pub(crate) fn end_chain_replaced(
+        &self,
+        next_chunk: BlockHeightRange,
+        view: &ChainEpoch,
+    ) -> Status {
+        self.record_reorg_ending(ReorgEndingCause::ChainReplaced, next_chunk, view.id);
+        chain_discontinuity_status()
     }
 
     /// Ends the stream at `view`, whose visible tip a reorg lowered below
@@ -1706,17 +1798,19 @@ impl BlockRangeContinuity {
     pub(crate) fn link(
         &self,
         next_chunk: BlockHeightRange,
-        read_at: ChainEpochId,
+        read_at: &ChainEpoch,
         blocks: &[impl RangeBlock],
     ) -> ChunkLink {
+        let max_seen_tip_height = self.max_seen_tip_height.max(read_at.visible_tip_height);
         let continued = if self.is_continued_by(blocks) {
-            Self::after_first_chunk(blocks, read_at, self.is_descending).ok()
+            Self::after_first_chunk(blocks, read_at.id, max_seen_tip_height, self.is_descending)
+                .ok()
         } else {
             None
         };
         ChunkLink {
             next_chunk,
-            read_at,
+            read_at: read_at.id,
             continued,
         }
     }
@@ -1733,10 +1827,7 @@ impl BlockRangeContinuity {
                 link.next_chunk,
                 link.read_at,
             );
-            return Err(Status::aborted(
-                "block-range stream ended at a chain discontinuity: a reorg replaced the chain it \
-                 was sending",
-            ));
+            return Err(chain_discontinuity_status());
         };
         if link.read_at != self.sent_chain_epoch_id {
             tracing::debug!(
@@ -2300,7 +2391,7 @@ mod tests {
         read_at: &ChainEpoch,
         blocks: &[CompactBlock],
     ) -> Result<(), tonic::Status> {
-        let link = continuity.link(next_chunk, read_at.id, blocks);
+        let link = continuity.link(next_chunk, read_at, blocks);
         continuity.accept(link)
     }
 
@@ -2314,7 +2405,12 @@ mod tests {
     #[test]
     fn ascending_continues_only_from_the_last_sent_block() -> Result<(), tonic::Status> {
         let sent = chain(1, 10, 0, u32::MAX);
-        let mut continuity = BlockRangeContinuity::after_first_chunk(&sent, SENT_EPOCH, false)?;
+        let mut continuity = BlockRangeContinuity::after_first_chunk(
+            &sent,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
 
         // A fork just above the last sent block keeps the sent chain.
         advance(
@@ -2331,15 +2427,24 @@ mod tests {
             &chain(21, 30, 1, 11),
         )?;
 
-        let mut fork_at_last_sent =
-            BlockRangeContinuity::after_first_chunk(&sent, SENT_EPOCH, false)?;
+        let mut fork_at_last_sent = BlockRangeContinuity::after_first_chunk(
+            &sent,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         assert_chain_discontinuity(advance(
             &mut fork_at_last_sent,
             range(11, 20),
             &view(20),
             &chain(11, 20, 2, 10),
         ));
-        let mut fork_below = BlockRangeContinuity::after_first_chunk(&sent, SENT_EPOCH, false)?;
+        let mut fork_below = BlockRangeContinuity::after_first_chunk(
+            &sent,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         assert_chain_discontinuity(advance(
             &mut fork_below,
             range(11, 20),
@@ -2354,7 +2459,12 @@ mod tests {
     -> Result<(), tonic::Status> {
         // Sent 30 down to 21: the last block sent is 21.
         let sent = chain(21, 30, 0, u32::MAX);
-        let mut continuity = BlockRangeContinuity::after_first_chunk(&sent, SENT_EPOCH, true)?;
+        let mut continuity = BlockRangeContinuity::after_first_chunk(
+            &sent,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            true,
+        )?;
 
         // A fork at the last sent height keeps its parent, so the stream
         // continues on the chain it has sent.
@@ -2371,7 +2481,12 @@ mod tests {
             &chain(1, 10, 1, 21),
         )?;
 
-        let mut fork_below = BlockRangeContinuity::after_first_chunk(&sent, SENT_EPOCH, true)?;
+        let mut fork_below = BlockRangeContinuity::after_first_chunk(
+            &sent,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            true,
+        )?;
         assert_chain_discontinuity(advance(
             &mut fork_below,
             range(11, 20),
@@ -2384,7 +2499,12 @@ mod tests {
     #[test]
     fn a_chunk_at_the_wrong_height_does_not_link() -> Result<(), tonic::Status> {
         let ascending = chain(1, 10, 0, u32::MAX);
-        let mut skipped = BlockRangeContinuity::after_first_chunk(&ascending, SENT_EPOCH, false)?;
+        let mut skipped = BlockRangeContinuity::after_first_chunk(
+            &ascending,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         assert_chain_discontinuity(advance(
             &mut skipped,
             range(12, 20),
@@ -2393,8 +2513,12 @@ mod tests {
         ));
 
         let descending = chain(21, 30, 0, u32::MAX);
-        let mut overlapping =
-            BlockRangeContinuity::after_first_chunk(&descending, SENT_EPOCH, true)?;
+        let mut overlapping = BlockRangeContinuity::after_first_chunk(
+            &descending,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            true,
+        )?;
         assert_chain_discontinuity(advance(
             &mut overlapping,
             range(12, 21),
@@ -2404,16 +2528,24 @@ mod tests {
 
         // A block that names the last sent block as its parent but claims
         // another height does not link either.
-        let mut misnumbered =
-            BlockRangeContinuity::after_first_chunk(&ascending, SENT_EPOCH, false)?;
+        let mut misnumbered = BlockRangeContinuity::after_first_chunk(
+            &ascending,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         assert_chain_discontinuity(advance(
             &mut misnumbered,
             range(11, 11),
             &view(20),
             &[block_at(12, block_hash(12, 0), block_hash(10, 0))],
         ));
-        let mut misnumbered_parent =
-            BlockRangeContinuity::after_first_chunk(&descending, SENT_EPOCH, true)?;
+        let mut misnumbered_parent = BlockRangeContinuity::after_first_chunk(
+            &descending,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            true,
+        )?;
         assert_chain_discontinuity(advance(
             &mut misnumbered_parent,
             range(20, 20),
@@ -2421,15 +2553,24 @@ mod tests {
             &[block_at(19, block_hash(20, 0), block_hash(18, 0))],
         ));
 
-        let mut empty = BlockRangeContinuity::after_first_chunk(&ascending, SENT_EPOCH, false)?;
+        let mut empty = BlockRangeContinuity::after_first_chunk(
+            &ascending,
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         assert_chain_discontinuity(advance(&mut empty, range(11, 20), &view(20), &[]));
         Ok(())
     }
 
     #[test]
     fn a_view_below_the_next_chunk_ends_the_stream_out_of_range() -> Result<(), tonic::Status> {
-        let continuity =
-            BlockRangeContinuity::after_first_chunk(&chain(1, 10, 0, u32::MAX), SENT_EPOCH, false)?;
+        let continuity = BlockRangeContinuity::after_first_chunk(
+            &chain(1, 10, 0, u32::MAX),
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        )?;
         let status = continuity.end_below_tip(range(11, 20), &view(19));
         assert_eq!(status.code(), Code::OutOfRange);
         Ok(())
@@ -2437,8 +2578,12 @@ mod tests {
 
     #[test]
     fn an_empty_first_chunk_is_unavailable() {
-        let outcome =
-            BlockRangeContinuity::after_first_chunk(&[] as &[CompactBlock], SENT_EPOCH, false);
+        let outcome = BlockRangeContinuity::after_first_chunk(
+            &[] as &[CompactBlock],
+            SENT_EPOCH,
+            BlockHeight::new(u32::MAX),
+            false,
+        );
         assert_eq!(
             outcome.err().map(|status| status.code()),
             Some(Code::Unavailable)
@@ -2450,7 +2595,7 @@ mod tests {
     fn drain(chunks: &mut BlockRangeChunks) -> Vec<BlockHeightRange> {
         std::iter::from_fn(|| {
             let chunk = chunks.next_chunk()?;
-            chunks.advance(chunk.into_iter().len());
+            chunks.advance(chunk.into_iter().len(), BlockHeight::new(u32::MAX));
             Some(chunk)
         })
         .collect()
@@ -2479,7 +2624,7 @@ mod tests {
         assert_eq!(drain(&mut top), vec![range(u32::MAX - 1, u32::MAX)]);
         let mut whole = BlockRangeChunks::new(range(0, u32::MAX), true);
         assert_eq!(whole.next_chunk(), Some(range(u32::MAX - 999, u32::MAX)));
-        whole.advance(usize::MAX);
+        whole.advance(usize::MAX, BlockHeight::new(u32::MAX));
         assert!(!whole.has_remaining());
     }
 
@@ -2488,25 +2633,25 @@ mod tests {
         let mut ascending = BlockRangeChunks::new(range(1, 3_000), false);
         assert_eq!(ascending.next_chunk(), Some(range(1, 1_000)));
         // A byte-bounded read kept 120 of the 1,000 heights it was offered.
-        ascending.advance(120);
+        ascending.advance(120, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), Some(range(121, 1_120)));
         // A read that kept nothing leaves the plan where it was.
-        ascending.advance(0);
+        ascending.advance(0, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), Some(range(121, 1_120)));
-        ascending.advance(1_000);
+        ascending.advance(1_000, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), Some(range(1_121, 2_120)));
-        ascending.advance(880);
+        ascending.advance(880, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), Some(range(2_001, 3_000)));
-        ascending.advance(999);
+        ascending.advance(999, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), Some(range(3_000, 3_000)));
-        ascending.advance(1);
+        ascending.advance(1, BlockHeight::new(u32::MAX));
         assert_eq!(ascending.next_chunk(), None);
 
         let mut descending = BlockRangeChunks::new(range(1, 3_000), true);
         assert_eq!(descending.next_chunk(), Some(range(2_001, 3_000)));
-        descending.advance(120);
+        descending.advance(120, BlockHeight::new(u32::MAX));
         assert_eq!(descending.next_chunk(), Some(range(1_881, 2_880)));
-        descending.advance(2_880);
+        descending.advance(2_880, BlockHeight::new(u32::MAX));
         assert!(!descending.has_remaining());
     }
 
@@ -2523,7 +2668,7 @@ mod tests {
         let mut reads = 0;
         while let Some(chunk) = chunks.next_chunk() {
             let kept = (max_bytes / block_bytes).clamp(1, chunk.into_iter().len());
-            chunks.advance(kept);
+            chunks.advance(kept, BlockHeight::new(u32::MAX));
             max_bytes = BLOCK_RANGE_CHUNK_MAX_BYTES;
             reads += 1;
         }
@@ -2574,7 +2719,7 @@ mod tests {
             None,
             "no read has checked a height"
         );
-        descending.advance(64);
+        descending.advance(64, BlockHeight::new(u32::MAX));
         assert_eq!(descending.next_chunk(), Some(range(0, 936)));
 
         let (checked, mut only_checked) = descending
@@ -2587,9 +2732,9 @@ mod tests {
             None,
             "a read of the checked heights alone has no smaller retry"
         );
-        only_checked.advance(900);
+        only_checked.advance(900, BlockHeight::new(u32::MAX));
         assert_eq!(only_checked.next_chunk(), Some(range(1, 36)));
-        only_checked.advance(36);
+        only_checked.advance(36, BlockHeight::new(u32::MAX));
         assert_eq!(only_checked.next_chunk(), Some(range(0, 0)));
         assert_eq!(
             only_checked.checked_heights(),
@@ -2600,20 +2745,47 @@ mod tests {
         // Once the checked heights are sent, reads are offered 1,000 new
         // heights again.
         let mut ascending = BlockRangeChunks::new(range(1, 3_000), false);
-        ascending.advance(100);
+        ascending.advance(100, BlockHeight::new(u32::MAX));
         let (checked, mut only_checked) = ascending
             .checked_heights()
             .ok_or("the first read checked 900 heights it did not keep")?;
         assert_eq!(checked, range(101, 1_000));
-        only_checked.advance(900);
+        only_checked.advance(900, BlockHeight::new(u32::MAX));
         assert_eq!(only_checked.next_chunk(), Some(range(1_001, 2_000)));
 
         // A read offered only heights the last read checked has no retry.
         let mut short = BlockRangeChunks::new(range(1, 500), false);
-        short.advance(100);
+        short.advance(100, BlockHeight::new(u32::MAX));
         assert_eq!(short.next_chunk(), Some(range(101, 500)));
         assert_eq!(short.checked_heights(), None);
         Ok(())
+    }
+
+    #[test]
+    fn ascending_chunk_clamps_to_visible_tip_and_never_counts_clamped_heights_as_checked() {
+        let mut across_tip = BlockRangeChunks::new(range(1_495, 1_800), false);
+        let tip = BlockHeight::new(1_500);
+        assert_eq!(across_tip.next_chunk_at(tip), Some(range(1_495, 1_500)));
+        // Byte-capped opening chunk keeps 3 of the 6 heights at or below tip.
+        across_tip.advance(3, tip);
+        assert_eq!(across_tip.next_chunk_at(tip), Some(range(1_498, 1_500)));
+        assert_eq!(
+            across_tip.checked_heights().map(|(checked, _)| checked),
+            Some(range(1_498, 1_500))
+        );
+        // Keeping all 3 remaining heights at or below tip leaves zero checked unkept.
+        across_tip.advance(3, tip);
+        assert_eq!(across_tip.next_chunk_at(tip), None);
+        assert_eq!(across_tip.checked_heights(), None);
+        assert_eq!(across_tip.next_chunk(), Some(range(1_501, 1_800)));
+
+        // Descending chunks are served whole or rejected whole when tip is below end.
+        let descending = BlockRangeChunks::new(range(1_495, 1_800), true);
+        assert_eq!(descending.next_chunk_at(tip), None);
+        assert_eq!(
+            descending.next_chunk_at(BlockHeight::new(1_800)),
+            Some(range(1_495, 1_800))
+        );
     }
 
     /// Lets every spawned task run until it waits.

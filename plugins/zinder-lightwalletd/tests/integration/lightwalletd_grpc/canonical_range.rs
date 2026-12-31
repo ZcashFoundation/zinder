@@ -2,6 +2,7 @@ mod admission;
 mod high_concurrency;
 pub(crate) mod reorg_contract;
 mod tail_identity;
+mod tip_clamp;
 mod wire_splice_parity;
 
 use super::{
@@ -381,7 +382,7 @@ async fn crossing_into_a_replaced_live_chunk_aborts_before_a_forked_block_is_sen
 #[tokio::test]
 async fn crossing_into_a_shorter_live_view_ends_out_of_range_before_the_missing_chunk()
 -> eyre::Result<()> {
-    crossing_a_replaced_live_suffix(2_005, Code::OutOfRange).await
+    crossing_a_replaced_live_suffix(1_999, Code::OutOfRange).await
 }
 
 const SETTLED_OPENING_CHUNK_END: u32 = 1_000;
@@ -1901,5 +1902,206 @@ fn wallet_warm_live_tail_range_completes_without_blocking_pool_hops() -> eyre::R
             assert!(hot.ending.is_none());
             assert_eq!(hot.blocks, warm.blocks);
             Ok(())
+        })
+}
+
+async fn assert_wallet_across_tip_paths(fixture: &ReaderFixture) -> eyre::Result<()> {
+    use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer as _;
+
+    let wallet_adapter = LightwalletdGrpcAdapter::new(fixture.query.clone());
+    let mut wallet_endpoint =
+        Endpoint::start(Server::builder().add_service(wallet_adapter.into_server())).await?;
+
+    let frames = drain_slowly(
+        wallet_endpoint
+            .client
+            .get_block_range(block_range_request(7, 312))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&frames.blocks, 7, 12);
+    assert_stream_ended_with(frames.ending.as_ref(), Code::OutOfRange);
+
+    let direct_adapter = LightwalletdGrpcAdapter::new(fixture.query.clone());
+    let chunk_conv = drain_slowly(
+        direct_adapter
+            .get_block_range(tonic::Request::new(block_range_request(7, 312)))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&chunk_conv.blocks, 7, 12);
+    assert_stream_ended_with(chunk_conv.ending.as_ref(), Code::OutOfRange);
+
+    let mut transparent_req = block_range_request(7, 312);
+    transparent_req.pool_types = vec![PoolType::Transparent as i32];
+    let spliced = drain_slowly(
+        wallet_endpoint
+            .client
+            .get_block_range(transparent_req)
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&spliced.blocks, 7, 12);
+    assert_stream_ended_with(spliced.ending.as_ref(), Code::OutOfRange);
+
+    #[allow(
+        deprecated,
+        reason = "GetBlockRangeNullifiers across-tip behavior must remain covered for legacy callers."
+    )]
+    let nullifiers = drain_slowly(
+        wallet_endpoint
+            .client
+            .get_block_range_nullifiers(block_range_request(7, 312))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_one_linked_chain(&nullifiers.blocks, 7, 12);
+    assert_stream_ended_with(nullifiers.ending.as_ref(), Code::OutOfRange);
+    Ok(())
+}
+
+async fn assert_light_wallet_warm_across_tip(fixture: &ReaderFixture) -> eyre::Result<()> {
+    let node = zinder_testkit::JsonRpcTestServer::start([])?;
+    let source = zinder_source::ZebraJsonRpcSource::new(
+        NETWORK,
+        node.url(),
+        zinder_source::NodeAuth::None,
+        std::time::Duration::from_secs(2),
+    )?;
+    let lw_adapter = LightwalletdGrpcAdapter::for_light_wallet(
+        CanonicalReaderSlot::new(fixture.reader.clone()),
+        source,
+        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        zinder_query::ForwardedReadLimit::default(),
+    );
+    let mut lw_endpoint =
+        Endpoint::start(Server::builder().add_service(lw_adapter.into_server())).await?;
+    let warmed = drain_slowly(
+        lw_endpoint
+            .client
+            .get_block_range(block_range_request(7, 12))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert!(warmed.ending.is_none());
+    assert_one_linked_chain(&warmed.blocks, 7, 12);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered_rx.await?;
+    let hot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let stream = lw_endpoint
+            .client
+            .get_block_range(block_range_request(7, 312))
+            .await?
+            .into_inner();
+        Ok::<_, tonic::Status>(drain_slowly(stream).await)
+    })
+    .await
+    .map_err(|_| eyre!("warm light-wallet across-tip range stalled on blocking pool"))??;
+    let _ = release_tx.send(());
+    blocker.await?;
+    assert_one_linked_chain(&hot.blocks, 7, 12);
+    assert_stream_ended_with(hot.ending.as_ref(), Code::OutOfRange);
+
+    for (start, end) in [(13, 14), (13, 7)] {
+        let Err(status) = lw_endpoint
+            .client
+            .get_block_range(block_range_request(start, end))
+            .await
+        else {
+            return Err(eyre!("expected OutOfRange for {start}..={end}"));
+        };
+        assert_eq!(status.code(), Code::OutOfRange);
+    }
+    Ok(())
+}
+
+#[test]
+fn wallet_warm_across_tip_range_completes_without_blocking_pool_hops() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(12);
+            let schedule = sample_regtest_upgrade_activations();
+            let writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(6)),
+                &schedule,
+            )?;
+            let fixture = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+            let adapter = LightwalletdGrpcAdapter::new(fixture.query);
+            let mut endpoint =
+                Endpoint::start(Server::builder().add_service(adapter.into_server())).await?;
+
+            let warm = drain_slowly(
+                endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 12))
+                    .await?
+                    .into_inner(),
+            )
+            .await;
+            assert!(warm.ending.is_none());
+            assert_one_linked_chain(&warm.blocks, 1, 12);
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            entered_rx.await?;
+            let hot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let stream = endpoint
+                    .client
+                    .get_block_range(block_range_request(1, 312))
+                    .await?
+                    .into_inner();
+                Ok::<_, tonic::Status>(drain_slowly(stream).await)
+            })
+            .await
+            .map_err(|_| {
+                eyre!("wallet warm across-tip GetBlockRange stalled on blocking pool")
+            })??;
+            let _ = release_tx.send(());
+            blocker.await?;
+            assert_stream_ended_with(hot.ending.as_ref(), Code::OutOfRange);
+            assert_eq!(hot.blocks, warm.blocks);
+            Ok(())
+        })
+}
+
+#[test]
+fn across_tip_range_streams_through_tip_across_serving_paths_and_warm_inline() -> eyre::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let chain = ChainFixture::new(NETWORK)
+                .with_raw_blob_retention(RawBlobRetention::None)
+                .extend_blocks(12);
+            let schedule = sample_regtest_upgrade_activations();
+            let writer = CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(6)),
+                &schedule,
+            )?;
+            let fixture = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+            assert_wallet_across_tip_paths(&fixture).await?;
+            assert_light_wallet_warm_across_tip(&fixture).await
         })
 }

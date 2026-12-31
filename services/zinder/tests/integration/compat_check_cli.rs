@@ -1,6 +1,14 @@
 //! Integration tests for `zinder compat check` against mock `CompactTxStreamer` listeners.
 
-use std::{net::SocketAddr, pin::Pin, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use eyre::{Result, ensure};
 use serde_json::Value;
@@ -20,6 +28,23 @@ use zinder_proto::compat::lightwalletd::{
 const SAPLING_ACTIVATION: u64 = 100;
 const TIP_HEIGHT: u64 = 105;
 
+/// How the mock answers a range that starts at or below its tip and ends above it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcrossTip {
+    /// Streams every block through the range tip, then ends `OUT_OF_RANGE`.
+    Streams,
+    /// Refuses the whole request up front.
+    RejectsWhole,
+    /// Sends every requested height even though the tip is below them.
+    OverDelivers,
+    /// Ends `OK` after the range tip, before the requested end.
+    OkBeforeEnd,
+    /// Sends every requested height, then ends `OUT_OF_RANGE`.
+    OutOfRangeAfterEnd,
+    /// Never stops sending blocks.
+    Endless,
+}
+
 #[derive(Clone)]
 struct MockLightwalletd {
     chain_name: &'static str,
@@ -30,6 +55,16 @@ struct MockLightwalletd {
     not_found_message: String,
     branch_id: &'static str,
     range_item_delay: Duration,
+    across_tip: AcrossTip,
+    /// The tip an across-tip range serves, when it differs from `tip_height`.
+    range_tip: Option<u64>,
+    /// The tip `GetLatestBlock` reports after its first call.
+    later_tip: Option<u64>,
+    latest_block_calls: Arc<AtomicUsize>,
+    abort_first_across_tip: Arc<AtomicBool>,
+    /// Streams only a short prefix on the first across-tip request.
+    short_prefix_first_across_tip: Arc<AtomicBool>,
+    across_tip_requests: Arc<AtomicUsize>,
 }
 
 impl MockLightwalletd {
@@ -43,6 +78,13 @@ impl MockLightwalletd {
             not_found_message: "Transaction not found in mempool or best chain".to_owned(),
             branch_id: "37a5165b",
             range_item_delay: Duration::ZERO,
+            across_tip: AcrossTip::Streams,
+            range_tip: None,
+            later_tip: None,
+            latest_block_calls: Arc::new(AtomicUsize::new(0)),
+            abort_first_across_tip: Arc::new(AtomicBool::new(false)),
+            short_prefix_first_across_tip: Arc::new(AtomicBool::new(false)),
+            across_tip_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -56,6 +98,13 @@ impl MockLightwalletd {
             not_found_message: "No such mempool or main chain transaction".to_owned(),
             branch_id: "37a5165b",
             range_item_delay: Duration::ZERO,
+            across_tip: AcrossTip::Streams,
+            range_tip: None,
+            later_tip: None,
+            latest_block_calls: Arc::new(AtomicUsize::new(0)),
+            abort_first_across_tip: Arc::new(AtomicBool::new(false)),
+            short_prefix_first_across_tip: Arc::new(AtomicBool::new(false)),
+            across_tip_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -123,6 +172,58 @@ impl MockLightwalletd {
     }
 }
 
+impl MockLightwalletd {
+    /// The items an across-tip range streams, as `self.across_tip` selects.
+    fn across_tip_items(
+        &self,
+        start: u64,
+        end: u64,
+        serving_tip: u64,
+    ) -> std::result::Result<Vec<std::result::Result<CompactBlock, Status>>, Status> {
+        let blocks_through = |last: u64| -> Vec<std::result::Result<CompactBlock, Status>> {
+            (start..=last)
+                .map(|height| Ok(self.default_range_block(height)))
+                .collect()
+        };
+        let out_of_range = |tip: u64| {
+            Err(Status::out_of_range(format!(
+                "block {} is newer than latest block {tip}",
+                tip.saturating_add(1)
+            )))
+        };
+        self.across_tip_requests.fetch_add(1, Ordering::AcqRel);
+        if self
+            .short_prefix_first_across_tip
+            .swap(false, Ordering::AcqRel)
+        {
+            let mut items = blocks_through(serving_tip.saturating_sub(2));
+            items.push(out_of_range(serving_tip.saturating_sub(2)));
+            return Ok(items);
+        }
+        if self.abort_first_across_tip.swap(false, Ordering::AcqRel) {
+            let mut items = blocks_through(start.saturating_add(1));
+            items.push(Err(Status::aborted("a reorg replaced the chain")));
+            return Ok(items);
+        }
+        match self.across_tip {
+            AcrossTip::Streams => {
+                let mut items = blocks_through(serving_tip);
+                items.push(out_of_range(serving_tip));
+                Ok(items)
+            }
+            AcrossTip::RejectsWhole => Err(Status::out_of_range("range above tip")),
+            AcrossTip::OverDelivers => Ok(blocks_through(end)),
+            AcrossTip::OkBeforeEnd => Ok(blocks_through(serving_tip)),
+            AcrossTip::OutOfRangeAfterEnd => {
+                let mut items = blocks_through(end);
+                items.push(out_of_range(end));
+                Ok(items)
+            }
+            AcrossTip::Endless => Ok(blocks_through(end.saturating_add(10))),
+        }
+    }
+}
+
 type BoxStream<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -140,9 +241,15 @@ impl CompactTxStreamer for MockLightwalletd {
         &self,
         _request: Request<ChainSpec>,
     ) -> std::result::Result<Response<BlockId>, Status> {
+        let calls = self.latest_block_calls.fetch_add(1, Ordering::AcqRel);
+        let height = if calls == 0 {
+            self.tip_height
+        } else {
+            self.later_tip.unwrap_or(self.tip_height)
+        };
         Ok(Response::new(BlockId {
-            height: self.tip_height,
-            hash: Self::block_hash_internal(self.tip_height),
+            height,
+            hash: Self::block_hash_internal(height),
         }))
     }
 
@@ -179,12 +286,24 @@ impl CompactTxStreamer for MockLightwalletd {
         }
         let start = req.start.map_or(0, |block| block.height);
         let end = req.end.map_or(0, |block| block.height);
-        if start > self.tip_height || end > self.tip_height {
+        let across = end > self.tip_height && start <= self.tip_height;
+        let serving_tip = if across {
+            self.range_tip.unwrap_or(self.tip_height)
+        } else {
+            self.tip_height
+        };
+        if start > serving_tip {
             return Err(Status::out_of_range("range above tip"));
         }
-        let blocks: Vec<std::result::Result<CompactBlock, Status>> = (start..=end)
-            .map(|height| Ok(self.default_range_block(height)))
-            .collect();
+        let blocks = if across {
+            self.across_tip_items(start, end, serving_tip)?
+        } else if end > serving_tip {
+            return Err(Status::out_of_range("range above tip"));
+        } else {
+            (start..=end)
+                .map(|height| Ok(self.default_range_block(height)))
+                .collect()
+        };
         let delay = self.range_item_delay;
         if delay.is_zero() {
             Ok(Response::new(Box::pin(tokio_stream::iter(blocks))))
@@ -544,5 +663,125 @@ async fn rejects_non_loopback_plaintext_userinfo_and_missing_args() -> Result<()
 
     let (syntax_code, _out, _err) = run_compat(&[]).await?;
     assert_eq!(syntax_code, Some(2));
+    Ok(())
+}
+
+/// Runs `zinder compat check` against `mock` and returns the status and
+/// detail of its `range_error_contracts` check.
+async fn range_error_contracts(mock: MockLightwalletd) -> Result<(String, String)> {
+    let (addr, task) = spawn_mock_server(mock).await?;
+    let url = format!("http://{addr}");
+    let (_code, stdout, stderr) = run_compat(&["--candidate", &url, "--json"]).await?;
+    task.abort();
+    let report: Value = serde_json::from_str(&stdout)
+        .map_err(|error| eyre::eyre!("report is not JSON ({error}): out={stdout} err={stderr}"))?;
+    let check = find_check(&report, "range_error_contracts")?;
+    let field = |name: &str| {
+        check
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok((field("status"), field("detail")))
+}
+
+#[tokio::test]
+async fn rejecting_across_tip_range_fails_range_error_contracts() -> Result<()> {
+    let mut bad = MockLightwalletd::zinder_regtest();
+    bad.across_tip = AcrossTip::RejectsWhole;
+    let (status, detail) = range_error_contracts(bad).await?;
+    assert_eq!(status, "fail");
+    assert!(detail.contains("below tip"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_over_delivering_past_the_live_tip_fails() -> Result<()> {
+    let mut bad = MockLightwalletd::zinder_regtest();
+    bad.across_tip = AcrossTip::OverDelivers;
+    let (status, detail) = range_error_contracts(bad).await?;
+    assert_eq!(status, "fail");
+    assert!(detail.contains("above the live tip"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_ending_ok_before_its_end_fails() -> Result<()> {
+    let mut bad = MockLightwalletd::zinder_regtest();
+    bad.across_tip = AcrossTip::OkBeforeEnd;
+    let (status, detail) = range_error_contracts(bad).await?;
+    assert_eq!(status, "fail");
+    assert!(detail.contains("ended with OK before height"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_out_of_range_after_every_height_fails() -> Result<()> {
+    let mut bad = MockLightwalletd::zinder_regtest();
+    bad.across_tip = AcrossTip::OutOfRangeAfterEnd;
+    bad.later_tip = Some(TIP_HEIGHT + 300);
+    let (status, detail) = range_error_contracts(bad).await?;
+    assert_eq!(status, "fail");
+    assert!(
+        detail.contains("delivered every height and still ended OutOfRange"),
+        "{detail}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_endless_stream_fails_at_the_requested_width() -> Result<()> {
+    let mut bad = MockLightwalletd::zinder_regtest();
+    bad.across_tip = AcrossTip::Endless;
+    let (status, detail) = range_error_contracts(bad).await?;
+    assert_eq!(status, "fail");
+    assert!(detail.contains("returned more than"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_follows_a_tip_that_advances_during_the_check() -> Result<()> {
+    let mut advancing = MockLightwalletd::zinder_regtest();
+    advancing.range_tip = Some(TIP_HEIGHT + 3);
+    advancing.later_tip = Some(TIP_HEIGHT + 3);
+    let (status, detail) = range_error_contracts(advancing).await?;
+    assert_eq!(status, "pass", "{detail}");
+    assert!(detail.contains(&format!("through height {}", TIP_HEIGHT + 3)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_accepts_a_tip_lowered_during_the_check() -> Result<()> {
+    let mut lowered = MockLightwalletd::zinder_regtest();
+    lowered.range_tip = Some(TIP_HEIGHT - 2);
+    lowered.later_tip = Some(TIP_HEIGHT - 2);
+    let (status, detail) = range_error_contracts(lowered).await?;
+    assert_eq!(status, "pass", "{detail}");
+    assert!(detail.contains("lowered tip"), "{detail}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_retries_an_unexplained_short_prefix_once() -> Result<()> {
+    let recovering = MockLightwalletd::zinder_regtest();
+    recovering
+        .short_prefix_first_across_tip
+        .store(true, Ordering::Release);
+    let requests = Arc::clone(&recovering.across_tip_requests);
+    let (status, detail) = range_error_contracts(recovering).await?;
+    assert_eq!(status, "pass", "{detail}");
+    assert_eq!(requests.load(Ordering::Acquire), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn across_tip_range_retries_once_after_an_aborted_stream() -> Result<()> {
+    let aborting = MockLightwalletd::zinder_regtest();
+    aborting
+        .abort_first_across_tip
+        .store(true, Ordering::Release);
+    let (status, detail) = range_error_contracts(aborting).await?;
+    assert_eq!(status, "pass", "{detail}");
     Ok(())
 }
