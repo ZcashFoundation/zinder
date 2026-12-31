@@ -266,6 +266,50 @@ async fn explorer_health_follows_readyz_and_a_pending_federated_call_ends_at_the
 }
 
 #[tokio::test]
+async fn an_unbound_listener_stops_explorer_before_it_reports_ready() -> Result<()> {
+    let occupied = TcpListener::bind("127.0.0.1:0").await?;
+    let dir = tempfile::tempdir()?;
+    let config = config::load_explorer_config(
+        None,
+        ExplorerConfigOverrides {
+            network: Some("zcash-regtest".to_owned()),
+            storage_path: Some(dir.path().join("store")),
+            secondary_path: Some(dir.path().join("secondary")),
+            listen_addr: Some(occupied.local_addr()?),
+            ..ExplorerConfigOverrides::default()
+        },
+    )?;
+    refuse_an_occupied_listen_addr(config).await
+}
+
+/// Serves `config`, whose listen address another socket holds, and checks that
+/// the bind failure stops the Explorer before it admits traffic.
+pub(super) async fn refuse_an_occupied_listen_addr(config: ExplorerConfig) -> Result<()> {
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
+    let readiness = Readiness::default();
+    let outcome = timeout(
+        PROBE_WAIT_LIMIT,
+        serve_explorer(config, runtime, readiness.clone(), None),
+    )
+    .await?;
+    // Errors rather than panics, so the PostgreSQL caller can drop its schema.
+    eyre::ensure!(
+        matches!(
+            &outcome,
+            Err(ExplorerConfigError::Supervision(
+                RuntimeSupervisionError::GrpcServer { source }
+            )) if source.kind() == std::io::ErrorKind::AddrInUse
+        ),
+        "{outcome:?}"
+    );
+    // Startup never published an admission. A role that reported ready first
+    // would have reached supervision and ended as `ShuttingDown`.
+    let cause = readiness.report().cause;
+    eyre::ensure!(cause == ReadinessCause::Starting, "{cause:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn shutdown_joins_an_upstream_observation_waiting_on_the_node() -> Result<()> {
     let node = TcpListener::bind("127.0.0.1:0").await?;
     let settings = ExplorerServerInfoSettings::default();
