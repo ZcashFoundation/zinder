@@ -6,6 +6,8 @@ This page explains what `zinder-cipherscan` does, where its responsibilities end
 
 Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinder-cipherscan` keeps Cipherscan's routes and JSON shapes and answers them from Zinder's native `ExplorerQuery` and `ChainIndex` services. Cipherscan can switch its API base URL to the adapter without frontend changes.
 
+Cipherscan is now called [ZecBlock](https://zecblock.com). This page and the adapter keep the earlier name. The adapter implements the unversioned `/api/*` routes. ZecBlock marks those routes as deprecated on its own mainnet host and publishes a versioned API at `https://api.zecblock.com/v1`, which uses different paths and wraps each payload in `data` and `meta`. The adapter does not serve `/v1`.
+
 ```text
 Cipherscan UI
     -> zinder-cipherscan     REST and WebSocket routes, Cipherscan JSON
