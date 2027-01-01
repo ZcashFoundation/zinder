@@ -1672,6 +1672,22 @@ async fn explorer_query_pages_transparent_address_deltas() -> Result<()> {
     assert_eq!(first_page.entries[0].block_height, 10);
     assert_ne!(first_page.next_cursor, [] as [u8; 0]);
 
+    for from_cursor in [Vec::new(), first_page.next_cursor.clone()] {
+        let above_first = client
+            .transparent_address_deltas(deltas_request(
+                DELTAS_TEST_ADDRESS,
+                11,
+                100,
+                1,
+                from_cursor,
+            ))
+            .await?
+            .into_inner();
+        assert_eq!(above_first.entries.len(), 1);
+        assert_eq!(above_first.entries[0].block_height, 12);
+        assert_ne!(above_first.next_cursor, [] as [u8; 0]);
+    }
+
     let second_page = client
         .transparent_address_deltas(deltas_request(
             DELTAS_TEST_ADDRESS,
