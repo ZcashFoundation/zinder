@@ -33,14 +33,14 @@ use zinder_cipherscan::{CipherscanMarketPriceEndpoints, CipherscanRestAdapter};
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockId, ChainEpoch, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
-    CompactSaplingOutput, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    LockTime, Network, NetworkUpgradeActivations, PrivacyShape, ShieldedProtocol,
-    TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-    TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnixTimestampMillis,
+    BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock,
+    CompactChainMetadata, CompactSaplingOutput, CompactShieldedAction, CompactTransaction,
+    CompactTransactionData, LockTime, Network, NetworkUpgradeActivations, PrivacyShape,
+    ShieldedProtocol, TransactionBlobArtifact, TransactionComponentCounts,
+    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentInputFact,
+    TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_explorer_query::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_explorer_views::MaterializedViewRead;
@@ -61,6 +61,7 @@ use zinder_proto::v1::chain::{
     chain_index_server::{ChainIndex, ChainIndexServer},
 };
 use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::ExplorerQueryClient};
+use zinder_proto::{status_for_reason, v1::ops::ErrorReason, wire::TransactionAbsence};
 use zinder_query::{
     AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
     WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
@@ -99,8 +100,10 @@ const VALUE_POOL_IDS: [&str; 6] = [
 
 type InnerWalletAdapter = NativeIndexGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
 type MempoolSender = mpsc::Sender<std::result::Result<chain::MempoolEventEnvelope, Status>>;
-/// Pending transactions `ChainIndex.Transaction` reports, by transaction ID.
-type PendingTransactions = Arc<RwLock<BTreeMap<String, chain::MempoolEntry>>>;
+/// Pending transactions `ChainIndex.Transaction` reports or refuses, by
+/// transaction ID.
+type PendingTransactions =
+    Arc<RwLock<BTreeMap<String, std::result::Result<chain::MempoolEntry, Status>>>>;
 /// Transparent chain value `ChainIndex.ChainValuePoolsAtTip` reports, in
 /// zatoshis.
 type TransparentChainValue = Arc<RwLock<i64>>;
@@ -220,7 +223,7 @@ impl ChainIndex for TestWalletQuery {
             .read()
             .get(&request.get_ref().transaction_id)
             .cloned();
-        let Some(entry) = pending else {
+        let Some(entry) = pending.transpose()? else {
             return self.inner.transaction(request).await;
         };
         let tip = self
@@ -2293,23 +2296,23 @@ async fn transaction_routes_answer_pending_transactions_consistently() -> Result
         let mut pending = env.pending_transactions.write();
         pending.insert(
             decoded_id.clone(),
-            chain::MempoolEntry {
+            Ok(chain::MempoolEntry {
                 transaction_id: decoded_id.clone(),
                 raw_transaction_bytes: decoded_bytes,
                 compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
-            },
+            }),
         );
         pending.insert(
             opaque_id.clone(),
-            chain::MempoolEntry {
+            Ok(chain::MempoolEntry {
                 transaction_id: opaque_id.clone(),
                 raw_transaction_bytes: vec![0xff; 12],
                 compact_transaction_data: None,
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
-            },
+            }),
         );
     }
 
@@ -2335,6 +2338,48 @@ async fn transaction_routes_answer_pending_transactions_consistently() -> Result
         assert_eq!(opaque["inMempool"], json!(true));
         assert_eq!(opaque["status"], json!("mempool"));
         assert_eq!(opaque["size"], json!(12));
+    }
+
+    shut_down(env).await;
+    Ok(())
+}
+
+/// A reader one block behind the writer cannot place a transaction that block
+/// mined, which proves nothing about the transaction.
+#[tokio::test]
+async fn transaction_routes_answer_not_found_only_for_a_proven_absence() -> Result<()> {
+    let env = setup_cipherscan_e2e_env().await?;
+    let client = reqwest::Client::new();
+    let just_mined_id = "ab".repeat(32);
+    let unknown_id = "cd".repeat(32);
+    {
+        let mut pending = env.pending_transactions.write();
+        pending.insert(
+            just_mined_id.clone(),
+            Err(status_for_reason(
+                ErrorReason::ChainEpochMissing,
+                "the live mempool answered at another chain epoch; retry",
+            )),
+        );
+        let absence = TransactionAbsence {
+            chain_epoch_id: ChainEpochId::new(1),
+            first_covered_height: BlockHeight::new(1),
+            visible_tip_height: BlockHeight::new(1),
+            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+            covers_mempool: true,
+        };
+        pending.insert(
+            unknown_id.clone(),
+            Err(absence.into_status("no such transaction")),
+        );
+    }
+
+    for route in ["", "/raw", "/verbose", "/linkability"] {
+        for (transaction_id, expected) in [(&just_mined_id, 503), (&unknown_id, 404)] {
+            let url = format!("http://{}/api/tx/{transaction_id}{route}", env.http_addr);
+            let (status, body) = get_status_json(&client, &url).await?;
+            assert_eq!(status, expected, "{url}: {body}");
+        }
     }
 
     shut_down(env).await;

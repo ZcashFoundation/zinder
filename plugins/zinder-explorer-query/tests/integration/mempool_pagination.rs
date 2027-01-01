@@ -18,8 +18,8 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
-    BlockHeight, ChainFreshness, ChainFreshnessState, Network, NetworkUpgradeActivations,
-    UpstreamHeights,
+    BlockHash, BlockHeight, ChainEpochId, ChainFreshness, ChainFreshnessState, Network,
+    NetworkUpgradeActivations, UpstreamHeights,
     explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
@@ -32,7 +32,7 @@ use zinder_explorer_views::{
 };
 use zinder_proto::v1::explorer::TransactionVersionKind;
 use zinder_proto::{
-    ZINDER_ERROR_DOMAIN,
+    ZINDER_ERROR_DOMAIN, status_for_reason,
     v1::{
         chain::{
             self, ChainValuePoolsAtTipRequest, ChainValuePoolsAtTipResponse,
@@ -49,7 +49,10 @@ use zinder_proto::{
         },
         ops::{ErrorReason, UpgradeNotDecodableDetail},
     },
-    wire::{OVERVIEW_VALUE_POOLS_FIELD_PATH, chain_freshness_message, decode_chain_freshness},
+    wire::{
+        OVERVIEW_VALUE_POOLS_FIELD_PATH, TransactionAbsence, chain_freshness_message,
+        decode_chain_freshness,
+    },
 };
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
@@ -990,6 +993,11 @@ impl ScriptedWalletQuery {
 type EmptyWalletStream<T> =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send + 'static>>;
 
+/// The only transaction the scripted wallet plane proves absent.
+fn absent_transaction_id() -> String {
+    "33".repeat(32)
+}
+
 fn unused_wallet_method<T>() -> Result<Response<T>, Status> {
     Err(Status::unimplemented(
         "unused in explorer mempool pagination test",
@@ -1121,12 +1129,25 @@ impl ChainIndex for ScriptedWalletQuery {
 
     async fn transaction(
         &self,
-        _request: Request<chain::TransactionRequest>,
+        request: Request<chain::TransactionRequest>,
     ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         // No transaction is mined here, so a held wallet plane refuses the
         // mempool fallback of every lookup.
         self.refuse_while_held()?;
-        unused_wallet_method()
+        if request.into_inner().transaction_id == absent_transaction_id() {
+            return Err(TransactionAbsence {
+                chain_epoch_id: ChainEpochId::new(1),
+                first_covered_height: BlockHeight::new(1),
+                visible_tip_height: BlockHeight::new(1),
+                visible_tip_hash: BlockHash::from_bytes([1; 32]),
+                covers_mempool: true,
+            }
+            .into_status("no such transaction"));
+        }
+        Err(status_for_reason(
+            ErrorReason::ChainEpochMissing,
+            "the live mempool answered at another chain epoch; retry",
+        ))
     }
 
     async fn history_proof(
@@ -1790,6 +1811,29 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
         .and_then(|freshness| freshness.chain_view)
         .and_then(|chain_view| chain_view.materialized_tip);
     assert_eq!(materialized_tip, None, "the views' parts are withheld");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_nothing_only_for_a_proven_transaction_absence() -> Result<()> {
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new());
+    let (mut client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    for (query, expected) in [
+        (test_block_tip().hash, Some(1)),
+        (absent_transaction_id(), Some(0)),
+        ("22".repeat(32), None),
+    ] {
+        let found = client
+            .search(zinder_proto::v1::explorer::SearchRequest {
+                query: query.clone(),
+            })
+            .await
+            .map(|response| response.into_inner().candidates.len());
+        assert_eq!(found.as_ref().ok(), expected.as_ref(), "{query}: {found:?}");
+    }
+
+    guard.shutdown().await;
     Ok(())
 }
 

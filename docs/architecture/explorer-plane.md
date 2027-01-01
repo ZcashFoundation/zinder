@@ -158,7 +158,7 @@ Block listing and block detail share one view: a `BlockSummaryRecord` per canoni
 `Search` classifies the raw input locally, then confirms candidates through `ChainIndex`:
 
 - A number becomes a block candidate if a block exists at that height.
-- 64 hex characters are checked as a block hash and a transaction id. Two matches each get confidence 0.5.
+- 64 hex characters are checked as a block hash and a transaction id. Two matches each get confidence 0.5. The search returns no candidate only when the transaction's [absence is proven](wallet-data-plane.md#absence); if the lookup cannot tell, the search fails with its error.
 - Transparent, ZIP-320 TEX, and ZIP-316 unified addresses decode locally. Transparent receivers become address candidates.
 - A single-receiver post-quantum lookup string goes through the parser the address reads use and becomes a transparent address candidate keyed by its lock hash, with its canonical lookup string and its key in `post_quantum`. A multi-receiver `tu` unified address with a post-quantum receiver beside Orchard or unrecognized receivers is refused as a standalone transparent lookup candidate and is decomposed as a unified address candidate that exposes its post-quantum receiver alongside the refused Orchard receiver and any unknown receivers.
 - Sapling and Sprout addresses, shielded receivers inside a unified address, and viewing keys return the typed `NotPubliclyIndexable` arm with a reason. A viewing key is never echoed back.
