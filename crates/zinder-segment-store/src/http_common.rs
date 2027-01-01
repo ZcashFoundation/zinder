@@ -512,9 +512,15 @@ fn extract_strong_etag(response: &Response) -> Option<String> {
 ///
 /// Enforces HTTPS-only by default, `Accept-Encoding: identity`, redirects
 /// disabled, and exact length + SHA-256 verification before returning `Ok`.
+///
+/// Calls `record_etag` whenever a full response restarts the file, before
+/// writing any of its body. The argument is the strong `ETag` that a later
+/// process needs as [`ResumableDownloadRequest::resume_etag`], or `None` when
+/// the response has no strong `ETag`.
 pub async fn download_resumable_to_file(
     request: &ResumableDownloadRequest<'_>,
     options: &ResumableDownloadOptions<'_>,
+    mut record_etag: impl FnMut(Option<&str>) + Send,
 ) -> Result<ResumableDownloadOutcome, SegmentBlobError> {
     validate_resumable_url(request.url, request.allow_insecure_http)?;
     let owned_client = match options.client {
@@ -542,7 +548,13 @@ pub async fn download_resumable_to_file(
     {
         return Ok(ResumableDownloadOutcome::AlreadyVerified);
     }
-    run_resumable_loop(client, request, options.max_attempts.max(1)).await
+    run_resumable_loop(
+        client,
+        request,
+        options.max_attempts.max(1),
+        &mut record_etag,
+    )
+    .await
 }
 
 fn validate_resumable_url(url: &Url, allow_insecure_http: bool) -> Result<(), SegmentBlobError> {
@@ -598,8 +610,9 @@ async fn check_already_verified(
     Ok(false)
 }
 
-struct ResumableState {
+struct ResumableState<'a> {
     strong_etag: Option<String>,
+    record_etag: &'a mut (dyn FnMut(Option<&str>) + Send),
     bytes_transferred: u64,
     resumed_from: u64,
     fell_back_to_full: bool,
@@ -615,9 +628,11 @@ async fn run_resumable_loop(
     client: &Client,
     request: &ResumableDownloadRequest<'_>,
     attempts: u32,
+    record_etag: &mut (dyn FnMut(Option<&str>) + Send),
 ) -> Result<ResumableDownloadOutcome, SegmentBlobError> {
     let mut state = ResumableState {
         strong_etag: request.resume_etag.and_then(parse_strong_etag),
+        record_etag,
         bytes_transferred: 0,
         resumed_from: 0,
         fell_back_to_full: false,
@@ -657,7 +672,7 @@ async fn run_resumable_loop(
 async fn run_single_download_attempt(
     client: &Client,
     request: &ResumableDownloadRequest<'_>,
-    state: &mut ResumableState,
+    state: &mut ResumableState<'_>,
 ) -> Result<AttemptOutcome, SegmentBlobError> {
     let key = SegmentBlobKey::from_sha256(request.expected_sha256);
     let local_len = prepare_local_offset(request.destination, request.expected_len, state)?;
@@ -687,7 +702,7 @@ async fn run_single_download_attempt(
 fn prepare_local_offset(
     destination: &Path,
     expected_len: u64,
-    state: &mut ResumableState,
+    state: &mut ResumableState<'_>,
 ) -> Result<u64, SegmentBlobError> {
     let existing = inspect_regular_file_len(destination)?.unwrap_or(0);
     if existing == 0 {
@@ -706,7 +721,7 @@ async fn handle_resumable_response(
     request: &ResumableDownloadRequest<'_>,
     key: SegmentBlobKey,
     local_len: u64,
-    state: &mut ResumableState,
+    state: &mut ResumableState<'_>,
 ) -> Result<AttemptOutcome, SegmentBlobError> {
     let status = response.status();
     if status.is_redirection() {
@@ -741,6 +756,7 @@ async fn handle_resumable_response(
                 .truncate(true)
                 .open(request.destination)
                 .map_err(|source| io_error(request.destination, source))?;
+            (state.record_etag)(state.strong_etag.as_deref());
             let sink = StreamSink {
                 file,
                 hasher: Sha256::new(),
@@ -771,7 +787,7 @@ async fn handle_partial_response(
     request: &ResumableDownloadRequest<'_>,
     key: SegmentBlobKey,
     local_len: u64,
-    state: &mut ResumableState,
+    state: &mut ResumableState<'_>,
 ) -> Result<AttemptOutcome, SegmentBlobError> {
     let bounds = (local_len, request.expected_len - 1);
     if verify_partial_headers(&response, key, request.expected_len, bounds).is_err() {
@@ -823,7 +839,7 @@ async fn stream_and_verify_body(
     mut sink: StreamSink,
     request: &ResumableDownloadRequest<'_>,
     key: SegmentBlobKey,
-    state: &mut ResumableState,
+    state: &mut ResumableState<'_>,
 ) -> Result<AttemptOutcome, SegmentBlobError> {
     let mut total_len = sink.initial_len;
     loop {

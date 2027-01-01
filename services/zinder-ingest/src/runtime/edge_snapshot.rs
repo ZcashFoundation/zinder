@@ -23,8 +23,8 @@ use zinder_core::{
     wire::decode_zinder_native_chain_name,
 };
 use zinder_segment_store::{
-    ResumableDownloadOptions, ResumableDownloadOutcome, ResumableDownloadRequest,
-    S3SegmentBlobStore, S3SegmentBlobStoreConfig, SegmentBlobError, download_resumable_to_file,
+    ResumableDownloadOptions, ResumableDownloadRequest, S3SegmentBlobStore,
+    S3SegmentBlobStoreConfig, SegmentBlobError, download_resumable_to_file,
 };
 use zinder_segments::{
     AvailabilityArtifactRef, AvailabilityEnvelopeV1, AvailabilityRecordV1, AvailabilitySignatureV1,
@@ -904,6 +904,7 @@ async fn download_pool_metadata(
             allow_insecure_http: ctx.allow_insecure_http,
         },
         &options,
+        |_| {},
     )
     .await?;
     let catalog = PoolCatalogV1::from_json_slice(&fs::read(&catalog_path)?)
@@ -929,6 +930,7 @@ async fn download_pool_metadata(
             allow_insecure_http: ctx.allow_insecure_http,
         },
         &options,
+        |_| {},
     )
     .await?;
     let checkpoint_manifest =
@@ -970,19 +972,20 @@ async fn download_pool_payloads(
             .join(&remote_rel)
             .map_err(|_| SnapshotCommandError::Refused("invalid checkpoint file URL"))?;
         let dest = stage.join(relative_path);
-        let outcome = download_resumable_to_file(
+        let resume_etag = etags.get(relative_path).cloned();
+        download_resumable_to_file(
             &ResumableDownloadRequest {
                 url: &url,
                 destination: &dest,
                 expected_len,
                 expected_sha256,
-                resume_etag: etags.get(relative_path).map(String::as_str),
+                resume_etag: resume_etag.as_deref(),
                 allow_insecure_http: ctx.allow_insecure_http,
             },
             &options,
+            |etag| record_resume_etag(&mut etags, &etags_path, relative_path, etag),
         )
         .await?;
-        record_resume_etag(&mut etags, &etags_path, relative_path, outcome);
     }
 
     for pin in catalog.all_pins() {
@@ -995,19 +998,20 @@ async fn download_pool_payloads(
             .join(&pin.object_relative_path())
             .map_err(|_| SnapshotCommandError::Refused("invalid pool object URL"))?;
         let dest = stage.join(&staged_rel);
-        let outcome = download_resumable_to_file(
+        let resume_etag = etags.get(&staged_rel).cloned();
+        download_resumable_to_file(
             &ResumableDownloadRequest {
                 url: &url,
                 destination: &dest,
                 expected_len: pin.byte_len,
                 expected_sha256: pin.content_sha256,
-                resume_etag: etags.get(&staged_rel).map(String::as_str),
+                resume_etag: resume_etag.as_deref(),
                 allow_insecure_http: ctx.allow_insecure_http,
             },
             &options,
+            |etag| record_resume_etag(&mut etags, &etags_path, &staged_rel, etag),
         )
         .await?;
-        record_resume_etag(&mut etags, &etags_path, &staged_rel, outcome);
     }
     Ok(())
 }
@@ -1023,17 +1027,15 @@ fn record_resume_etag(
     etags: &mut BTreeMap<String, String>,
     path: &Path,
     key: &str,
-    outcome: ResumableDownloadOutcome,
+    strong_etag: Option<&str>,
 ) {
-    if let ResumableDownloadOutcome::Downloaded {
-        strong_etag: Some(etag),
-        ..
-    } = outcome
-    {
-        etags.insert(key.to_owned(), etag);
-        if let Ok(encoded) = serde_json::to_vec(etags) {
-            let _ = write_atomic_file(path, &encoded);
-        }
+    if let Some(etag) = strong_etag {
+        etags.insert(key.to_owned(), etag.to_owned());
+    } else if etags.remove(key).is_none() {
+        return;
+    }
+    if let Ok(encoded) = serde_json::to_vec(etags) {
+        let _ = write_atomic_file(path, &encoded);
     }
 }
 

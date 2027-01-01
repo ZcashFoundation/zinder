@@ -570,6 +570,7 @@ async fn s3_put_mutable_no_store_sets_cache_control_and_overwrites()
             allow_insecure_http: false,
         },
         &ResumableDownloadOptions::default(),
+        |_| {},
     )
     .await;
     assert!(matches!(err, Err(SegmentBlobError::Config { .. })));

@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Rerunning `zinder snapshot bootstrap-from-snapshot --availability-url` after an interrupted download resumes the partly downloaded file instead of downloading it again from the start.'
+time: 2026-12-21T21:48:23Z
+custom:
+    Bump: patch
+    PR: "1530"
+    Upgrade: compatible
