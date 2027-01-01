@@ -23,7 +23,7 @@ use zinder_segments::{
     ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice, ShieldedProjectionSelection,
     ShieldedRangeByteBudget, ShieldedSegmentHeader, ShieldedSegmentIdentity,
     SupplementCompressionCodec, SupplementRowIndexSlice, SupplementSegmentHeader,
-    SupplementSegmentIdentity,
+    SupplementSegmentIdentity, project_shielded_block_wire,
     raw_block::format::{
         DecodedRowIndexEntry as RawRowEntry, HEADER_LEN as RAW_HEADER_LEN,
         ROW_INDEX_ENTRY_LEN as RAW_ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields,
@@ -662,6 +662,55 @@ fn shielded_sans_io_plan_bounded_and_nullifier_projection() -> Result<()> {
     )?;
     let bounded_plan = bounded.ok_or_else(|| eyre::eyre!("expected non-empty bounded plan"))?;
     ensure!(bounded_plan.kept_blocks == 2);
+    Ok(())
+}
+
+#[test]
+fn shielded_projection_rejects_post_quantum_transparent_fields() -> Result<()> {
+    let action = || lightwalletd::CompactOrchardAction {
+        nullifier: vec![0xAA; 32],
+        cmx: vec![0xBB; 32],
+        ephemeral_key: vec![0xCC; 32],
+        ciphertext: vec![0xDD; 52],
+    };
+    let with_pq_input = lightwalletd::CompactTx {
+        txid: vec![1; 32],
+        actions: vec![action()],
+        pq_vin: vec![lightwalletd::CompactTxIn::default()],
+        ..Default::default()
+    };
+    let with_pq_output = lightwalletd::CompactTx {
+        txid: vec![1; 32],
+        actions: vec![action()],
+        pq_vout: vec![lightwalletd::CompactPqTxOut {
+            value: 1,
+            commitment: vec![0x55; 32],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for tx in [with_pq_input, with_pq_output] {
+        let block = lightwalletd::CompactBlock {
+            height: 1,
+            hash: vec![0x08; 32],
+            prev_hash: vec![0x09; 32],
+            vtx: vec![tx],
+            ..Default::default()
+        };
+        let mut framed = Vec::new();
+        let projected = project_shielded_block_wire(
+            &block.encode_to_vec(),
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            &mut framed,
+        );
+        ensure!(
+            matches!(
+                projected,
+                Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+            ),
+            "a post-quantum transparent field must be refused like vin and vout, got {projected:?}"
+        );
+    }
     Ok(())
 }
 
