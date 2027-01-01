@@ -111,7 +111,7 @@ pub(crate) async fn query_overview_snapshot(
     )?;
     let mempool_events =
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
-    let mempool = aggregate_mempool_summary(chain_client).await?;
+    let (mempool, mempool_age_millis) = aggregate_mempool_summary(chain_client).await?.unzip();
     let value_pools = read_value_pools(chain_client, epoch_tip).await?;
     let mut freshness = fenced_view_freshness(
         materialized_view_store,
@@ -120,6 +120,7 @@ pub(crate) async fn query_overview_snapshot(
         chain_client,
     )
     .await?;
+    freshness.snapshot_age_millis = mempool_age_millis.unwrap_or_default();
     if mempool.is_none() {
         freshness
             .unavailable
@@ -350,9 +351,10 @@ struct OverviewMempoolTotals {
     newest_first_seen: Option<u64>,
 }
 
+/// Returns the mempool totals and the age of the snapshot they come from.
 async fn aggregate_mempool_summary(
     chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
-) -> Result<Option<OverviewMempool>, Status> {
+) -> Result<Option<(OverviewMempool, u64)>, Status> {
     // Mempool is an optional Overview field. Structural absence is
     // represented through the response freshness envelope; transient
     // transport failures still fail the request.
@@ -391,7 +393,7 @@ async fn aggregate_mempool_summary(
     };
     let now_millis = current_unix_millis();
     let totals = drained.output;
-    Ok(Some(OverviewMempool {
+    let mempool = OverviewMempool {
         transaction_count: totals.transaction_count,
         total_size_bytes: totals.total_size_bytes,
         oldest_entry_age_millis: totals
@@ -400,7 +402,8 @@ async fn aggregate_mempool_summary(
         newest_entry_age_millis: totals
             .newest_first_seen
             .map_or(0, |seen| now_millis.saturating_sub(seen)),
-    }))
+    };
+    Ok(Some((mempool, drained.snapshot_age_millis)))
 }
 
 /// Value pools for the overview, which describes one tip.
