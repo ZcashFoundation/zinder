@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Lightwalletd over PostgreSQL now exits on `SIGTERM` while it is still waiting for its store.'
+time: 2026-12-22T18:54:33Z
+custom:
+    Bump: patch
+    PR: "1545"
+    Upgrade: compatible
