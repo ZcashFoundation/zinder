@@ -1430,6 +1430,11 @@ pub(crate) async fn follow_postgres_writer(
         if postgres_target_reached(writer, &config, readiness, epoch_tx) {
             return Ok(());
         }
+        if let Some(failover) = config.node_failover.as_ref()
+            && switch_postgres_unready_node(writer, failover, &mut state, cancel).await?
+        {
+            continue;
+        }
         prepare_postgres_follow_iteration(writer, nodes, &config, &mut state, cancel).await?;
         let tip_read = renew_lease_while(
             source_request(config.request_timeout, cancel, nodes.tip_id()),
@@ -1492,6 +1497,32 @@ pub(crate) async fn follow_postgres_writer(
         }
     }
     Ok(())
+}
+
+/// Leaves a node that has reported not ready for the failover interval, and
+/// returns whether another endpoint is now active.
+async fn switch_postgres_unready_node(
+    writer: &PostgresCanonicalWriter,
+    failover: &crate::NodeFailover,
+    state: &mut PostgresFollowState,
+    cancel: &CancellationToken,
+) -> Result<bool, CanonicalFollowError> {
+    let switch = renew_lease_while(
+        async {
+            Ok(tokio::select! {
+                () = cancel.cancelled() => None,
+                switch = failover.switch_after_unready() => switch,
+            })
+        },
+        || writer.renew_lease(),
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+    )
+    .await?;
+    if switch.is_some() {
+        state.source_outage = None;
+    }
+    Ok(switch.is_some())
 }
 
 /// Runs periodic maintenance, refreshes the upgrade schedule, and begins a new

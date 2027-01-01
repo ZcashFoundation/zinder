@@ -706,6 +706,73 @@ async fn postgres_follower_fails_over_when_checkpoint_reads_keep_failing() -> ey
     assert_successor_can_acquire(config, reorg, &activations, 2).await
 }
 
+/// A node that stays not ready is left for a standby although every read it
+/// answers succeeds.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_fails_over_when_its_node_stays_not_ready() -> eyre::Result<()> {
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let (chain, second) = rewind_test_chain()?;
+    let [settled_tip, visible_tip, _] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let node_at_visible_tip = || {
+        let info = serde_json::json!({"blocks": visible_tip.height.value(), "pruned": false});
+        JsonRpcTestServer::start([
+            tip_stub(*visible_tip),
+            block_stub(&second),
+            method("getblockchaininfo").reply_with(move |_| RpcReply::result(info.clone())),
+        ])
+    };
+    let standby = node_at_visible_tip()?;
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "unready_failover",
+        CancellationToken::new(),
+        node_at_visible_tip()?,
+    )?;
+    let nodes = zinder_source::NodeSet::new(
+        json_rpc_endpoint(&fixture.server)?,
+        [json_rpc_endpoint(&standby)?],
+    );
+    fixture.nodes = nodes.0.clone();
+    let failover = crate::NodeFailover::with_an_unready_active_endpoint(
+        nodes,
+        crate::NodeFailoverPolicy {
+            upstream_not_ready_before_switch: Duration::ZERO,
+            ..crate::NodeFailoverPolicy::default()
+        },
+    );
+    fixture.node_failover = Some(failover.clone());
+    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = zinder_store::CanonicalReorgPolicy::new(
+        fixture.command_config.runtime_config.reorg_window_blocks,
+    )?;
+    publish_postgres_ingest_test_chain(
+        config.clone(),
+        reorg,
+        &activations,
+        &chain[..2],
+        *settled_tip,
+    )
+    .await?;
+    let switched = async {
+        while failover.active_position() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fixture.cancel.cancel();
+        eyre::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(Box::pin(fixture.run(Arc::clone(&activations))), switched)
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the writer never left the node that stays not ready"))??;
+    assert_successor_can_acquire(config, reorg, &activations, 2).await
+}
+
 /// The node answers the next block's checkpoint read only after the writer's
 /// lease would have expired. The writer keeps its lease while it waits and
 /// commits the block under the same fence term.

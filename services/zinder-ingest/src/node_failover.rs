@@ -1002,6 +1002,25 @@ impl NodeFailover {
             shared: Arc::new(evaluated_standbys(nodes, policy, None)),
         }
     }
+
+    /// [`Self::with_evaluated_standbys`] whose active endpoint has reported
+    /// not ready since now.
+    pub(crate) fn with_an_unready_active_endpoint<Endpoint>(
+        nodes: (NodeSet<Endpoint>, NodeSetSwitch<Endpoint>),
+        policy: NodeFailoverPolicy,
+    ) -> Self
+    where
+        Endpoint: NodeSource,
+    {
+        let shared = evaluated_standbys(nodes, policy, None);
+        let active_position = shared.nodes.active_position();
+        if let Some(record) = shared.board.lock().records.get_mut(active_position) {
+            record.not_ready_since = Some(Instant::now());
+        }
+        Self {
+            shared: Arc::new(shared),
+        }
+    }
 }
 
 #[cfg(test)]
