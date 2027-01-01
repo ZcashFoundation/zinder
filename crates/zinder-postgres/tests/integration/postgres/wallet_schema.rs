@@ -690,14 +690,14 @@ async fn encoded_lock_check_constraints_enforce_per_kind_lengths_in_postgres() -
 
     let valid_locks: [&[u8]; 6] = [&[0, 0], &[0, 0x51], &[0; 10], &[1; 21], &[2; 21], &[3; 35]];
     for (idx, lock) in valid_locks.iter().enumerate() {
-        let out_idx = i64::try_from(idx)?;
+        let out_idx = i32::try_from(idx)?;
         harness
             .client
             .execute_typed(
                 &insert_sql,
                 &[
                     (&txid.as_slice(), Type::BYTEA),
-                    (&out_idx, Type::INT8),
+                    (&out_idx, Type::INT4),
                     (&lock_hash.as_slice(), Type::BYTEA),
                     (lock, Type::BYTEA),
                 ],
@@ -716,14 +716,14 @@ async fn encoded_lock_check_constraints_enforce_per_kind_lengths_in_postgres() -
         &[4; 35],
     ];
     for (idx, lock) in invalid_locks.iter().enumerate() {
-        let out_idx = i64::try_from(100 + idx)?;
+        let out_idx = i32::try_from(100 + idx)?;
         let outcome = harness
             .client
             .execute_typed(
                 &insert_sql,
                 &[
                     (&txid.as_slice(), Type::BYTEA),
-                    (&out_idx, Type::INT8),
+                    (&out_idx, Type::INT4),
                     (&lock_hash.as_slice(), Type::BYTEA),
                     (lock, Type::BYTEA),
                 ],
@@ -739,7 +739,7 @@ async fn admit_block_query(
     client: &Client,
     admit_sql: &str,
     block_hash: &[u8],
-    height: i64,
+    height: i32,
     parent_hash: &[u8],
 ) -> std::result::Result<Option<bool>, tokio_postgres::Error> {
     let row = client
@@ -747,7 +747,7 @@ async fn admit_block_query(
             admit_sql,
             &[
                 (&block_hash, Type::BYTEA),
-                (&height, Type::INT8),
+                (&height, Type::INT4),
                 (&parent_hash, Type::BYTEA),
             ],
         )
@@ -771,7 +771,7 @@ async fn assert_competing_height_rejected(
     client: &Client,
     admit_sql: &str,
     competing_hash: &[u8; 32],
-    height: i64,
+    height: i32,
     parent_hash: &[u8; 32],
 ) -> Result<()> {
     let conflict = client
@@ -779,7 +779,7 @@ async fn assert_competing_height_rejected(
             admit_sql,
             &[
                 (&competing_hash.as_slice(), Type::BYTEA),
-                (&height, Type::INT8),
+                (&height, Type::INT4),
                 (&parent_hash.as_slice(), Type::BYTEA),
             ],
         )
@@ -825,7 +825,7 @@ async fn live_window_displace_admit_reorg_cycle_preserves_deltas_and_active_heig
     let settled_hash = [0x09_u8; 32];
     let primary_hash = [0xa1_u8; 32];
     let competing_hash = [0xb1_u8; 32];
-    let height = 10_i64;
+    let height = 10_i32;
 
     admit_with_deltas(
         &harness.client,
@@ -897,7 +897,7 @@ async fn live_window_displace_admit_reorg_cycle_preserves_deltas_and_active_heig
 async fn assert_active_height_and_deltas(
     client: &Client,
     wallet_schema: &str,
-    height: i64,
+    height: i32,
     expected_hash: &[u8; 32],
 ) -> Result<()> {
     let active_rows = client
@@ -906,7 +906,7 @@ async fn assert_active_height_and_deltas(
                 "SELECT block_hash, displaced_at IS NULL FROM {wallet_schema}.live_block
                  WHERE height = $1 AND displaced = FALSE"
             ),
-            &[(&height, Type::INT8)],
+            &[(&height, Type::INT4)],
         )
         .await?;
     assert_eq!(active_rows.len(), 1);
@@ -944,7 +944,7 @@ async fn seed_prune_fixture(
 
     for (idx, hash) in hashes.into_iter().enumerate() {
         let height = 10 + i64::try_from(idx)?;
-        admit_block_query(client, &admit_sql, &hash, height, &parent).await?;
+        admit_block_query(client, &admit_sql, &hash, i32::try_from(height)?, &parent).await?;
         insert_live_deltas(client, wallet_schema, &hash, &hash, &lock_hash).await?;
     }
 
@@ -1482,7 +1482,7 @@ async fn settled_reader_queries_left_join_missing_block_hash_as_null() -> Result
                     (&txid.as_slice(), Type::BYTEA),
                     (&lock_hash.as_slice(), Type::BYTEA),
                     (&encoded_lock.as_slice(), Type::BYTEA),
-                    (&height, Type::INT8),
+                    (&i32::try_from(height)?, Type::INT4),
                 ],
             )
             .await?;
@@ -1495,10 +1495,10 @@ async fn settled_reader_queries_left_join_missing_block_hash_as_null() -> Result
             &addr_sql,
             &[
                 (&lock_hash.as_slice(), Type::BYTEA),
-                (&0_i64, Type::INT8),
-                (&Option::<i64>::None, Type::INT8),
+                (&0_i32, Type::INT4),
+                (&Option::<i32>::None, Type::INT4),
                 (&Option::<&[u8]>::None, Type::BYTEA),
-                (&Option::<i64>::None, Type::INT8),
+                (&Option::<i32>::None, Type::INT4),
                 (&10_i64, Type::INT8),
             ],
         )
@@ -1512,14 +1512,14 @@ async fn settled_reader_queries_left_join_missing_block_hash_as_null() -> Result
 
     let spend_sql = settled_outpoint_spend_status_sql(&wallet_schema)?;
     let txids = [tx_ok.as_slice(), tx_missing_hash.as_slice()];
-    let indices = [0_i64, 0_i64];
+    let indices = [0_i32, 0_i32];
     let spend_rows = harness
         .client
         .query_typed(
             &spend_sql,
             &[
                 (&txids.as_slice(), Type::BYTEA_ARRAY),
-                (&indices.as_slice(), Type::INT8_ARRAY),
+                (&indices.as_slice(), Type::INT4_ARRAY),
             ],
         )
         .await?;
@@ -1529,6 +1529,74 @@ async fn settled_reader_queries_left_join_missing_block_hash_as_null() -> Result
         Some(hash_5.to_vec())
     );
     assert_eq!(spend_rows[1].get::<_, Option<Vec<u8>>>(6), None);
+
+    harness.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn settled_tx_spends_enforces_bucket_bounds_and_logical_counts() -> Result<()> {
+    let (harness, wallet_schema, canonical_schema) = PgHarness::connect("tx_spends").await?;
+    let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema, Network::ZcashRegtest)?;
+    harness.client.batch_execute(&ddl).await?;
+    let creating_txid = [0x61_u8; 32];
+
+    let bucket_0_spends = vec![0_u8; 49 * 32];
+    let bucket_1_spends = vec![0_u8; 49 * 5];
+    harness
+        .client
+        .execute_typed(
+            &format!(
+                "INSERT INTO {wallet_schema}.settled_tx_spends
+                 (creating_txid, output_bucket, entry_count, spends)
+                 VALUES ($1, 0, 32, $2), ($1, 1, 5, $3)"
+            ),
+            &[
+                (&creating_txid.as_slice(), Type::BYTEA),
+                (&bucket_0_spends.as_slice(), Type::BYTEA),
+                (&bucket_1_spends.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await?;
+
+    let count_sql = zinder_postgres::logical_transparent_spent_output_count_sql(&wallet_schema)?;
+    let logical_count: i64 = harness.client.query_one(&count_sql, &[]).await?.get(0);
+    assert_eq!(logical_count, 37);
+
+    // Reject entry_count > 32 and mismatched byte length.
+    let too_many = vec![0_u8; 49 * 33];
+    let over_cap = harness
+        .client
+        .execute_typed(
+            &format!(
+                "INSERT INTO {wallet_schema}.settled_tx_spends
+                 (creating_txid, output_bucket, entry_count, spends)
+                 VALUES ($1, 2, 33, $2)"
+            ),
+            &[
+                (&creating_txid.as_slice(), Type::BYTEA),
+                (&too_many.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await;
+    assert_pg_sqlstate(over_cap, &SqlState::CHECK_VIOLATION, "entry_count > 32")?;
+
+    let bad_len = vec![0_u8; 48];
+    let bad_len_res = harness
+        .client
+        .execute_typed(
+            &format!(
+                "INSERT INTO {wallet_schema}.settled_tx_spends
+                 (creating_txid, output_bucket, entry_count, spends)
+                 VALUES ($1, 2, 1, $2)"
+            ),
+            &[
+                (&creating_txid.as_slice(), Type::BYTEA),
+                (&bad_len.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await;
+    assert_pg_sqlstate(bad_len_res, &SqlState::CHECK_VIOLATION, "spends length")?;
 
     harness.cleanup().await
 }

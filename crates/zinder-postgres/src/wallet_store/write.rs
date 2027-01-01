@@ -24,9 +24,11 @@ use crate::wallet_schema::{
 };
 use crate::wallet_store::PostgresWalletWriterFence;
 use crate::wallet_store::codec::{
-    ControlReadyParams, decode_control_row, decode_outpoint_keys, decode_sequence_digest_42,
-    encode_outpoint_keys, encode_packed_tx_entry, encode_physical_lock, encode_sequence_digest_42,
-    i64_to_u32, i64_to_u64, input_kind_to_i16, slice_to_32, u32_to_i64, u64_to_i64,
+    ControlReadyParams, PackedSpendEntry, decode_control_row, decode_outpoint_keys,
+    decode_physical_spent_row, decode_sequence_digest_42, encode_outpoint_keys,
+    encode_packed_tx_entry, encode_physical_lock, encode_sequence_digest_42, i32_to_u32,
+    i64_to_u64, input_kind_to_i16, merge_spend_bucket_bytes, output_bucket_i32, slice_to_32,
+    u32_to_i32, u32_to_i64, u64_to_i64,
 };
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -334,7 +336,7 @@ pub(crate) async fn initialize_checkpointed_wallet_store(
             require_empty_wallet_store(&txn, &schema).await?;
             insert_control_row(&txn, &schema, &control).await?;
             if let WalletProjectionBuildState::Ready(ready) = &control.build_state {
-                let height = u32_to_i64(ready.settled_tip.height.value());
+                let height = u32_to_i32(ready.settled_tip.height.value(), "settled_tip_height")?;
                 let hash = ready.settled_tip.hash.as_bytes();
                 for table in SETTLED_BLOCK_HASH_TABLES {
                     txn.execute_typed(
@@ -342,7 +344,7 @@ pub(crate) async fn initialize_checkpointed_wallet_store(
                             "INSERT INTO {schema}.{table} (height, block_hash)
                              VALUES ($1, $2)"
                         ),
-                        &[(&height, Type::INT8), (&hash.as_slice(), Type::BYTEA)],
+                        &[(&height, Type::INT4), (&hash.as_slice(), Type::BYTEA)],
                     )
                     .await
                     .map_err(|err| {
@@ -726,7 +728,7 @@ async fn load_active_live_blocks(
         .map_err(|err| PostgresStoreError::sql("reading active live_block rows", &err))?;
     let mut map = BTreeMap::new();
     for row in rows {
-        let height = BlockHeight::new(i64_to_u32(row.get::<_, i64>(0), "live_block.height")?);
+        let height = BlockHeight::new(i32_to_u32(row.get::<_, i32>(0), "live_block.height")?);
         let hash = slice_to_32(row.get::<_, &[u8]>(1), "live_block.block_hash")?;
         map.insert(height, hash);
     }
@@ -928,13 +930,13 @@ async fn admit_live_block_row(
     parent_hash: &[u8; 32],
 ) -> Result<bool, PostgresStoreError> {
     let admit_sql = admit_live_block_sql(schema)?;
-    let height_i64 = u32_to_i64(height.value());
+    let height_i32 = u32_to_i32(height.value(), "live_block.height")?;
     let inserted_fresh: bool = txn
         .query_typed_opt(
             &admit_sql,
             &[
                 (&block_hash.as_slice(), Type::BYTEA),
-                (&height_i64, Type::INT8),
+                (&height_i32, Type::INT4),
                 (&parent_hash.as_slice(), Type::BYTEA),
             ],
         )
@@ -1007,11 +1009,17 @@ async fn insert_live_created_outputs(
     for output in outputs {
         block_hashes.push(block_hash.as_slice());
         txids.push(output.outpoint.transaction_id.as_bytes());
-        out_idxs.push(u32_to_i64(output.outpoint.output_index));
+        out_idxs.push(u32_to_i32(output.outpoint.output_index, "output_index")?);
         lock_hashes.push(output.lock_hash().as_bytes());
         encoded_locks.push(encode_physical_lock(output)?);
-        heights.push(u32_to_i64(output.created_at.block_height.value()));
-        tx_idxs.push(u32_to_i64(output.created_at.tx_index_in_block));
+        heights.push(u32_to_i32(
+            output.created_at.block_height.value(),
+            "creating_height",
+        )?);
+        tx_idxs.push(u32_to_i32(
+            output.created_at.tx_index_in_block,
+            "creating_tx_index",
+        )?);
         values.push(u64_to_i64(output.value_zat, "output.value_zat")?);
     }
     let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
@@ -1024,18 +1032,18 @@ async fn insert_live_created_outputs(
                  creating_height, creating_tx_index, value_zat
              )
              SELECT * FROM unnest(
-                 $1::bytea[], $2::bytea[], $3::int8[], $4::bytea[],
-                 $5::bytea[], $6::int8[], $7::int8[], $8::int8[]
+                 $1::bytea[], $2::bytea[], $3::int4[], $4::bytea[],
+                 $5::bytea[], $6::int4[], $7::int4[], $8::int8[]
              )"
         ),
         &[
             (&block_hashes, Type::BYTEA_ARRAY),
             (&txid_slices, Type::BYTEA_ARRAY),
-            (&out_idxs, Type::INT8_ARRAY),
+            (&out_idxs, Type::INT4_ARRAY),
             (&lock_hash_slices, Type::BYTEA_ARRAY),
             (&encoded_lock_slices, Type::BYTEA_ARRAY),
-            (&heights, Type::INT8_ARRAY),
-            (&tx_idxs, Type::INT8_ARRAY),
+            (&heights, Type::INT4_ARRAY),
+            (&tx_idxs, Type::INT4_ARRAY),
             (&values, Type::INT8_ARRAY),
         ],
     )
@@ -1070,11 +1078,17 @@ async fn insert_live_spent_outputs(
         let outpoint = key.outpoint();
         block_hashes.push(block_hash.as_slice());
         creating_txids.push(outpoint.transaction_id.as_bytes());
-        out_idxs.push(u32_to_i64(outpoint.output_index));
+        out_idxs.push(u32_to_i32(outpoint.output_index, "output_index")?);
         spending_txids.push(spent.spent_at.transaction_id.as_bytes());
-        spending_heights.push(u32_to_i64(spent.spent_at.block_height.value()));
-        spending_tx_idxs.push(u32_to_i64(spent.spent_at.tx_index_in_block));
-        input_idxs.push(u32_to_i64(spent.input_index));
+        spending_heights.push(u32_to_i32(
+            spent.spent_at.block_height.value(),
+            "spending_height",
+        )?);
+        spending_tx_idxs.push(u32_to_i32(
+            spent.spent_at.tx_index_in_block,
+            "spending_tx_index",
+        )?);
+        input_idxs.push(u32_to_i32(spent.input_index, "input_index")?);
         input_kinds.push(input_kind_to_i16(spent.input_kind));
     }
     if block_hashes.is_empty() {
@@ -1089,18 +1103,18 @@ async fn insert_live_spent_outputs(
                  spending_height, spending_tx_index, input_index, input_kind
              )
              SELECT * FROM unnest(
-                 $1::bytea[], $2::bytea[], $3::int8[], $4::bytea[],
-                 $5::int8[], $6::int8[], $7::int8[], $8::int2[]
+                 $1::bytea[], $2::bytea[], $3::int4[], $4::bytea[],
+                 $5::int4[], $6::int4[], $7::int4[], $8::int2[]
              )"
         ),
         &[
             (&block_hashes, Type::BYTEA_ARRAY),
             (&creating_slices, Type::BYTEA_ARRAY),
-            (&out_idxs, Type::INT8_ARRAY),
+            (&out_idxs, Type::INT4_ARRAY),
             (&spending_slices, Type::BYTEA_ARRAY),
-            (&spending_heights, Type::INT8_ARRAY),
-            (&spending_tx_idxs, Type::INT8_ARRAY),
-            (&input_idxs, Type::INT8_ARRAY),
+            (&spending_heights, Type::INT4_ARRAY),
+            (&spending_tx_idxs, Type::INT4_ARRAY),
+            (&input_idxs, Type::INT4_ARRAY),
             (&input_kinds, Type::INT2_ARRAY),
         ],
     )
@@ -1131,8 +1145,8 @@ async fn insert_live_address_transactions(
         }
         block_hashes.push(block_hash.as_slice());
         lock_hashes.push(key.lock_hash().as_bytes());
-        heights.push(u32_to_i64(key.block_height().value()));
-        tx_idxs.push(u32_to_i64(key.tx_index_in_block()));
+        heights.push(u32_to_i32(key.block_height().value(), "block_height")?);
+        tx_idxs.push(u32_to_i32(key.tx_index_in_block(), "tx_index_in_block")?);
         txids.push(txid.as_bytes());
     }
     if block_hashes.is_empty() {
@@ -1145,13 +1159,13 @@ async fn insert_live_address_transactions(
             "INSERT INTO {schema}.live_address_transaction (
                  block_hash, lock_hash, block_height, tx_index_in_block, transaction_id
              )
-             SELECT * FROM unnest($1::bytea[], $2::bytea[], $3::int8[], $4::int8[], $5::bytea[])"
+             SELECT * FROM unnest($1::bytea[], $2::bytea[], $3::int4[], $4::int4[], $5::bytea[])"
         ),
         &[
             (&block_hashes, Type::BYTEA_ARRAY),
             (&lock_slices, Type::BYTEA_ARRAY),
-            (&heights, Type::INT8_ARRAY),
-            (&tx_idxs, Type::INT8_ARRAY),
+            (&heights, Type::INT4_ARRAY),
+            (&tx_idxs, Type::INT4_ARRAY),
             (&txid_slices, Type::BYTEA_ARRAY),
         ],
     )
@@ -1217,8 +1231,8 @@ async fn settle_existing_live_blocks(
     old_settled: BlockHeight,
     settle_end: BlockHeight,
 ) -> Result<(), PostgresStoreError> {
-    let start_excl = u32_to_i64(old_settled.value());
-    let end_incl = u32_to_i64(settle_end.value());
+    let start_excl = u32_to_i32(old_settled.value(), "old_settled_height")?;
+    let end_incl = u32_to_i32(settle_end.value(), "settle_end_height")?;
 
     for table in SETTLED_BLOCK_HASH_TABLES {
         txn.execute_typed(
@@ -1229,7 +1243,7 @@ async fn settle_existing_live_blocks(
                  WHERE displaced = FALSE AND height > $1 AND height <= $2
                  ORDER BY height ASC"
             ),
-            &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+            &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
         )
         .await
         .map_err(|err| PostgresStoreError::sql("settling block_hash rows", &err))?;
@@ -1247,7 +1261,7 @@ async fn settle_existing_live_blocks(
              JOIN {schema}.live_block AS lb ON lb.block_hash = lco.block_hash
              WHERE lb.displaced = FALSE AND lb.height > $1 AND lb.height <= $2"
         ),
-        &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+        &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
     )
     .await
     .map_err(|err| PostgresStoreError::sql("settling created outputs", &err))?;
@@ -1261,28 +1275,12 @@ async fn settle_existing_live_blocks(
                AND suo.creating_txid = lso.creating_txid
                AND suo.output_index = lso.output_index"
         ),
-        &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+        &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
     )
     .await
     .map_err(|err| PostgresStoreError::sql("removing spent outputs from settled base", &err))?;
 
-    txn.execute_typed(
-        &format!(
-            "INSERT INTO {schema}.settled_spent_output (
-                 creating_txid, output_index, spending_txid, spending_height,
-                 spending_tx_index, input_index, input_kind
-             )
-             SELECT lso.creating_txid, lso.output_index, lso.spending_txid, lso.spending_height,
-                    lso.spending_tx_index, lso.input_index, lso.input_kind
-             FROM {schema}.live_spent_output AS lso
-             JOIN {schema}.live_block AS lb ON lb.block_hash = lso.block_hash
-             WHERE lb.displaced = FALSE AND lb.height > $1 AND lb.height <= $2"
-        ),
-        &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
-    )
-    .await
-    .map_err(|err| PostgresStoreError::sql("settling spent outputs", &err))?;
-
+    settle_tx_spends_from_live(txn, schema, start_excl, end_incl).await?;
     settle_address_balances_from_live(txn, schema, start_excl, end_incl).await?;
     settle_address_txs_from_live(txn, schema, start_excl, end_incl).await?;
 
@@ -1291,18 +1289,137 @@ async fn settle_existing_live_blocks(
             "DELETE FROM {schema}.live_block
              WHERE displaced = FALSE AND height > $1 AND height <= $2"
         ),
-        &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+        &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
     )
     .await
     .map_err(|err| PostgresStoreError::sql("pruning settled live_block rows", &err))?;
     Ok(())
 }
 
+async fn settle_tx_spends_from_live(
+    txn: &Transaction<'_>,
+    schema: &str,
+    start_excl: i32,
+    end_incl: i32,
+) -> Result<(), PostgresStoreError> {
+    let rows = txn
+        .query_typed(
+            &format!(
+                "SELECT lso.creating_txid, lso.output_index, lso.spending_txid,
+                        lso.spending_height, lso.spending_tx_index,
+                        lso.input_index, lso.input_kind
+                 FROM {schema}.live_spent_output AS lso
+                 JOIN {schema}.live_block AS lb ON lb.block_hash = lso.block_hash
+                 WHERE lb.displaced = FALSE AND lb.height > $1 AND lb.height <= $2"
+            ),
+            &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading settling live_spent_output rows", &err))?;
+
+    let mut grouped: BTreeMap<([u8; 32], i32), Vec<PackedSpendEntry>> = BTreeMap::new();
+    for row in rows {
+        let creating_txid = slice_to_32(row.get(0), "lso.creating_txid")?;
+        let output_index = i32_to_u32(row.get(1), "lso.output_index")?;
+        let spent =
+            decode_physical_spent_row(row.get(2), row.get(3), row.get(4), row.get(5), row.get(6))?;
+        let bucket = output_bucket_i32(output_index)?;
+        grouped
+            .entry((creating_txid, bucket))
+            .or_default()
+            .push(PackedSpendEntry {
+                output_index,
+                spent,
+            });
+    }
+    upsert_settled_tx_spends(txn, schema, &grouped).await
+}
+
+async fn upsert_settled_tx_spends(
+    txn: &Transaction<'_>,
+    schema: &str,
+    grouped: &BTreeMap<([u8; 32], i32), Vec<PackedSpendEntry>>,
+) -> Result<(), PostgresStoreError> {
+    if grouped.is_empty() {
+        return Ok(());
+    }
+    let key_txids: Vec<[u8; 32]> = grouped.keys().map(|(txid, _)| *txid).collect();
+    let key_txid_slices: Vec<&[u8]> = key_txids.iter().map(<[u8; 32]>::as_slice).collect();
+    let key_buckets: Vec<i32> = grouped.keys().map(|(_, bucket)| *bucket).collect();
+
+    let existing_rows = txn
+        .query_typed(
+            &format!(
+                "SELECT sts.creating_txid, sts.output_bucket, sts.entry_count, sts.spends
+                 FROM unnest($1::bytea[], $2::int4[]) WITH ORDINALITY
+                     AS req(creating_txid, output_bucket, ord)
+                 JOIN {schema}.settled_tx_spends AS sts
+                   ON sts.creating_txid = req.creating_txid
+                  AND sts.output_bucket = req.output_bucket
+                 ORDER BY req.ord ASC
+                 FOR UPDATE OF sts"
+            ),
+            &[
+                (&key_txid_slices, Type::BYTEA_ARRAY),
+                (&key_buckets, Type::INT4_ARRAY),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("locking settled_tx_spends buckets", &err))?;
+
+    let mut existing: BTreeMap<([u8; 32], i32), (i16, Vec<u8>)> = BTreeMap::new();
+    for row in existing_rows {
+        let txid = slice_to_32(row.get(0), "sts.creating_txid")?;
+        let bucket: i32 = row.get(1);
+        let count: i16 = row.get(2);
+        let spends: Vec<u8> = row.get(3);
+        existing.insert((txid, bucket), (count, spends));
+    }
+
+    let mut out_txids = Vec::with_capacity(grouped.len());
+    let mut out_buckets = Vec::with_capacity(grouped.len());
+    let mut out_counts = Vec::with_capacity(grouped.len());
+    let mut out_spends = Vec::with_capacity(grouped.len());
+    for (&(txid, bucket), incoming) in grouped {
+        let prev = existing
+            .get(&(txid, bucket))
+            .map(|(cnt, raw)| (raw.as_slice(), *cnt));
+        let (entry_count, encoded) = merge_spend_bucket_bytes(prev, incoming, bucket)?;
+        out_txids.push(txid);
+        out_buckets.push(bucket);
+        out_counts.push(entry_count);
+        out_spends.push(encoded);
+    }
+
+    let out_txid_slices: Vec<&[u8]> = out_txids.iter().map(<[u8; 32]>::as_slice).collect();
+    let out_spend_slices: Vec<&[u8]> = out_spends.iter().map(Vec::as_slice).collect();
+    txn.execute_typed(
+        &format!(
+            "INSERT INTO {schema}.settled_tx_spends (
+                 creating_txid, output_bucket, entry_count, spends
+             )
+             SELECT * FROM unnest($1::bytea[], $2::int4[], $3::int2[], $4::bytea[])
+             ON CONFLICT (creating_txid, output_bucket) DO UPDATE
+                 SET entry_count = EXCLUDED.entry_count,
+                     spends = EXCLUDED.spends"
+        ),
+        &[
+            (&out_txid_slices, Type::BYTEA_ARRAY),
+            (&out_buckets, Type::INT4_ARRAY),
+            (&out_counts, Type::INT2_ARRAY),
+            (&out_spend_slices, Type::BYTEA_ARRAY),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("upserting settled_tx_spends buckets", &err))?;
+    Ok(())
+}
+
 async fn settle_address_balances_from_live(
     txn: &Transaction<'_>,
     schema: &str,
-    start_excl: i64,
-    end_incl: i64,
+    start_excl: i32,
+    end_incl: i32,
 ) -> Result<(), PostgresStoreError> {
     let rows = txn
         .query_typed(
@@ -1314,7 +1431,7 @@ async fn settle_address_balances_from_live(
                  WHERE lb.displaced = FALSE AND lb.height > $1 AND lb.height <= $2
                  GROUP BY d.lock_hash, sab.balance_zat"
             ),
-            &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+            &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
         )
         .await
         .map_err(|err| PostgresStoreError::sql("aggregating settling balance deltas", &err))?;
@@ -1388,8 +1505,8 @@ async fn apply_settled_address_balance_updates(
 async fn settle_address_txs_from_live(
     txn: &Transaction<'_>,
     schema: &str,
-    start_excl: i64,
-    end_incl: i64,
+    start_excl: i32,
+    end_incl: i32,
 ) -> Result<(), PostgresStoreError> {
     let rows = txn
         .query_typed(
@@ -1400,7 +1517,7 @@ async fn settle_address_txs_from_live(
                  WHERE lb.displaced = FALSE AND lb.height > $1 AND lb.height <= $2
                  ORDER BY lat.lock_hash ASC, lat.block_height ASC, lat.tx_index_in_block ASC"
             ),
-            &[(&start_excl, Type::INT8), (&end_incl, Type::INT8)],
+            &[(&start_excl, Type::INT4), (&end_incl, Type::INT4)],
         )
         .await
         .map_err(|err| PostgresStoreError::sql("reading settling address transactions", &err))?;
@@ -1409,8 +1526,8 @@ async fn settle_address_txs_from_live(
         BTreeMap::new();
     for row in rows {
         let lock_hash = TransparentLockHash::from_bytes(slice_to_32(row.get(0), "lock_hash")?);
-        let h = i64_to_u32(row.get(1), "block_height")?;
-        let tx_idx = i64_to_u32(row.get(2), "tx_index_in_block")?;
+        let h = i32_to_u32(row.get(1), "block_height")?;
+        let tx_idx = i32_to_u32(row.get(2), "tx_index_in_block")?;
         let txid = TransactionId::from_bytes(slice_to_32(row.get(3), "transaction_id")?);
         grouped
             .entry(lock_hash)
@@ -1421,8 +1538,8 @@ async fn settle_address_txs_from_live(
 }
 
 struct ExistingLastChunk {
-    first_h: i64,
-    first_tx: i64,
+    first_h: i32,
+    first_tx: i32,
     last_h: u32,
     last_tx: u32,
     entry_count: usize,
@@ -1432,10 +1549,10 @@ struct ExistingLastChunk {
 #[derive(Default)]
 struct SettledChunkUpdateBatch {
     lock_hashes: Vec<[u8; 32]>,
-    first_heights: Vec<i64>,
-    first_tx_indices: Vec<i64>,
-    last_heights: Vec<i64>,
-    last_tx_indices: Vec<i64>,
+    first_heights: Vec<i32>,
+    first_tx_indices: Vec<i32>,
+    last_heights: Vec<i32>,
+    last_tx_indices: Vec<i32>,
     entry_counts: Vec<i16>,
     entries: Vec<Vec<u8>>,
 }
@@ -1443,10 +1560,10 @@ struct SettledChunkUpdateBatch {
 #[derive(Default)]
 struct SettledChunkInsertBatch {
     lock_hashes: Vec<[u8; 32]>,
-    first_heights: Vec<i64>,
-    first_tx_indices: Vec<i64>,
-    last_heights: Vec<i64>,
-    last_tx_indices: Vec<i64>,
+    first_heights: Vec<i32>,
+    first_tx_indices: Vec<i32>,
+    last_heights: Vec<i32>,
+    last_tx_indices: Vec<i32>,
     entry_counts: Vec<i16>,
     entries: Vec<Vec<u8>>,
 }
@@ -1507,8 +1624,8 @@ async fn lock_last_settled_chunks(
         let chunk = ExistingLastChunk {
             first_h: row.get(1),
             first_tx: row.get(2),
-            last_h: i64_to_u32(row.get(3), "last_height")?,
-            last_tx: i64_to_u32(row.get(4), "last_tx_index")?,
+            last_h: i32_to_u32(row.get(3), "last_height")?,
+            last_tx: i32_to_u32(row.get(4), "last_tx_index")?,
             entry_count,
             entries: row.get(6),
         };
@@ -1556,8 +1673,12 @@ fn build_settled_chunk_batches(
                 updates.lock_hashes.push(lock_bytes);
                 updates.first_heights.push(last_chunk.first_h);
                 updates.first_tx_indices.push(last_chunk.first_tx);
-                updates.last_heights.push(u32_to_i64(new_last_h));
-                updates.last_tx_indices.push(u32_to_i64(new_last_tx));
+                updates
+                    .last_heights
+                    .push(u32_to_i32(new_last_h, "last_height")?);
+                updates
+                    .last_tx_indices
+                    .push(u32_to_i32(new_last_tx, "last_tx_index")?);
                 updates.entry_counts.push(new_count);
                 updates.entries.push(last_chunk.entries);
                 tail
@@ -1587,10 +1708,18 @@ fn push_new_settled_chunks(
         let count_i16 = i16::try_from(chunk.len())
             .map_err(|_| PostgresStoreError::wallet_corrupt("chunk entry_count overflow"))?;
         inserts.lock_hashes.push(lock_bytes);
-        inserts.first_heights.push(u32_to_i64(first.0));
-        inserts.first_tx_indices.push(u32_to_i64(first.1));
-        inserts.last_heights.push(u32_to_i64(last.0));
-        inserts.last_tx_indices.push(u32_to_i64(last.1));
+        inserts
+            .first_heights
+            .push(u32_to_i32(first.0, "first_height")?);
+        inserts
+            .first_tx_indices
+            .push(u32_to_i32(first.1, "first_tx_index")?);
+        inserts
+            .last_heights
+            .push(u32_to_i32(last.0, "last_height")?);
+        inserts
+            .last_tx_indices
+            .push(u32_to_i32(last.1, "last_tx_index")?);
         inserts.entry_counts.push(count_i16);
         inserts.entries.push(buf);
     }
@@ -1620,8 +1749,8 @@ async fn execute_settled_chunk_updates(
                      entry_count = u.entry_count,
                      entries = u.entries
                  FROM unnest(
-                     $1::bytea[], $2::int8[], $3::int8[],
-                     $4::int8[], $5::int8[], $6::int2[], $7::bytea[]
+                     $1::bytea[], $2::int4[], $3::int4[],
+                     $4::int4[], $5::int4[], $6::int2[], $7::bytea[]
                  ) AS u(
                      lock_hash, first_height, first_tx_index,
                      last_height, last_tx_index, entry_count, entries
@@ -1632,10 +1761,10 @@ async fn execute_settled_chunk_updates(
             ),
             &[
                 (&lock_slices, Type::BYTEA_ARRAY),
-                (&updates.first_heights, Type::INT8_ARRAY),
-                (&updates.first_tx_indices, Type::INT8_ARRAY),
-                (&updates.last_heights, Type::INT8_ARRAY),
-                (&updates.last_tx_indices, Type::INT8_ARRAY),
+                (&updates.first_heights, Type::INT4_ARRAY),
+                (&updates.first_tx_indices, Type::INT4_ARRAY),
+                (&updates.last_heights, Type::INT4_ARRAY),
+                (&updates.last_tx_indices, Type::INT4_ARRAY),
                 (&updates.entry_counts, Type::INT2_ARRAY),
                 (&entry_slices, Type::BYTEA_ARRAY),
             ],
@@ -1671,16 +1800,16 @@ async fn execute_settled_chunk_inserts(
                  last_height, last_tx_index, entry_count, entries
              )
              SELECT * FROM unnest(
-                 $1::bytea[], $2::int8[], $3::int8[],
-                 $4::int8[], $5::int8[], $6::int2[], $7::bytea[]
+                 $1::bytea[], $2::int4[], $3::int4[],
+                 $4::int4[], $5::int4[], $6::int2[], $7::bytea[]
              )"
         ),
         &[
             (&lock_slices, Type::BYTEA_ARRAY),
-            (&inserts.first_heights, Type::INT8_ARRAY),
-            (&inserts.first_tx_indices, Type::INT8_ARRAY),
-            (&inserts.last_heights, Type::INT8_ARRAY),
-            (&inserts.last_tx_indices, Type::INT8_ARRAY),
+            (&inserts.first_heights, Type::INT4_ARRAY),
+            (&inserts.first_tx_indices, Type::INT4_ARRAY),
+            (&inserts.last_heights, Type::INT4_ARRAY),
+            (&inserts.last_tx_indices, Type::INT4_ARRAY),
             (&inserts.entry_counts, Type::INT2_ARRAY),
             (&entry_slices, Type::BYTEA_ARRAY),
         ],
@@ -1715,7 +1844,7 @@ async fn apply_newly_settled_replay_blocks(
                     "missing block_hash_by_height for settled replay block",
                 )
             })?;
-        settled_hashes_h.push(u32_to_i64(h_val));
+        settled_hashes_h.push(u32_to_i32(h_val, "settled_block_hash.height")?);
         settled_hashes_b.push(wbh.block.hash.as_bytes());
     }
     if !settled_hashes_h.is_empty() {
@@ -1724,10 +1853,10 @@ async fn apply_newly_settled_replay_blocks(
             txn.execute_typed(
                 &format!(
                     "INSERT INTO {schema}.{table} (height, block_hash)
-                     SELECT * FROM unnest($1::int8[], $2::bytea[])"
+                     SELECT * FROM unnest($1::int4[], $2::bytea[])"
                 ),
                 &[
-                    (&settled_hashes_h, Type::INT8_ARRAY),
+                    (&settled_hashes_h, Type::INT4_ARRAY),
                     (&hash_slices, Type::BYTEA_ARRAY),
                 ],
             )
@@ -1792,11 +1921,17 @@ async fn insert_settled_unspent_outputs(
     let mut values = Vec::with_capacity(outputs.len());
     for output in outputs {
         txids.push(output.outpoint.transaction_id.as_bytes());
-        out_idxs.push(u32_to_i64(output.outpoint.output_index));
+        out_idxs.push(u32_to_i32(output.outpoint.output_index, "output_index")?);
         lock_hashes.push(output.lock_hash().as_bytes());
         encoded_locks.push(encode_physical_lock(output)?);
-        heights.push(u32_to_i64(output.created_at.block_height.value()));
-        tx_idxs.push(u32_to_i64(output.created_at.tx_index_in_block));
+        heights.push(u32_to_i32(
+            output.created_at.block_height.value(),
+            "creating_height",
+        )?);
+        tx_idxs.push(u32_to_i32(
+            output.created_at.tx_index_in_block,
+            "creating_tx_index",
+        )?);
         values.push(u64_to_i64(output.value_zat, "output.value_zat")?);
     }
     let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
@@ -1809,17 +1944,17 @@ async fn insert_settled_unspent_outputs(
                  creating_height, creating_tx_index, value_zat
              )
              SELECT * FROM unnest(
-                 $1::bytea[], $2::int8[], $3::bytea[], $4::bytea[],
-                 $5::int8[], $6::int8[], $7::int8[]
+                 $1::bytea[], $2::int4[], $3::bytea[], $4::bytea[],
+                 $5::int4[], $6::int4[], $7::int8[]
              )"
         ),
         &[
             (&txid_slices, Type::BYTEA_ARRAY),
-            (&out_idxs, Type::INT8_ARRAY),
+            (&out_idxs, Type::INT4_ARRAY),
             (&lock_slices, Type::BYTEA_ARRAY),
             (&encoded_slices, Type::BYTEA_ARRAY),
-            (&heights, Type::INT8_ARRAY),
-            (&tx_idxs, Type::INT8_ARRAY),
+            (&heights, Type::INT4_ARRAY),
+            (&tx_idxs, Type::INT4_ARRAY),
             (&values, Type::INT8_ARRAY),
         ],
     )
@@ -1836,11 +1971,7 @@ async fn apply_settled_spends(
 ) -> Result<(), PostgresStoreError> {
     let mut creating_txids = Vec::new();
     let mut out_idxs = Vec::new();
-    let mut spending_txids = Vec::new();
-    let mut spending_heights = Vec::new();
-    let mut spending_tx_idxs = Vec::new();
-    let mut input_idxs = Vec::new();
-    let mut input_kinds = Vec::new();
+    let mut grouped: BTreeMap<([u8; 32], i32), Vec<PackedSpendEntry>> = BTreeMap::new();
 
     for (key, maybe_spent) in &batch.spent_outputs {
         let Some(spent) = maybe_spent else {
@@ -1850,58 +1981,39 @@ async fn apply_settled_spends(
             continue;
         }
         let outpoint = key.outpoint();
-        creating_txids.push(outpoint.transaction_id.as_bytes());
-        out_idxs.push(u32_to_i64(outpoint.output_index));
-        spending_txids.push(spent.spent_at.transaction_id.as_bytes());
-        spending_heights.push(u32_to_i64(spent.spent_at.block_height.value()));
-        spending_tx_idxs.push(u32_to_i64(spent.spent_at.tx_index_in_block));
-        input_idxs.push(u32_to_i64(spent.input_index));
-        input_kinds.push(input_kind_to_i16(spent.input_kind));
+        let txid = outpoint.transaction_id.as_bytes();
+        let out_idx = u32_to_i32(outpoint.output_index, "output_index")?;
+        let bucket = output_bucket_i32(outpoint.output_index)?;
+        creating_txids.push(txid);
+        out_idxs.push(out_idx);
+        grouped
+            .entry((txid, bucket))
+            .or_default()
+            .push(PackedSpendEntry {
+                output_index: outpoint.output_index,
+                spent: *spent,
+            });
     }
     if creating_txids.is_empty() {
         return Ok(());
     }
     let creating_slices: Vec<&[u8]> = creating_txids.iter().map(<[u8; 32]>::as_slice).collect();
-    let spending_slices: Vec<&[u8]> = spending_txids.iter().map(<[u8; 32]>::as_slice).collect();
     txn.execute_typed(
         &format!(
             "DELETE FROM {schema}.settled_unspent_output AS suo
-             USING unnest($1::bytea[], $2::int8[]) AS spent(creating_txid, output_index)
+             USING unnest($1::bytea[], $2::int4[]) AS spent(creating_txid, output_index)
              WHERE suo.creating_txid = spent.creating_txid
                AND suo.output_index = spent.output_index"
         ),
         &[
             (&creating_slices, Type::BYTEA_ARRAY),
-            (&out_idxs, Type::INT8_ARRAY),
+            (&out_idxs, Type::INT4_ARRAY),
         ],
     )
     .await
     .map_err(|err| PostgresStoreError::sql("deleting settled spent outputs", &err))?;
 
-    txn.execute_typed(
-        &format!(
-            "INSERT INTO {schema}.settled_spent_output (
-                 creating_txid, output_index, spending_txid, spending_height,
-                 spending_tx_index, input_index, input_kind
-             )
-             SELECT * FROM unnest(
-                 $1::bytea[], $2::int8[], $3::bytea[], $4::int8[],
-                 $5::int8[], $6::int8[], $7::int2[]
-             )"
-        ),
-        &[
-            (&creating_slices, Type::BYTEA_ARRAY),
-            (&out_idxs, Type::INT8_ARRAY),
-            (&spending_slices, Type::BYTEA_ARRAY),
-            (&spending_heights, Type::INT8_ARRAY),
-            (&spending_tx_idxs, Type::INT8_ARRAY),
-            (&input_idxs, Type::INT8_ARRAY),
-            (&input_kinds, Type::INT2_ARRAY),
-        ],
-    )
-    .await
-    .map_err(|err| PostgresStoreError::sql("inserting settled_spent_output rows", &err))?;
-    Ok(())
+    upsert_settled_tx_spends(txn, schema, &grouped).await
 }
 
 async fn reconcile_settled_address_balances(

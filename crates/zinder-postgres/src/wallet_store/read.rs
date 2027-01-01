@@ -23,7 +23,8 @@ use crate::wallet_schema::{BUILD_STATE_BUILDING, BUILD_STATE_READY};
 use crate::wallet_store::codec::{
     PhysicalUnspentRow, decode_address_balance, decode_control_row, decode_outpoint_keys,
     decode_physical_spent_row, decode_physical_unspent_row, decode_sequence_digest_42,
-    find_txid_in_chunk, i64_to_u32, i64_to_u64, slice_to_32, u32_to_i64,
+    find_spend_in_bucket, find_txid_in_chunk, i32_to_u32, i64_to_u32, i64_to_u64,
+    output_bucket_i32, slice_to_32, u32_to_i32, u32_to_i64,
 };
 
 #[derive(Clone, Debug)]
@@ -539,10 +540,10 @@ fn decode_collected_fork_rows(
     let mut any_displaced = false;
 
     for row in rows {
-        let Some(height_raw): Option<i64> = row.get("fork_height") else {
+        let Some(height_raw): Option<i32> = row.get("fork_height") else {
             continue;
         };
-        let height_val = i64_to_u32(height_raw, "live_block.height")?;
+        let height_val = i32_to_u32(height_raw, "live_block.height")?;
         if height_val != expected_height {
             return Err(PostgresStoreError::wallet_corrupt(format!(
                 "pinned fork height gap: expected {expected_height}, found {height_val}"
@@ -644,7 +645,7 @@ pub(crate) async fn read_unspent_output_in_txn(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let txid = outpoint.transaction_id.as_bytes();
     let txid_slice = txid.as_slice();
-    let output_index = u32_to_i64(outpoint.output_index);
+    let output_index = u32_to_i32(outpoint.output_index, "output_index")?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -653,7 +654,7 @@ pub(crate) async fn read_unspent_output_in_txn(
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
     params.push((&txid_slice, Type::BYTEA));
-    params.push((&output_index, Type::INT8));
+    params.push((&output_index, Type::INT4));
 
     let row = ctx
         .query_one_checked("reading wallet unspent output", &sql, &params)
@@ -737,10 +738,10 @@ pub(crate) async fn read_unspent_output_by_address_in_txn(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let txid = outpoint.transaction_id.as_bytes();
     let txid_slice = txid.as_slice();
-    let output_index = u32_to_i64(outpoint.output_index);
+    let output_index = u32_to_i32(outpoint.output_index, "output_index")?;
     let lock_hash = key.lock_hash().as_bytes();
     let lock_slice = lock_hash.as_slice();
-    let creating_height = u32_to_i64(key.creation_height().value());
+    let creating_height = u32_to_i32(key.creation_height().value(), "creating_height")?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -749,9 +750,9 @@ pub(crate) async fn read_unspent_output_by_address_in_txn(
     let mut params = Vec::with_capacity(9);
     prefix.push_to(&mut params);
     params.push((&txid_slice, Type::BYTEA));
-    params.push((&output_index, Type::INT8));
+    params.push((&output_index, Type::INT4));
     params.push((&lock_slice, Type::BYTEA));
-    params.push((&creating_height, Type::INT8));
+    params.push((&creating_height, Type::INT4));
 
     let row = ctx
         .query_one_checked("reading wallet address unspent output index", &sql, &params)
@@ -781,20 +782,19 @@ pub(crate) async fn read_spent_output_in_txn(
 ) -> Result<Option<StoredWalletSpentOutput>, PostgresStoreError> {
     let p_txid = fork.next_param();
     let p_idx = p_txid + 1;
+    let p_bucket = p_txid + 2;
     let spent_pred = fork.live_block_hash_pred("lso");
     let sql = format!(
         "{} SELECT
              fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
              fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
-             sso.spending_txid AS s_txid, sso.spending_height AS s_height,
-             sso.spending_tx_index AS s_tx_index, sso.input_index AS s_input_index,
-             sso.input_kind AS s_input_kind,
+             sts.entry_count AS s_entry_count, sts.spends AS s_spends,
              lso.spending_txid AS l_txid, lso.spending_height AS l_height,
              lso.spending_tx_index AS l_tx_index, lso.input_index AS l_input_index,
              lso.input_kind AS l_input_kind
          FROM fork_valid AS fv
-         LEFT JOIN {schema}.settled_spent_output AS sso
-             ON fv.is_valid AND sso.creating_txid = ${p_txid} AND sso.output_index = ${p_idx}
+         LEFT JOIN {schema}.settled_tx_spends AS sts
+             ON fv.is_valid AND sts.creating_txid = ${p_txid} AND sts.output_bucket = ${p_bucket}
          LEFT JOIN (
              SELECT lso.spending_txid, lso.spending_height, lso.spending_tx_index,
                     lso.input_index, lso.input_kind
@@ -808,16 +808,18 @@ pub(crate) async fn read_spent_output_in_txn(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let txid = outpoint.transaction_id.as_bytes();
     let txid_slice = txid.as_slice();
-    let output_index = u32_to_i64(outpoint.output_index);
+    let output_index = u32_to_i32(outpoint.output_index, "output_index")?;
+    let output_bucket = output_bucket_i32(outpoint.output_index)?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
         fork,
     };
-    let mut params = Vec::with_capacity(7);
+    let mut params = Vec::with_capacity(8);
     prefix.push_to(&mut params);
     params.push((&txid_slice, Type::BYTEA));
-    params.push((&output_index, Type::INT8));
+    params.push((&output_index, Type::INT4));
+    params.push((&output_bucket, Type::INT4));
 
     let row = ctx
         .query_one_checked("reading wallet spent output", &sql, &params)
@@ -830,19 +832,13 @@ pub(crate) async fn read_spent_output_in_txn(
         ctx.expected_build_state,
     )?;
 
-    let settled_txid: Option<&[u8]> = row.get("s_txid");
+    let settled_spent = decode_optional_settled_spend(&row, output_bucket, outpoint.output_index)?;
     let live_txid: Option<&[u8]> = row.get("l_txid");
-    match (settled_txid, live_txid) {
+    match (settled_spent, live_txid) {
         (Some(_), Some(_)) => Err(PostgresStoreError::wallet_corrupt(
-            "outpoint exists in both settled_spent_output and pinned live_spent_output",
+            "outpoint exists in both settled_tx_spends and pinned live_spent_output",
         )),
-        (Some(txid_bytes), None) => Ok(Some(decode_physical_spent_row(
-            txid_bytes,
-            row.get("s_height"),
-            row.get("s_tx_index"),
-            row.get("s_input_index"),
-            row.get("s_input_kind"),
-        )?)),
+        (Some(spent), None) => Ok(Some(spent)),
         (None, Some(txid_bytes)) => Ok(Some(decode_physical_spent_row(
             txid_bytes,
             row.get("l_height"),
@@ -851,6 +847,25 @@ pub(crate) async fn read_spent_output_in_txn(
             row.get("l_input_kind"),
         )?)),
         (None, None) => Ok(None),
+    }
+}
+
+fn decode_optional_settled_spend(
+    row: &Row,
+    output_bucket: i32,
+    output_index: u32,
+) -> Result<Option<StoredWalletSpentOutput>, PostgresStoreError> {
+    match (
+        row.get::<_, Option<&[u8]>>("s_spends"),
+        row.get::<_, Option<i16>>("s_entry_count"),
+    ) {
+        (Some(spends), Some(count)) => {
+            find_spend_in_bucket(spends, count, output_bucket, output_index)
+        }
+        (None, None) => Ok(None),
+        _ => Err(PostgresStoreError::wallet_corrupt(
+            "partial settled_tx_spends row columns",
+        )),
     }
 }
 
@@ -894,8 +909,8 @@ pub(crate) async fn read_address_transaction_in_txn(
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let lock_hash = key.lock_hash().as_bytes();
     let lock_slice = lock_hash.as_slice();
-    let block_height = u32_to_i64(key.block_height().value());
-    let tx_index = u32_to_i64(key.tx_index_in_block());
+    let block_height = u32_to_i32(key.block_height().value(), "block_height")?;
+    let tx_index = u32_to_i32(key.tx_index_in_block(), "tx_index_in_block")?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -904,8 +919,8 @@ pub(crate) async fn read_address_transaction_in_txn(
     let mut params = Vec::with_capacity(8);
     prefix.push_to(&mut params);
     params.push((&lock_slice, Type::BYTEA));
-    params.push((&block_height, Type::INT8));
-    params.push((&tx_index, Type::INT8));
+    params.push((&block_height, Type::INT4));
+    params.push((&tx_index, Type::INT4));
 
     let row = ctx
         .query_one_checked("reading wallet address transaction", &sql, &params)
@@ -1029,7 +1044,7 @@ pub(crate) async fn read_block_hash_in_txn(
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
-    let query_height = u32_to_i64(height.value());
+    let query_height = u32_to_i32(height.value(), "height")?;
     let candidate_hash = match fork {
         ForkQuery::Recursive => None,
         ForkQuery::Cached(cached) => cached.hash_at(height),
@@ -1041,7 +1056,7 @@ pub(crate) async fn read_block_hash_in_txn(
     };
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
-    params.push((&query_height, Type::INT8));
+    params.push((&query_height, Type::INT4));
     if matches!(fork, ForkQuery::Cached(_)) {
         params.push((&candidate_hash, Type::BYTEA));
     }
@@ -1144,7 +1159,7 @@ async fn read_undo_block_header(
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let candidate_hash = fork.hash_at(height);
-    let query_height = u32_to_i64(height.value());
+    let query_height = u32_to_i32(height.value(), "live_block.height")?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -1153,7 +1168,7 @@ async fn read_undo_block_header(
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
     params.push((&candidate_hash, Type::BYTEA));
-    params.push((&query_height, Type::INT8));
+    params.push((&query_height, Type::INT4));
 
     let row = ctx
         .query_one_checked("reading wallet reorg_undo live_block", &header_sql, &params)
@@ -1248,11 +1263,11 @@ async fn read_undo_created_outpoints(
         let Some(txid_bytes): Option<&[u8]> = row.get("creating_txid") else {
             continue;
         };
-        let out_idx_raw: i64 = row
-            .get::<_, Option<i64>>("output_index")
+        let out_idx_raw: i32 = row
+            .get::<_, Option<i32>>("output_index")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing output_index"))?;
         let txid = TransactionId::from_bytes(slice_to_32(txid_bytes, "creating_txid")?);
-        let out_idx = i64_to_u32(out_idx_raw, "output_index")?;
+        let out_idx = i32_to_u32(out_idx_raw, "output_index")?;
         keys.push(WalletOutpointKey::new(TransparentOutPoint::new(
             txid, out_idx,
         )));
@@ -1295,7 +1310,7 @@ async fn read_undo_displaced_outputs(
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let block_slice = block_hash.as_slice();
-    let undo_height_i64 = u32_to_i64(undo_height.value());
+    let undo_height_i32 = u32_to_i32(undo_height.value(), "undo_height")?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -1304,7 +1319,7 @@ async fn read_undo_displaced_outputs(
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
     params.push((&block_slice, Type::BYTEA));
-    params.push((&undo_height_i64, Type::INT8));
+    params.push((&undo_height_i32, Type::INT4));
 
     let rows = ctx
         .query_typed("reading undo displaced outputs", &sql, &params)
@@ -1337,12 +1352,12 @@ fn decode_displaced_output_row(
     let Some(txid_bytes): Option<&[u8]> = row.get("creating_txid") else {
         return Ok(None);
     };
-    let out_idx_raw: i64 = row
-        .get::<_, Option<i64>>("output_index")
+    let out_idx_raw: i32 = row
+        .get::<_, Option<i32>>("output_index")
         .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing output_index"))?;
     let outpoint_key = WalletOutpointKey::new(TransparentOutPoint::new(
         TransactionId::from_bytes(slice_to_32(txid_bytes, "creating_txid")?),
-        i64_to_u32(out_idx_raw, "output_index")?,
+        i32_to_u32(out_idx_raw, "output_index")?,
     ));
     if same_block_set.contains(&outpoint_key) {
         return Ok(None);
@@ -1372,11 +1387,11 @@ fn decode_displaced_output_row(
         txid_bytes,
         output_index_raw: out_idx_raw,
         encoded_lock,
-        creating_height_raw: row.get::<_, Option<i64>>(h_col).ok_or_else(|| {
+        creating_height_raw: row.get::<_, Option<i32>>(h_col).ok_or_else(|| {
             PostgresStoreError::wallet_corrupt("missing displaced creating_height")
         })?,
         creating_tx_index_raw: row
-            .get::<_, Option<i64>>(tx_col)
+            .get::<_, Option<i32>>(tx_col)
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing displaced tx_index"))?,
         value_zat_raw: row
             .get::<_, Option<i64>>(val_col)
@@ -1431,15 +1446,15 @@ async fn read_undo_addr_tx_keys(
         let Some(lock_bytes): Option<&[u8]> = row.get("lock_hash") else {
             continue;
         };
-        let height_raw: i64 = row
-            .get::<_, Option<i64>>("block_height")
+        let height_raw: i32 = row
+            .get::<_, Option<i32>>("block_height")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing block_height"))?;
-        let tx_idx_raw: i64 = row
-            .get::<_, Option<i64>>("tx_index_in_block")
+        let tx_idx_raw: i32 = row
+            .get::<_, Option<i32>>("tx_index_in_block")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing tx_index_in_block"))?;
         let lock_hash = TransparentLockHash::from_bytes(slice_to_32(lock_bytes, "lock_hash")?);
-        let height = BlockHeight::new(i64_to_u32(height_raw, "block_height")?);
-        let tx_idx = i64_to_u32(tx_idx_raw, "tx_index_in_block")?;
+        let height = BlockHeight::new(i32_to_u32(height_raw, "block_height")?);
+        let tx_idx = i32_to_u32(tx_idx_raw, "tx_index_in_block")?;
         keys.push(WalletAddressTransactionKey::new(lock_hash, height, tx_idx));
     }
     keys.sort_unstable();
@@ -1504,7 +1519,7 @@ fn reorg_undo_displaced_cte_sql(schema: &str) -> String {
                      SELECT 1
                      FROM generate_series(0, octet_length(fb.same_block_created_outpoints) / 36 - 1) AS gs(i)
                      WHERE substr(fb.same_block_created_outpoints, gs.i * 36 + 1, 32) = lso.creating_txid
-                       AND substr(fb.same_block_created_outpoints, gs.i * 36 + 33, 4) = substr(int8send(lso.output_index), 5, 4)
+                       AND substr(fb.same_block_created_outpoints, gs.i * 36 + 33, 4) = int4send(lso.output_index)
                  )
              )
          ),
@@ -1798,10 +1813,10 @@ pub(crate) async fn read_unspent_outputs_in_txn(
         .map(|k| k.outpoint().transaction_id.as_bytes())
         .collect();
     let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
-    let idxs: Vec<i64> = unique
+    let idxs: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.outpoint().output_index))
-        .collect();
+        .map(|k| u32_to_i32(k.outpoint().output_index, "output_index"))
+        .collect::<Result<_, _>>()?;
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -1811,7 +1826,7 @@ pub(crate) async fn read_unspent_outputs_in_txn(
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
     params.push((&txid_slices, Type::BYTEA_ARRAY));
-    params.push((&idxs, Type::INT8_ARRAY));
+    params.push((&idxs, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("reading wallet unspent outputs", &sql, &params)
@@ -1850,7 +1865,7 @@ fn batched_unspent_outputs_sql(
              lco.encoded_lock AS l_lock, lco.creating_height AS l_height,
              lco.creating_tx_index AS l_tx_index, lco.value_zat AS l_value
          FROM fork_valid AS fv
-         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int8[]) WITH ORDINALITY
+         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int4[]) WITH ORDINALITY
              AS req(creating_txid, output_index, ord) ON fv.is_valid
          LEFT JOIN {schema}.settled_unspent_output AS suo
              ON fv.is_valid AND suo.creating_txid = req.creating_txid AND suo.output_index = req.output_index
@@ -1865,7 +1880,7 @@ fn batched_unspent_outputs_sql(
 fn decode_batched_unspent_row(
     row: &Row,
     txid: &[u8; 32],
-    output_index: i64,
+    output_index: i32,
 ) -> Result<Option<StoredWalletUnspentOutput>, PostgresStoreError> {
     let is_spent: bool = row.get("is_spent");
     if is_spent {
@@ -1882,10 +1897,10 @@ fn decode_batched_unspent_row(
             output_index_raw: output_index,
             encoded_lock: lock,
             creating_height_raw: row
-                .get::<_, Option<i64>>("s_height")
+                .get::<_, Option<i32>>("s_height")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_height"))?,
             creating_tx_index_raw: row
-                .get::<_, Option<i64>>("s_tx_index")
+                .get::<_, Option<i32>>("s_tx_index")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_tx_index"))?,
             value_zat_raw: row
                 .get::<_, Option<i64>>("s_value")
@@ -1896,10 +1911,10 @@ fn decode_batched_unspent_row(
             output_index_raw: output_index,
             encoded_lock: lock,
             creating_height_raw: row
-                .get::<_, Option<i64>>("l_height")
+                .get::<_, Option<i32>>("l_height")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_height"))?,
             creating_tx_index_raw: row
-                .get::<_, Option<i64>>("l_tx_index")
+                .get::<_, Option<i32>>("l_tx_index")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_tx_index"))?,
             value_zat_raw: row
                 .get::<_, Option<i64>>("l_value")
@@ -1924,16 +1939,16 @@ pub(crate) async fn read_unspent_outputs_by_address_in_txn(
         .map(|k| k.outpoint().transaction_id.as_bytes())
         .collect();
     let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
-    let idxs: Vec<i64> = unique
+    let idxs: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.outpoint().output_index))
-        .collect();
+        .map(|k| u32_to_i32(k.outpoint().output_index, "output_index"))
+        .collect::<Result<_, _>>()?;
     let locks: Vec<[u8; 32]> = unique.iter().map(|k| k.lock_hash().as_bytes()).collect();
     let lock_slices: Vec<&[u8]> = locks.iter().map(<[u8; 32]>::as_slice).collect();
-    let heights: Vec<i64> = unique
+    let heights: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.creation_height().value()))
-        .collect();
+        .map(|k| u32_to_i32(k.creation_height().value(), "creating_height"))
+        .collect::<Result<_, _>>()?;
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -1943,9 +1958,9 @@ pub(crate) async fn read_unspent_outputs_by_address_in_txn(
     let mut params = Vec::with_capacity(9);
     prefix.push_to(&mut params);
     params.push((&txid_slices, Type::BYTEA_ARRAY));
-    params.push((&idxs, Type::INT8_ARRAY));
+    params.push((&idxs, Type::INT4_ARRAY));
     params.push((&lock_slices, Type::BYTEA_ARRAY));
-    params.push((&heights, Type::INT8_ARRAY));
+    params.push((&heights, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed(
@@ -2022,7 +2037,7 @@ fn batched_unspent_by_address_sql(
              ) AS has_live
          FROM fork_valid AS fv
          LEFT JOIN unnest(
-             ${p_txids}::bytea[], ${p_idxs}::int8[], ${p_locks}::bytea[], ${p_heights}::int8[]
+             ${p_txids}::bytea[], ${p_idxs}::int4[], ${p_locks}::bytea[], ${p_heights}::int4[]
          ) WITH ORDINALITY AS req(creating_txid, output_index, lock_hash, creating_height, ord)
              ON fv.is_valid
          ORDER BY req.ord ASC NULLS LAST",
@@ -2045,28 +2060,37 @@ pub(crate) async fn read_spent_outputs_in_txn(
         .map(|k| k.outpoint().transaction_id.as_bytes())
         .collect();
     let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
-    let idxs: Vec<i64> = unique
+    let idxs: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.outpoint().output_index))
-        .collect();
+        .map(|k| u32_to_i32(k.outpoint().output_index, "output_index"))
+        .collect::<Result<_, _>>()?;
+    let buckets: Vec<i32> = unique
+        .iter()
+        .map(|k| output_bucket_i32(k.outpoint().output_index))
+        .collect::<Result<_, _>>()?;
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
         fork,
     };
-    let mut params = Vec::with_capacity(7);
+    let mut params = Vec::with_capacity(8);
     prefix.push_to(&mut params);
     params.push((&txid_slices, Type::BYTEA_ARRAY));
-    params.push((&idxs, Type::INT8_ARRAY));
+    params.push((&idxs, Type::INT4_ARRAY));
+    params.push((&buckets, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("reading wallet spent outputs", &sql, &params)
         .await?;
     let _ = validate_ordinality_batch(ctx, &rows, unique.len(), "reading wallet spent outputs")?;
     let mut decoded = Vec::with_capacity(unique.len());
-    for row in &rows {
-        decoded.push(decode_batched_spent_row(row)?);
+    for ((key, &bucket), row) in unique.iter().zip(&buckets).zip(&rows) {
+        decoded.push(decode_batched_spent_row(
+            row,
+            bucket,
+            key.outpoint().output_index,
+        )?);
     }
     expand_ordered(&decoded, &order, "reading wallet spent outputs")
 }
@@ -2078,23 +2102,22 @@ fn batched_spent_outputs_sql(
 ) -> String {
     let p_txids = fork.next_param();
     let p_idxs = p_txids + 1;
+    let p_buckets = p_txids + 2;
     let spent_pred = fork.live_block_hash_pred("lso");
     format!(
         "{} SELECT
              fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
              fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
              req.ord,
-             sso.spending_txid AS s_txid, sso.spending_height AS s_height,
-             sso.spending_tx_index AS s_tx_index, sso.input_index AS s_input_index,
-             sso.input_kind AS s_input_kind,
+             sts.entry_count AS s_entry_count, sts.spends AS s_spends,
              lso.spending_txid AS l_txid, lso.spending_height AS l_height,
              lso.spending_tx_index AS l_tx_index, lso.input_index AS l_input_index,
              lso.input_kind AS l_input_kind
          FROM fork_valid AS fv
-         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int8[]) WITH ORDINALITY
-             AS req(creating_txid, output_index, ord) ON fv.is_valid
-         LEFT JOIN {schema}.settled_spent_output AS sso
-             ON fv.is_valid AND sso.creating_txid = req.creating_txid AND sso.output_index = req.output_index
+         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int4[], ${p_buckets}::int4[]) WITH ORDINALITY
+             AS req(creating_txid, output_index, output_bucket, ord) ON fv.is_valid
+         LEFT JOIN {schema}.settled_tx_spends AS sts
+             ON fv.is_valid AND sts.creating_txid = req.creating_txid AND sts.output_bucket = req.output_bucket
          LEFT JOIN {schema}.live_spent_output AS lso
              ON fv.is_valid AND {spent_pred}
             AND lso.creating_txid = req.creating_txid AND lso.output_index = req.output_index
@@ -2105,31 +2128,36 @@ fn batched_spent_outputs_sql(
 
 fn decode_batched_spent_row(
     row: &Row,
+    output_bucket: i32,
+    output_index: u32,
 ) -> Result<Option<StoredWalletSpentOutput>, PostgresStoreError> {
-    let settled_txid: Option<&[u8]> = row.get("s_txid");
+    let settled_spent = match (
+        row.get::<_, Option<&[u8]>>("s_spends"),
+        row.get::<_, Option<i16>>("s_entry_count"),
+    ) {
+        (Some(spends), Some(count)) => {
+            find_spend_in_bucket(spends, count, output_bucket, output_index)?
+        }
+        (None, None) => None,
+        _ => {
+            return Err(PostgresStoreError::wallet_corrupt(
+                "partial settled_tx_spends row columns",
+            ));
+        }
+    };
     let live_txid: Option<&[u8]> = row.get("l_txid");
-    match (settled_txid, live_txid) {
+    match (settled_spent, live_txid) {
         (Some(_), Some(_)) => Err(PostgresStoreError::wallet_corrupt(
-            "outpoint exists in both settled_spent_output and pinned live_spent_output",
+            "outpoint exists in both settled_tx_spends and pinned live_spent_output",
         )),
-        (Some(txid_bytes), None) => Ok(Some(decode_physical_spent_row(
-            txid_bytes,
-            row.get::<_, Option<i64>>("s_height")
-                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_height"))?,
-            row.get::<_, Option<i64>>("s_tx_index")
-                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_tx_index"))?,
-            row.get::<_, Option<i64>>("s_input_index")
-                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_input_index"))?,
-            row.get::<_, Option<i16>>("s_input_kind")
-                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_input_kind"))?,
-        )?)),
+        (Some(spent), None) => Ok(Some(spent)),
         (None, Some(txid_bytes)) => Ok(Some(decode_physical_spent_row(
             txid_bytes,
-            row.get::<_, Option<i64>>("l_height")
+            row.get::<_, Option<i32>>("l_height")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_height"))?,
-            row.get::<_, Option<i64>>("l_tx_index")
+            row.get::<_, Option<i32>>("l_tx_index")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_tx_index"))?,
-            row.get::<_, Option<i64>>("l_input_index")
+            row.get::<_, Option<i32>>("l_input_index")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_input_index"))?,
             row.get::<_, Option<i16>>("l_input_kind")
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_input_kind"))?,
@@ -2150,14 +2178,14 @@ pub(crate) async fn read_address_transactions_in_txn(
     let sql = batched_address_transactions_sql(ctx.schema, fork, ctx.expected_build_state);
     let locks: Vec<[u8; 32]> = unique.iter().map(|k| k.lock_hash().as_bytes()).collect();
     let lock_slices: Vec<&[u8]> = locks.iter().map(<[u8; 32]>::as_slice).collect();
-    let heights: Vec<i64> = unique
+    let heights: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.block_height().value()))
-        .collect();
-    let tx_idxs: Vec<i64> = unique
+        .map(|k| u32_to_i32(k.block_height().value(), "block_height"))
+        .collect::<Result<_, _>>()?;
+    let tx_idxs: Vec<i32> = unique
         .iter()
-        .map(|k| u32_to_i64(k.tx_index_in_block()))
-        .collect();
+        .map(|k| u32_to_i32(k.tx_index_in_block(), "tx_index_in_block"))
+        .collect::<Result<_, _>>()?;
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -2167,8 +2195,8 @@ pub(crate) async fn read_address_transactions_in_txn(
     let mut params = Vec::with_capacity(8);
     prefix.push_to(&mut params);
     params.push((&lock_slices, Type::BYTEA_ARRAY));
-    params.push((&heights, Type::INT8_ARRAY));
-    params.push((&tx_idxs, Type::INT8_ARRAY));
+    params.push((&heights, Type::INT4_ARRAY));
+    params.push((&tx_idxs, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("reading wallet address transactions", &sql, &params)
@@ -2208,7 +2236,7 @@ fn batched_address_transactions_sql(
              satc.entries, satc.entry_count,
              lat.transaction_id
          FROM fork_valid AS fv
-         LEFT JOIN unnest(${p_locks}::bytea[], ${p_heights}::int8[], ${p_tx_idxs}::int8[])
+         LEFT JOIN unnest(${p_locks}::bytea[], ${p_heights}::int4[], ${p_tx_idxs}::int4[])
              WITH ORDINALITY AS req(lock_hash, block_height, tx_index_in_block, ord)
              ON fv.is_valid
          LEFT JOIN LATERAL (
@@ -2346,7 +2374,10 @@ pub(crate) async fn read_block_hashes_in_txn(
     }
     let (unique, order) = deduplicate_preserving_order(heights);
     let sql = batched_block_hashes_sql(ctx.schema, fork, ctx.expected_build_state);
-    let query_heights: Vec<i64> = unique.iter().map(|h| u32_to_i64(h.value())).collect();
+    let query_heights: Vec<i32> = unique
+        .iter()
+        .map(|h| u32_to_i32(h.value(), "height"))
+        .collect::<Result<_, _>>()?;
     let cand_hashes: Vec<Option<&[u8]>> = match fork {
         ForkQuery::Recursive => Vec::new(),
         ForkQuery::Cached(cached) => unique.iter().map(|&h| cached.hash_at(h)).collect(),
@@ -2359,7 +2390,7 @@ pub(crate) async fn read_block_hashes_in_txn(
     };
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
-    params.push((&query_heights, Type::INT8_ARRAY));
+    params.push((&query_heights, Type::INT4_ARRAY));
     if matches!(fork, ForkQuery::Cached(_)) {
         params.push((&cand_hashes, Type::BYTEA_ARRAY));
     }
@@ -2402,7 +2433,7 @@ fn batched_block_hashes_sql(
     let (unnest_clause, live_join) = match fork {
         ForkQuery::Recursive => (
             format!(
-                "LEFT JOIN unnest(${p_heights}::int8[]) WITH ORDINALITY AS req(height, ord) ON fv.is_valid"
+                "LEFT JOIN unnest(${p_heights}::int4[]) WITH ORDINALITY AS req(height, ord) ON fv.is_valid"
             ),
             "LEFT JOIN pinned_fork AS pf
                  ON fv.is_valid AND req.height > fv.settled_tip_height AND pf.height = req.height"
@@ -2410,7 +2441,7 @@ fn batched_block_hashes_sql(
         ),
         ForkQuery::Cached(_) => (
             format!(
-                "LEFT JOIN unnest(${p_heights}::int8[], ${p_cand}::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord) ON fv.is_valid"
+                "LEFT JOIN unnest(${p_heights}::int4[], ${p_cand}::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord) ON fv.is_valid"
             ),
             format!(
                 "LEFT JOIN {schema}.live_block AS pf
@@ -2523,7 +2554,7 @@ async fn read_undo_block_headers_batch(
              lb.source_sequence_digest_before, lb.source_sequence_digest_after,
              lb.same_block_created_outpoints
          FROM fork_valid AS fv
-         LEFT JOIN unnest($6::int8[], $7::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord)
+         LEFT JOIN unnest($6::int4[], $7::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord)
              ON fv.is_valid
          LEFT JOIN {schema}.live_block AS lb
              ON fv.is_valid
@@ -2536,7 +2567,10 @@ async fn read_undo_block_headers_batch(
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
-    let query_heights: Vec<i64> = heights.iter().map(|h| u32_to_i64(h.value())).collect();
+    let query_heights: Vec<i32> = heights
+        .iter()
+        .map(|h| u32_to_i32(h.value(), "live_block.height"))
+        .collect::<Result<_, _>>()?;
     let cand_hashes: Vec<Option<&[u8]>> = heights.iter().map(|&h| fork.hash_at(h)).collect();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -2545,7 +2579,7 @@ async fn read_undo_block_headers_batch(
     };
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
-    params.push((&query_heights, Type::INT8_ARRAY));
+    params.push((&query_heights, Type::INT4_ARRAY));
     params.push((&cand_hashes, Type::BYTEA_ARRAY));
 
     let rows = ctx
@@ -2647,11 +2681,11 @@ async fn read_undo_created_outpoints_batch(
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing lco.block_hash"))?,
             "lco.block_hash",
         )?;
-        let out_idx_raw: i64 = row
-            .get::<_, Option<i64>>("output_index")
+        let out_idx_raw: i32 = row
+            .get::<_, Option<i32>>("output_index")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing output_index"))?;
         let txid = TransactionId::from_bytes(slice_to_32(txid_bytes, "creating_txid")?);
-        let out_idx = i64_to_u32(out_idx_raw, "output_index")?;
+        let out_idx = i32_to_u32(out_idx_raw, "output_index")?;
         grouped
             .entry(bhash)
             .or_default()
@@ -2680,7 +2714,7 @@ async fn read_undo_displaced_outputs_batch(
              lco.encoded_lock AS l_lock, lco.creating_height AS l_height,
              lco.creating_tx_index AS l_tx_index, lco.value_zat AS l_value
          FROM fork_valid AS fv
-         LEFT JOIN unnest($6::bytea[], $7::int8[]) AS req(block_hash, undo_height)
+         LEFT JOIN unnest($6::bytea[], $7::int4[]) AS req(block_hash, undo_height)
              ON fv.is_valid
          LEFT JOIN {schema}.live_spent_output AS lso
              ON fv.is_valid AND lso.block_hash = req.block_hash
@@ -2698,7 +2732,10 @@ async fn read_undo_displaced_outputs_batch(
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let block_slices: Vec<&[u8]> = block_hashes.iter().map(<[u8; 32]>::as_slice).collect();
-    let height_vals: Vec<i64> = undo_heights.iter().map(|h| u32_to_i64(h.value())).collect();
+    let height_vals: Vec<i32> = undo_heights
+        .iter()
+        .map(|h| u32_to_i32(h.value(), "undo_height"))
+        .collect::<Result<_, _>>()?;
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
         pinned_hash: &pinned_hash,
@@ -2707,7 +2744,7 @@ async fn read_undo_displaced_outputs_batch(
     let mut params = Vec::with_capacity(7);
     prefix.push_to(&mut params);
     params.push((&block_slices, Type::BYTEA_ARRAY));
-    params.push((&height_vals, Type::INT8_ARRAY));
+    params.push((&height_vals, Type::INT4_ARRAY));
 
     let rows = ctx
         .query_typed("reading batch undo displaced outputs", &sql, &params)
@@ -2780,15 +2817,15 @@ async fn read_undo_addr_tx_keys_batch(
                 .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing lat.block_hash"))?,
             "lat.block_hash",
         )?;
-        let height_raw: i64 = row
-            .get::<_, Option<i64>>("block_height")
+        let height_raw: i32 = row
+            .get::<_, Option<i32>>("block_height")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing block_height"))?;
-        let tx_idx_raw: i64 = row
-            .get::<_, Option<i64>>("tx_index_in_block")
+        let tx_idx_raw: i32 = row
+            .get::<_, Option<i32>>("tx_index_in_block")
             .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing tx_index_in_block"))?;
         let lock_hash = TransparentLockHash::from_bytes(slice_to_32(lock_bytes, "lock_hash")?);
-        let height = BlockHeight::new(i64_to_u32(height_raw, "block_height")?);
-        let tx_idx = i64_to_u32(tx_idx_raw, "tx_index_in_block")?;
+        let height = BlockHeight::new(i32_to_u32(height_raw, "block_height")?);
+        let tx_idx = i32_to_u32(tx_idx_raw, "tx_index_in_block")?;
         grouped
             .entry(bhash)
             .or_default()

@@ -36,8 +36,9 @@
 //!   `transparent_unspent_output_count` (in PostgreSQL, backed by the address
 //!   indexes on `settled_unspent_output` and `live_created_output` rather than
 //!   a separate duplicated table).
-//! - `transparent_spent_output_count`: `settled_spent_output` row count plus
-//!   active `live_spent_output` row count.
+//! - `transparent_spent_output_count`: `COALESCE(SUM(entry_count), 0)` across
+//!   `settled_tx_spends` (logical packed spend entries, not physical bucket
+//!   rows) plus active `live_spent_output` row count.
 //! - `transparent_address_transaction_count`: `COALESCE(SUM(entry_count), 0)`
 //!   across `settled_address_tx_chunk` (logical packed entries, not physical
 //!   chunk rows) plus active `live_address_transaction` row count.
@@ -112,6 +113,17 @@ pub const WALLET_ADDRESS_TX_CHUNK_ENTRIES: usize = 128;
 /// `settled_address_tx_chunk`: `[height: u32 BE][tx_index: u32 BE][txid: 32]`.
 pub const WALLET_PACKED_ENTRY_BYTES: usize = 40;
 
+/// Number of output indices grouped into one `settled_tx_spends` bucket
+/// (`output_bucket = output_index / 32`).
+pub const WALLET_SPEND_BUCKET_OUTPUTS: u32 = 32;
+
+/// Byte width of one packed spend entry in `settled_tx_spends`:
+/// `[output_index: u32 BE][spending_txid: 32][spending_height: u32 BE][spending_tx_index: u32 BE][input_index: u32 BE][input_kind: u8]`.
+pub const WALLET_PACKED_SPEND_ENTRY_BYTES: usize = 49;
+
+/// Maximum inclusive value for consensus-bounded `INT4` height and index columns.
+pub const WALLET_INT4_MAX_BOUND: u32 = i32::MAX as u32;
+
 pub(crate) const WALLET_STORE_IDENTITY_STR: &str = "wallet";
 pub(crate) const WALLET_VALUE_ENCODING_VERSION: u16 = WALLET_PROJECTION_VALUE_ENCODING_VERSION;
 pub(crate) const WALLET_ACCUMULATOR_VERSION: u16 = WALLET_PROJECTION_ACCUMULATOR_VERSION;
@@ -177,7 +189,7 @@ pub const WALLET_REQUIRED_TABLES: &[&str] = &[
     "wallet_control",
     "wallet_writer_fence",
     "settled_unspent_output",
-    "settled_spent_output",
+    "settled_tx_spends",
     "settled_address_tx_chunk",
     "settled_address_balance",
     "settled_block_hash",
@@ -675,29 +687,50 @@ pub fn admit_live_block_sql(wallet_schema: &str) -> Result<String, PostgresStore
     ))
 }
 
-/// Renders the SQL query that reads settled unspent and spent status for a batch
-/// of outpoints using `LEFT JOIN` against `settled_block_hash`.
+/// Renders the SQL query that reads settled unspent and bucketed spent status
+/// for a batch of outpoints using `LEFT JOIN` against `settled_block_hash` and
+/// `settled_tx_spends`.
 ///
-/// Callers in Rust MUST fail with a storage-integrity error whenever an output
-/// or spend row is present with a `NULL` `block_hash`, rather than mapping a
+/// Callers in Rust MUST fail with a storage-integrity error whenever an unspent
+/// output row is present with a `NULL` `block_hash`, and MUST resolve settled
+/// spend block hashes separately via `settled_block_hash` rather than mapping a
 /// missing `settled_block_hash` row to `NotFound`.
 pub fn settled_outpoint_spend_status_sql(
     wallet_schema: &str,
 ) -> Result<String, PostgresStoreError> {
     let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
+    let bucket_size = WALLET_SPEND_BUCKET_OUTPUTS;
     Ok(format!(
         "SELECT req.creating_txid, req.output_index, \
                 u.creating_height, u.creating_tx_index, u.value_zat, u.encoded_lock, ubh.block_hash, \
-                s.spending_txid, s.spending_height, s.spending_tx_index, s.input_index, s.input_kind, sbh.block_hash \
-         FROM unnest($1::bytea[], $2::int8[]) AS req(creating_txid, output_index) \
+                sts.entry_count, sts.spends \
+         FROM unnest($1::bytea[], $2::int4[]) AS req(creating_txid, output_index) \
          LEFT JOIN {wallet}.settled_unspent_output AS u \
              ON u.creating_txid = req.creating_txid AND u.output_index = req.output_index \
          LEFT JOIN {wallet}.settled_block_hash AS ubh \
              ON ubh.height = u.creating_height \
-         LEFT JOIN {wallet}.settled_spent_output AS s \
-             ON s.creating_txid = req.creating_txid AND s.output_index = req.output_index \
-         LEFT JOIN {wallet}.settled_block_hash AS sbh \
-             ON sbh.height = s.spending_height;"
+         LEFT JOIN {wallet}.settled_tx_spends AS sts \
+             ON sts.creating_txid = req.creating_txid AND sts.output_bucket = req.output_index / {bucket_size};"
+    ))
+}
+
+/// Renders the SQL query that computes the logical
+/// `transparent_spent_output_count` across packed `settled_tx_spends` buckets
+/// and active `live_spent_output` rows.
+pub fn logical_transparent_spent_output_count_sql(
+    wallet_schema: &str,
+) -> Result<String, PostgresStoreError> {
+    let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
+    Ok(format!(
+        "SELECT ( \
+             COALESCE((SELECT SUM(entry_count)::INT8 FROM {wallet}.settled_tx_spends), 0)::INT8 \
+             + ( \
+                 SELECT COUNT(*)::INT8 \
+                 FROM {wallet}.live_spent_output AS lso \
+                 JOIN {wallet}.live_block AS lb ON lb.block_hash = lso.block_hash \
+                 WHERE lb.displaced = FALSE \
+             ) \
+         )::INT8 AS transparent_spent_output_count;"
     ))
 }
 
@@ -718,7 +751,7 @@ pub fn settled_unspent_outputs_by_address_sql(
              ON sbh.height = u.creating_height \
          WHERE u.lock_hash = $1 \
            AND u.creating_height >= $2 \
-           AND ($3::int8 IS NULL OR (u.creating_height, u.creating_txid, u.output_index) > ($3, $4, $5)) \
+           AND ($3::int4 IS NULL OR (u.creating_height, u.creating_txid, u.output_index) > ($3, $4, $5)) \
          ORDER BY u.creating_height ASC, u.creating_txid ASC, u.output_index ASC \
          LIMIT $6;"
     ))
@@ -910,15 +943,18 @@ fn render_settled_tables_ddl(wallet: &str) -> String {
     let lock_check = encoded_lock_check_sql("encoded_lock");
     let chunk_entries = WALLET_ADDRESS_TX_CHUNK_ENTRIES;
     let entry_bytes = WALLET_PACKED_ENTRY_BYTES;
+    let spend_bucket_outputs = WALLET_SPEND_BUCKET_OUTPUTS;
+    let spend_entry_bytes = WALLET_PACKED_SPEND_ENTRY_BYTES;
+    let int4_max = WALLET_INT4_MAX_BOUND;
 
     format!(
         "CREATE TABLE {wallet}.settled_unspent_output (
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
-    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
+    output_index INT4 NOT NULL CHECK (output_index BETWEEN 0 AND {int4_max}),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
     encoded_lock BYTEA NOT NULL {lock_check},
-    creating_height INT8 NOT NULL CHECK (creating_height BETWEEN 0 AND 4294967295),
-    creating_tx_index INT8 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND 4294967295),
+    creating_height INT4 NOT NULL CHECK (creating_height BETWEEN 0 AND {int4_max}),
+    creating_tx_index INT4 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND {int4_max}),
     value_zat INT8 NOT NULL CHECK (value_zat >= 0),
     PRIMARY KEY (creating_txid, output_index)
 );
@@ -926,40 +962,37 @@ fn render_settled_tables_ddl(wallet: &str) -> String {
 CREATE INDEX idx_settled_unspent_output_address
     ON {wallet}.settled_unspent_output (lock_hash, creating_height, creating_txid, output_index);
 
-CREATE TABLE {wallet}.settled_spent_output (
+CREATE TABLE {wallet}.settled_tx_spends (
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
-    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
-    spending_txid BYTEA NOT NULL CHECK (octet_length(spending_txid) = 32),
-    spending_height INT8 NOT NULL CHECK (spending_height BETWEEN 0 AND 4294967295),
-    spending_tx_index INT8 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND 4294967295),
-    input_index INT8 NOT NULL CHECK (input_index BETWEEN 0 AND 4294967295),
-    input_kind SMALLINT NOT NULL CHECK (input_kind IN ({INPUT_KIND_SCRIPT}, {INPUT_KIND_POST_QUANTUM})),
-    PRIMARY KEY (creating_txid, output_index)
-);
+    output_bucket INT4 NOT NULL CHECK (output_bucket >= 0),
+    entry_count SMALLINT NOT NULL CHECK (entry_count BETWEEN 1 AND {spend_bucket_outputs}),
+    spends BYTEA NOT NULL CHECK (octet_length(spends) = {spend_entry_bytes} * entry_count),
+    PRIMARY KEY (creating_txid, output_bucket) WITH (fillfactor = 85)
+) WITH (fillfactor = 85);
 
 CREATE TABLE {wallet}.settled_address_tx_chunk (
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
-    first_height INT8 NOT NULL CHECK (first_height BETWEEN 0 AND 4294967295),
-    first_tx_index INT8 NOT NULL CHECK (first_tx_index BETWEEN 0 AND 4294967295),
-    last_height INT8 NOT NULL CHECK (last_height BETWEEN 0 AND 4294967295),
-    last_tx_index INT8 NOT NULL CHECK (last_tx_index BETWEEN 0 AND 4294967295),
+    first_height INT4 NOT NULL CHECK (first_height BETWEEN 0 AND {int4_max}),
+    first_tx_index INT4 NOT NULL CHECK (first_tx_index BETWEEN 0 AND {int4_max}),
+    last_height INT4 NOT NULL CHECK (last_height BETWEEN 0 AND {int4_max}),
+    last_tx_index INT4 NOT NULL CHECK (last_tx_index BETWEEN 0 AND {int4_max}),
     entry_count SMALLINT NOT NULL CHECK (entry_count BETWEEN 1 AND {chunk_entries}),
     entries BYTEA NOT NULL,
     PRIMARY KEY (lock_hash, first_height, first_tx_index),
     CHECK (octet_length(entries) = {entry_bytes} * entry_count),
     CHECK (last_height > first_height OR (last_height = first_height AND last_tx_index >= first_tx_index)),
     CHECK (entry_count > 1 OR (last_height = first_height AND last_tx_index = first_tx_index))
-);
+) WITH (fillfactor = 85);
 
 ALTER TABLE {wallet}.settled_address_tx_chunk ALTER COLUMN entries SET STORAGE EXTERNAL;
 
 CREATE TABLE {wallet}.settled_address_balance (
     lock_hash BYTEA PRIMARY KEY CHECK (octet_length(lock_hash) = 32),
     balance_zat INT8 NOT NULL CHECK (balance_zat > 0)
-);
+) WITH (fillfactor = 85);
 
 CREATE TABLE {wallet}.settled_block_hash (
-    height INT8 PRIMARY KEY CHECK (height BETWEEN 0 AND 4294967295),
+    height INT4 PRIMARY KEY CHECK (height BETWEEN 0 AND {int4_max}),
     block_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(block_hash) = 32)
 );{rehearsal}",
         rehearsal = render_rehearsal_table_ddl(wallet),
@@ -992,10 +1025,11 @@ fn render_live_window_ddl(wallet: &str) -> String {
 
 fn render_live_block_and_output_deltas_ddl(wallet: &str) -> String {
     let lock_check = encoded_lock_check_sql("encoded_lock");
+    let int4_max = WALLET_INT4_MAX_BOUND;
     format!(
         "CREATE TABLE {wallet}.live_block (
     block_hash BYTEA PRIMARY KEY CHECK (octet_length(block_hash) = 32),
-    height INT8 NOT NULL CHECK (height BETWEEN 0 AND 4294967295),
+    height INT4 NOT NULL CHECK (height BETWEEN 0 AND {int4_max}),
     parent_hash BYTEA NOT NULL CHECK (octet_length(parent_hash) = 32),
     displaced BOOLEAN NOT NULL DEFAULT FALSE,
     displaced_at TIMESTAMPTZ NULL,
@@ -1019,11 +1053,11 @@ CREATE INDEX idx_live_block_displaced_at
 CREATE TABLE {wallet}.live_created_output (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
-    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
+    output_index INT4 NOT NULL CHECK (output_index BETWEEN 0 AND {int4_max}),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
     encoded_lock BYTEA NOT NULL {lock_check},
-    creating_height INT8 NOT NULL CHECK (creating_height BETWEEN 0 AND 4294967295),
-    creating_tx_index INT8 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND 4294967295),
+    creating_height INT4 NOT NULL CHECK (creating_height BETWEEN 0 AND {int4_max}),
+    creating_tx_index INT4 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND {int4_max}),
     value_zat INT8 NOT NULL CHECK (value_zat >= 0),
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
@@ -1037,11 +1071,11 @@ CREATE INDEX idx_live_created_output_outpoint
 CREATE TABLE {wallet}.live_spent_output (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),
-    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),
+    output_index INT4 NOT NULL CHECK (output_index BETWEEN 0 AND {int4_max}),
     spending_txid BYTEA NOT NULL CHECK (octet_length(spending_txid) = 32),
-    spending_height INT8 NOT NULL CHECK (spending_height BETWEEN 0 AND 4294967295),
-    spending_tx_index INT8 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND 4294967295),
-    input_index INT8 NOT NULL CHECK (input_index BETWEEN 0 AND 4294967295),
+    spending_height INT4 NOT NULL CHECK (spending_height BETWEEN 0 AND {int4_max}),
+    spending_tx_index INT4 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND {int4_max}),
+    input_index INT4 NOT NULL CHECK (input_index BETWEEN 0 AND {int4_max}),
     input_kind SMALLINT NOT NULL CHECK (input_kind IN ({INPUT_KIND_SCRIPT}, {INPUT_KIND_POST_QUANTUM})),
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
@@ -1052,12 +1086,13 @@ CREATE INDEX idx_live_spent_output_outpoint
 }
 
 fn render_live_address_deltas_ddl(wallet: &str) -> String {
+    let int4_max = WALLET_INT4_MAX_BOUND;
     format!(
         "CREATE TABLE {wallet}.live_address_transaction (
     block_hash BYTEA NOT NULL REFERENCES {wallet}.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),
     lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),
-    block_height INT8 NOT NULL CHECK (block_height BETWEEN 0 AND 4294967295),
-    tx_index_in_block INT8 NOT NULL CHECK (tx_index_in_block BETWEEN 0 AND 4294967295),
+    block_height INT4 NOT NULL CHECK (block_height BETWEEN 0 AND {int4_max}),
+    tx_index_in_block INT4 NOT NULL CHECK (tx_index_in_block BETWEEN 0 AND {int4_max}),
     transaction_id BYTEA NOT NULL CHECK (octet_length(transaction_id) = 32),
     PRIMARY KEY (block_hash, lock_hash, block_height, tx_index_in_block)
 );
@@ -1840,12 +1875,17 @@ mod tests {
     fn reader_queries_use_left_join_on_settled_block_hash_and_prune_uses_fence()
     -> Result<(), PostgresStoreError> {
         let spend_sql = settled_outpoint_spend_status_sql("w_s")?;
+        let count_sql = logical_transparent_spent_output_count_sql("w_s")?;
         let addr_sql = settled_unspent_outputs_by_address_sql("w_s")?;
         let prune_sql = prune_displaced_live_blocks_sql("w_s")?;
 
         assert!(spend_sql.contains("LEFT JOIN w_s.settled_block_hash AS ubh"));
-        assert!(spend_sql.contains("LEFT JOIN w_s.settled_block_hash AS sbh"));
+        assert!(spend_sql.contains("LEFT JOIN w_s.settled_tx_spends AS sts"));
+        assert!(!spend_sql.contains("settled_spent_output"));
         assert!(!spend_sql.contains("INNER JOIN"));
+
+        assert!(count_sql.contains("SUM(entry_count)::INT8 FROM w_s.settled_tx_spends"));
+        assert!(count_sql.contains("FROM w_s.live_spent_output AS lso"));
 
         assert!(addr_sql.contains("LEFT JOIN w_s.settled_block_hash AS sbh"));
         assert!(!addr_sql.contains("INNER JOIN"));
@@ -1855,6 +1895,59 @@ mod tests {
         assert!(prune_sql.contains("fence.lease_expires_at >= clock_timestamp()"));
         assert!(prune_sql.contains("lb.height <= ctrl.settled_tip_height"));
         assert!(WALLET_REQUIRED_TABLES.contains(&"wallet_writer_fence"));
+        assert!(WALLET_REQUIRED_TABLES.contains(&"settled_tx_spends"));
+        assert!(!WALLET_REQUIRED_TABLES.contains(&"settled_spent_output"));
+        Ok(())
+    }
+
+    #[test]
+    fn arm_b_ddl_packs_settled_tx_spends_narrows_int4_and_sets_fillfactor()
+    -> Result<(), PostgresStoreError> {
+        let ddl = render_wallet_schema_ddl("w_s", "c_s", Network::ZcashRegtest)?;
+        assert!(ddl.contains("CREATE TABLE w_s.settled_tx_spends"));
+        assert!(!ddl.contains("CREATE TABLE w_s.settled_spent_output"));
+        assert!(ddl.contains("output_bucket INT4 NOT NULL CHECK (output_bucket >= 0)"));
+        assert!(ddl.contains("entry_count SMALLINT NOT NULL CHECK (entry_count BETWEEN 1 AND 32)"));
+        assert!(
+            ddl.contains("spends BYTEA NOT NULL CHECK (octet_length(spends) = 49 * entry_count)")
+        );
+        assert!(ddl.contains("PRIMARY KEY (creating_txid, output_bucket) WITH (fillfactor = 85)"));
+        assert_eq!(ddl.matches(") WITH (fillfactor = 85);").count(), 3);
+
+        for narrowed in [
+            "output_index INT4 NOT NULL CHECK (output_index BETWEEN 0 AND 2147483647)",
+            "creating_height INT4 NOT NULL CHECK (creating_height BETWEEN 0 AND 2147483647)",
+            "creating_tx_index INT4 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND 2147483647)",
+            "spending_height INT4 NOT NULL CHECK (spending_height BETWEEN 0 AND 2147483647)",
+            "spending_tx_index INT4 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND 2147483647)",
+            "input_index INT4 NOT NULL CHECK (input_index BETWEEN 0 AND 2147483647)",
+            "first_height INT4 NOT NULL CHECK (first_height BETWEEN 0 AND 2147483647)",
+            "first_tx_index INT4 NOT NULL CHECK (first_tx_index BETWEEN 0 AND 2147483647)",
+            "last_height INT4 NOT NULL CHECK (last_height BETWEEN 0 AND 2147483647)",
+            "last_tx_index INT4 NOT NULL CHECK (last_tx_index BETWEEN 0 AND 2147483647)",
+            "height INT4 PRIMARY KEY CHECK (height BETWEEN 0 AND 2147483647)",
+            "height INT4 NOT NULL CHECK (height BETWEEN 0 AND 2147483647)",
+            "block_height INT4 NOT NULL CHECK (block_height BETWEEN 0 AND 2147483647)",
+            "tx_index_in_block INT4 NOT NULL CHECK (tx_index_in_block BETWEEN 0 AND 2147483647)",
+        ] {
+            assert!(
+                ddl.contains(narrowed),
+                "missing INT4 narrowed column definition: {narrowed}"
+            );
+        }
+
+        for kept_int8 in [
+            "value_zat INT8 NOT NULL CHECK (value_zat >= 0)",
+            "balance_zat INT8 NOT NULL CHECK (balance_zat > 0)",
+            "balance_delta INT8 NOT NULL",
+            "source_chain_epoch_id INT8 NULL CHECK (source_chain_epoch_id >= 0)",
+            "source_event_sequence INT8 NULL CHECK (source_event_sequence >= 1)",
+        ] {
+            assert!(
+                ddl.contains(kept_int8),
+                "missing INT8 column definition: {kept_int8}"
+            );
+        }
         Ok(())
     }
 }
