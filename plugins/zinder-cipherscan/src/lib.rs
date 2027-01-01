@@ -15490,6 +15490,7 @@ fn derive_chain_subsidy_summary(
     let era_start_block = height_for_halving(current_halving, &zebra_network);
     let halving_block = height_for_halving(next_halving, &zebra_network);
     let next_subsidy = halving_block
+        .filter(|height| !subsidy::nsm_reissuance_is_active(*height, &zebra_network))
         .map(|height| chain_block_subsidy(height, &zebra_network))
         .transpose()?;
     let next_miner_subsidy = match (halving_block, next_subsidy) {
@@ -15538,11 +15539,12 @@ fn derive_chain_subsidy_summary(
 fn derive_chain_supply_summary(
     subsidy_summary: &ChainSubsidySummary,
 ) -> Result<ChainSupplySummary, CipherscanRestError> {
-    let chain_supply_zats = chain_supply_zats(
+    let chain_supply = subsidy::cumulative_scheduled_issuance(
         subsidy_summary.current_height,
         &subsidy_summary.zebra_network,
-    )?;
-    chain_supply_summary_from_zats(chain_supply_zats)
+    )
+    .map_err(chain_economics_error)?;
+    chain_supply_summary_from_zats(chain_supply.zatoshis())
 }
 
 fn chain_supply_summary_from_zats(
@@ -15655,72 +15657,6 @@ fn network_supply_json(
         "degraded": is_degraded,
         "unavailable": unavailable,
     }))
-}
-
-fn chain_supply_zats(
-    current_height: ZebraHeight,
-    network: &ZebraNetwork,
-) -> Result<i64, CipherscanRestError> {
-    let mut chain_supply_zats = 0_i64;
-    let end_exclusive = current_height
-        .0
-        .checked_add(1)
-        .ok_or_else(|| chain_economics_unavailable("height range overflowed"))?;
-    let slow_start_end = network.slow_start_interval().0.min(end_exclusive);
-
-    for height in 0..slow_start_end {
-        let subsidy_zats = chain_block_subsidy(ZebraHeight(height), network)?.zatoshis();
-        add_chain_supply_zats(&mut chain_supply_zats, subsidy_zats)?;
-    }
-
-    let mut range_start = slow_start_end;
-    while range_start < end_exclusive {
-        let range_start_height = ZebraHeight(range_start);
-        let range_subsidy_zats = chain_block_subsidy(range_start_height, network)?.zatoshis();
-        let range_end = next_subsidy_boundary(range_start_height, end_exclusive, network)?;
-        let block_count = range_end
-            .checked_sub(range_start)
-            .ok_or_else(|| chain_economics_unavailable("chain supply range underflowed"))?;
-        let range_supply_zats = range_subsidy_zats
-            .checked_mul(i64::from(block_count))
-            .ok_or_else(|| chain_economics_unavailable("chain supply range overflowed"))?;
-        add_chain_supply_zats(&mut chain_supply_zats, range_supply_zats)?;
-        range_start = range_end;
-    }
-
-    Ok(chain_supply_zats)
-}
-
-fn next_subsidy_boundary(
-    range_start: ZebraHeight,
-    end_exclusive: u32,
-    network: &ZebraNetwork,
-) -> Result<u32, CipherscanRestError> {
-    let current_halving = subsidy::halving(range_start, network);
-    let next_halving = current_halving
-        .checked_add(1)
-        .and_then(|halving| height_for_halving(halving, network))
-        .map_or(end_exclusive, |height| height.0);
-    let next_blossom = NetworkUpgrade::Blossom
-        .activation_height(network)
-        .filter(|height| *height > range_start)
-        .map_or(end_exclusive, |height| height.0);
-    let range_end = next_halving.min(next_blossom).min(end_exclusive);
-
-    if range_end <= range_start.0 {
-        return Err(chain_economics_unavailable(
-            "chain supply range did not advance",
-        ));
-    }
-
-    Ok(range_end)
-}
-
-fn add_chain_supply_zats(total_zats: &mut i64, zats: i64) -> Result<(), CipherscanRestError> {
-    *total_zats = total_zats
-        .checked_add(zats)
-        .ok_or_else(|| chain_economics_unavailable("chain supply overflowed"))?;
-    Ok(())
 }
 
 fn chain_block_subsidy(
@@ -21684,6 +21620,33 @@ mod tests {
             halving_json(&from_nu8)["minerReward"],
             halving_json(&before_nu8)["minerReward"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn circulating_supply_follows_the_nu7_subsidy() -> Result<(), CipherscanRestError> {
+        let supply_zats = |height| {
+            let subsidy = derive_chain_subsidy_summary(Network::ZcashMainnet, height)?;
+            derive_chain_supply_summary(&subsidy).map(|supply| supply.chain_supply_zats)
+        };
+
+        assert_eq!(supply_zats(3_543_404)?, 1_702_657_031_250_000);
+        assert_eq!(supply_zats(3_543_405)?, 1_702_657_083_333_333);
+        assert_eq!(supply_zats(3_685_000)?, 1_710_031_822_869_468);
+        Ok(())
+    }
+
+    #[test]
+    fn next_subsidy_is_unknown_when_the_next_halving_follows_reissuance()
+    -> Result<(), CipherscanRestError> {
+        let halving = halving_json(&derive_chain_subsidy_summary(
+            Network::ZcashTestnet,
+            4_497_948,
+        )?);
+
+        assert_eq!(halving["halvingBlock"], json!(9_537_948));
+        assert_eq!(halving["nextSubsidy"], Value::Null);
+        assert_eq!(halving["nextMinerReward"], Value::Null);
         Ok(())
     }
 
